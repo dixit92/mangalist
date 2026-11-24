@@ -119,7 +119,7 @@ ENV \
     MANGALIST_DOWNLOADS_SCHEDULE=every:1h \
     MANGALIST_CATCH_UP=1 \
     # A UTF-8 locale for every process (the base image's en_US.UTF-8 is not installed, so the C library fell back to
-    # ASCII and the extension host could not write a chapter file named after "Les Poroïniens": 2026-10-24). C.UTF-8
+    # ASCII and the extension host failed to write non-ASCII chapter or group filenames). C.UTF-8
     # is built into glibc; the supervisor also starts the host in it.
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
@@ -145,8 +145,8 @@ EXPOSE 5800
 LABEL \
     org.opencontainers.image.title="MangaList" \
     org.opencontainers.image.description="A file and folder manager for a manga library, in the browser: what is missing or behind (MangaUpdates, MangaPixer), downloads through qBittorrent and Mihon extensions, one naming scheme." \
-    org.opencontainers.image.source="https://github.com/dixit92/MangaList" \
+    org.opencontainers.image.source="https://github.com/dixit92/mangalist" \
     org.opencontainers.image.licenses="MIT AND MPL-2.0 AND Apache-2.0" \
     org.opencontainers.image.version="${DOCKER_IMAGE_VERSION}" \
     net.unraid.docker.webui="https://[IP]:[PORT:5800]/" \
-    net.unraid.docker.icon="https://raw.githubusercontent.com/dixit92/MangaList/main/packaging/icons/mangalist-512.png"
+    net.unraid.docker.icon="https://raw.githubusercontent.com/dixit92/mangalist/main/packaging/icons/mangalist-512.png"

@@ -1,9 +1,8 @@
 # The host's Suwayomi-compatible API (contract between the host and MangaList)
 
-Integrator-owned (2026-10-22). The extension host (lane H) implements this; MangaList's `ExtensionsChapterClient` (lane M)
-consumes it. A lane that needs a change proposes it in its own vault note / report - it does not edit this file.
+Contract implemented by the extension host and consumed by MangaList's `ExtensionsChapterClient`.
 
-Goal: everything MangaList asks Suwayomi today (`mangalist.downloads.contracts.ChapterClient` plus `search_manga`,
+Goal: everything MangaList asks Suwayomi (`mangalist.downloads.contracts.ChapterClient` plus `search_manga`,
 `search_series`, `search_series_page`, `server_settings`) answered by the host with the **same semantics**, so MangaList's
 chapter features (chapters panel, Check for new chapters, the scheduled chapter check, the find pass, the chapter
 arrivals pass, Retry / Cancel) work unchanged on top of a thin client.
@@ -46,9 +45,9 @@ folder), like Suwayomi's.
 `--data DIR`, `--bind`, `--port`, `--downloads DIR` (default `<data>/downloads`), `--flaresolverr URL`, `--repo URL`
 (default keiyoushi's `index.json`), `--webview on|off`.
 
-## Additions as built - 2026-10-22 (integrator, after merging lanes H and M)
+## Extension management, WebView, and queue details
 
-Agreed from the lanes' reports; MangaList's client relies on these.
+Endpoints and behaviors MangaList's client relies on beyond `/compat`:
 
 - Extension management (outside `/compat`, used by MangaList's Extensions page): `GET /extensions` (with `repoVersion`,
   `updateAvailable`, `signatureHash`), `POST /extensions/update {pkg, repo?}`, `POST /extensions/uninstall {pkg}` (answers
@@ -60,11 +59,11 @@ Agreed from the lanes' reports; MangaList's client relies on these.
 - A manga whose source lists no chapters answers `200` with `chapters: []` (not an error).
 - `chapterNumber` is written in its shortest float form (`1.1`).
 - Difference from Suwayomi, deliberate: an `ERROR` chapter stays `ERROR` across a host restart (Suwayomi gives it 3 fresh
-  tries); MangaList's chapter_retry re-enqueues it on its schedule. Except on the host's first start on a new version
-  (2026-10-24, MangaList's transition audit E3): then every `ERROR` chapter gets fresh tries - the failure may be what the
-  new version fixes. A try past the limit is logged as "extra try N (after 3 tries)".
+  tries); MangaList's `chapter_retry` re-enqueues it on its schedule. Except on the host's first start on a new version:
+  then every `ERROR` chapter gets fresh tries in case the new version fixes the failure. A try past the limit is logged as
+  `"extra try N (after 3 tries)"`.
 
-## Repositories and updates - 2026-10-22 (integrator, after merging lane U)
+## Repositories and updates
 
 - `GET /repos` (url, name, signing-key fingerprint, extension count, last fetch / error), `POST /repos {url}` (the index is
   fetched and checked first; a non-index URL is refused), `DELETE /repos {url}` (also `POST /repos/remove`). Kept in the
@@ -78,13 +77,13 @@ Agreed from the lanes' reports; MangaList's client relies on these.
   that source's queue and waits up to `waitSeconds`, else answers `409` (MangaList's `extension-updates` job waits 60 s and
   otherwise tries again at its next run).
 
-## Registering a manga - 2026-10-24 (integrator, after merging lane C)
+## Registering a manga
 
 - `POST /compat/manga {sourceId, url, title}` -> `{id, title, url, sourceId, inLibrary}`: get-or-create the host's manga id
-  for (sourceId, url) (`404` when the source is not installed, `400` without sourceId or url). Used once, by MangaList's
-  carry-over from Suwayomi (`mangalist/services/extensions/carry_over.py`), to give each series' chosen manga a host id.
+  for `(sourceId, url)` (`404` when the source is not installed, `400` without `sourceId` or `url`). Used once by MangaList's
+  carry-over from Suwayomi (`mangalist/services/extensions/carry_over.py`) to give each series' chosen manga a host id.
 
-## The database's id, a manga by id, logs - 2026-10-24 (lane F, MangaList's transition audit)
+## Database instance id, lookup by id, and logs
 
 - `GET /compat/about` -> `instance`: a random id of `host.db`, made with it (schema `user_version` 2: the `host_info`
   table) and never changed. MangaList remembers it and compares it before it uses the host ids it stored

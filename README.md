@@ -2,6 +2,8 @@
 
 <img src="packaging/icons/mangalist-512.png" alt="MangaList icon" width="96" align="right">
 
+[![Releases](https://img.shields.io/github/v/release/dixit92/mangalist?label=version)](https://github.com/dixit92/mangalist/releases) [![Tests](https://img.shields.io/github/actions/workflow/status/dixit92/mangalist/test.yml?branch=main&label=tests)](https://github.com/dixit92/mangalist/actions/workflows/test.yml) [![Docker](https://img.shields.io/github/actions/workflow/status/dixit92/mangalist/docker.yml?branch=main&label=docker)](https://github.com/dixit92/mangalist/actions/workflows/docker.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 A personal file and folder manager for a manga library (Python / PySide6; Windows, macOS, Linux and
 Unraid / Docker). It scans your library folders (`.cbz`, `.zip`, `.cbr`, `.rar`, `.7z`, `.cb7`), reads each
 series as volumes, chapters or both, and matches it to [MangaUpdates](https://www.mangaupdates.com) -
@@ -10,6 +12,10 @@ finished or behind. In the Docker image it can also fill the gaps: missing volum
 qBittorrent, missing and new chapters through Mihon / Tachiyomi extensions (built in, or a Suwayomi server),
 filed into the series folder and kept named by one scheme. It also finds duplicate files and series held in
 two folders, and renames a library to its naming scheme with an undo.
+
+> **Desktop vs. Docker / Unraid:** Desktop builds (Windows, macOS, Linux) include scanning, MangaUpdates /
+> MangaPixer matching, search, renaming, and duplicate review. Automated gap-filling downloads (nyaa /
+> qBittorrent and Mihon / Suwayomi chapter downloads) are currently a Docker / Unraid container feature.
 
 ## Install
 
@@ -20,6 +26,7 @@ Download from the [Releases](../../releases) page:
 | Windows x64 | `MangaList-vX.Y.Z-windows-x64-setup.exe` (per-user install, no admin rights; upgrades in place) or the portable `-windows-x64.zip` |
 | macOS | `MangaList-vX.Y.Z-macos-arm64.dmg` (Apple silicon) or `-macos-x64.dmg` (Intel): drag MangaList to Applications |
 | Linux x64 | `MangaList-vX.Y.Z-linux-x64.AppImage` (`chmod +x`, then run; glibc 2.35+) or the `-linux-x64.tar.gz` folder |
+| Docker / Unraid | Built from source for now (not published to a registry yet) - see [Docker / Unraid](#docker--unraid) |
 
 The builds are not code-signed. Check a download against `SHA256SUMS` (`sha256sum -c SHA256SUMS
 --ignore-missing`, or `Get-FileHash <file>` on Windows); on first launch:
@@ -233,8 +240,8 @@ The tests never touch the network. A few optional live checks against the real M
 the golden set only) run with `MANGALIST_LIVE_MU=1 python -m pytest -q tests/golden/test_live_mangaupdates.py`.
 
 Series folders are named `Romanized Title [English Title]` - MangaUpdates' title, then the official English title in
-brackets (AniList's, found through MangaDex's links; else the folder's own English title), just `Romanized Title`
-otherwise, like animefetch's show folders. The official titles are looked up in the background when the Renamer opens
+brackets (AniList's, found through MangaDex's links; else the folder's own English title), or just `Romanized Title`
+otherwise. The official titles are looked up in the background when the Renamer opens
 and cached, so a scan never asks the network. When the path of a series' longest file would pass 255 characters, its
 folder name leaves the English part out. A title that starts with a dot is written with `DOT` (`.hack//SIGN` is the
 folder `DOT hack--SIGN`): a folder whose name starts with a dot is never scanned. Add series proposes that name; the Renamer lists a folder named differently as
