@@ -253,3 +253,29 @@ def test_the_editor_says_whether_it_holds_unsaved_edits(qapp, db, lib, tmp_path)
     assert dlg.commit() and not dlg.has_unsaved_edits()             # saved
     dlg.remove_selected()
     assert dlg.has_unsaved_edits()
+
+
+def test_roots_editor_previews_and_saves_bracketed_folder_exclusions(qapp, db, library):
+    from mangalist.store.exclusions import folder_pattern
+
+    make_archive(library / "Romaji Title [English Title]" / "Vol. 001.cbz")
+    make_archive(library / "Other [EN]" / "Vol. 001.cbz")
+    db.add_root(str(library), "Manga")
+    dlg = RootsEditor(db)
+
+    dlg.pattern_edit.setText("Romaji Title [English Title]/**")
+    assert _preview(dlg) == ["Romaji Title [English Title]/   (+1 inside)"]
+    dlg.add_pattern()
+
+    dlg.pattern_edit.setText(folder_pattern("Other [EN]"))
+    assert _preview(dlg) == [
+        "Other [EN]/   (+1 inside)",
+        "Romaji Title [English Title]/   (+1 inside)",
+    ]
+    dlg.add_pattern()
+
+    assert dlg.commit()
+    assert db.list_roots()[0].exclusions == [
+        "Romaji Title [English Title]/**",
+        "Other [[]EN[]]/**",
+    ]
