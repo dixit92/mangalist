@@ -194,3 +194,40 @@ def test_after_filing_a_series_the_database_lost_its_record_folder_is_scanned(tm
     root = db.list_roots()[0]
     assert _scopes_after(db, [ledger.get(rec.id)], None) == {root.id: {"Series A"}}
     assert _scopes_after(db, [], None) == {}                    # nothing filed, nothing moved: nothing scanned
+
+
+def test_scopes_after_filters_staging_and_holding_paths_without_scan_scope_noise(tmp_path, caplog):
+    from mangalist.headless.downloads_job import _scopes_after
+    from mangalist.scanner import journal_mark
+    from mangalist.store.journal import Journal
+
+    ledger, _qbt, _sid, sdir = _setup(tmp_path)
+    db = ledger.store
+    root = db.list_roots()[0]
+    mark = journal_mark(db)
+    staging = tmp_path / "extension-host-downloads" / "mangas" / "Source" / "Series A" / "Ch 2.cbz"
+    staging.parent.mkdir(parents=True)
+    staging.write_bytes(data("ch2"))
+    dst = sdir / "Ch. 0002.00.cbz"
+    holding = tmp_path / "replaced" / "batch 1" / "Series A" / "Ch. 0001.00.cbz"
+    holding.parent.mkdir(parents=True)
+    j = Journal(db)
+    with db.connect() as con:
+        now = "2026-12-03T00:00:00+00:00"
+        pid = con.execute(
+            "INSERT INTO journal_plans (created_at, updated_at, reason, root_path, status, note) VALUES (?,?,?,?,?,?)",
+            (now, now, "chapter arrival", root.path, "applied", "test"),
+        ).lastrowid
+        con.execute(
+            "INSERT INTO journal_steps (plan_id, seq, op, src, dst, is_dir, state, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+            (pid, 0, "move", str(staging), str(dst), 0, "done", now),
+        )
+        con.execute(
+            "INSERT INTO journal_steps (plan_id, seq, op, src, dst, is_dir, state, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+            (pid, 1, "move", str(sdir / "Ch. 0001.00.cbz"), str(holding), 0, "done", now),
+        )
+    assert j is not None
+    with caplog.at_level(logging.INFO, logger="mangalist.scanner"):
+        scopes = _scopes_after(db, [], mark)
+    assert scopes == {root.id: {"Series A"}}
+    assert "is in no library folder" not in caplog.text
