@@ -263,3 +263,86 @@ def test_stored_rows_hold_no_paths_only_trails(connected, fake, client_factory):
     with connected.connect() as con:
         r = con.execute("SELECT trail, trail_key FROM mangapixer_items").fetchone()
     assert json.loads(r["trail"]) == ["Shonen", "Series One"] and r["trail_key"] == "Shonen/Series One"
+
+
+def test_sync_reconciles_mismatched_unconfirmed_links_and_preserves_confirmed(connected, fake, client_factory, tmp_path):
+    """Confirmed MangaPixer MangaUpdates records heal disagreeing unconfirmed links_cache / series.mu_id rows,
+    preserving behind_override and never touching user-confirmed (mu_confirmed=1) rows or Auto/inherited matches."""
+    from mangalist.store.mangapixer import Mapping
+
+    root_dir = tmp_path / "Manga"
+    root_dir.mkdir()
+    root = connected.store.add_root(str(root_dir), "Manga")
+    connected.save_mapping(Mapping(root_id=root.id, library_id="lib0manga", manual=True))
+
+    unconf_folder = str(root_dir / "Amber Tide")
+    conf_folder = str(root_dir / "Cinder Vale")
+    auto_folder = str(root_dir / "Moss Lantern")
+    sub_folder = str(root_dir / "Amber Tide" / "Amber Tide Side Story")
+
+    s_unconf = connected.store.ensure_series(root.id, "Amber Tide")
+    s_conf = connected.store.ensure_series(root.id, "Cinder Vale")
+    s_auto = connected.store.ensure_series(root.id, "Moss Lantern")
+    s_sub = connected.store.ensure_series(root.id, "Amber Tide/Amber Tide Side Story")
+
+    with connected.store.connect() as con:
+        for fpath, sid, mu_id, title, conf, override in (
+            (unconf_folder, s_unconf.id, 99999, "Wrong Unconfirmed Title", 0, "done"),
+            (conf_folder, s_conf.id, 88888, "Owner Confirmed Title", 1, None),
+            (auto_folder, s_auto.id, 77777, "Unconfirmed Auto Target", 0, None),
+            (sub_folder, s_sub.id, 66666, "Spinoff Own Unconfirmed", 0, None),
+        ):
+            con.execute(
+                "INSERT INTO links_cache (folder, mu_id, mu_title, mu_url, licensed, mu_confirmed,"
+                " mu_score, publisher_volumes, behind_override, mu_band)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (fpath, mu_id, title, f"https://example.invalid/{mu_id}", 1, conf, 0.72, 12.0, override, "review"),
+            )
+            con.execute("UPDATE series SET mu_id = ?, mu_confirmed = ? WHERE id = ?", (mu_id, conf, sid))
+
+    amber = folder("n0001", ["Amber Tide"], state="Confirmed")
+    amber["record"].update({
+        "externalId": "11111",
+        "title": "Amber Tide True",
+        "siteUrl": "https://example.invalid/11111",
+        "licensedEn": False,
+        "altTitles": ["Amber Tide Alt"],
+    })
+    cinder = folder("n0002", ["Cinder Vale"], state="Confirmed")
+    cinder["record"].update({"externalId": "22222", "title": "Cinder Vale MP"})
+    moss = folder("n0003", ["Moss Lantern"], state="Auto")
+    moss["record"].update({"externalId": "33333", "title": "Moss Lantern Auto"})
+    fake.items["lib0manga"] = [amber, cinder, moss]
+
+    res = _sync(connected, client_factory, fake)
+    assert res.status == "ok"
+    assert res.reconciled == 1
+
+    with connected.store.connect() as con:
+        r_unconf = con.execute("SELECT * FROM links_cache WHERE folder = ?", (unconf_folder,)).fetchone()
+        r_conf = con.execute("SELECT * FROM links_cache WHERE folder = ?", (conf_folder,)).fetchone()
+        r_auto = con.execute("SELECT * FROM links_cache WHERE folder = ?", (auto_folder,)).fetchone()
+        r_sub = con.execute("SELECT * FROM links_cache WHERE folder = ?", (sub_folder,)).fetchone()
+        s_rows = {r["id"]: r for r in con.execute("SELECT id, mu_id, mu_confirmed FROM series").fetchall()}
+
+    # Unconfirmed mismatched row healed to MangaPixer's Confirmed MU record; behind_override preserved, stale progress cleared.
+    assert r_unconf["mu_id"] == 11111
+    assert r_unconf["mu_title"] == "Amber Tide True"
+    assert r_unconf["mu_url"] == "https://example.invalid/11111"
+    assert r_unconf["licensed"] == 0
+    assert r_unconf["mu_confirmed"] == 0
+    assert json.loads(r_unconf["mu_associated"]) == ["Amber Tide Alt"]
+    assert r_unconf["behind_override"] == "done"
+    assert r_unconf["publisher_volumes"] is None
+    assert r_unconf["mu_band"] is None
+    assert s_rows[s_unconf.id]["mu_id"] == 11111 and s_rows[s_unconf.id]["mu_confirmed"] == 0
+
+    # User-confirmed link untouched.
+    assert r_conf["mu_id"] == 88888 and r_conf["mu_confirmed"] == 1
+    assert s_rows[s_conf.id]["mu_id"] == 88888 and s_rows[s_conf.id]["mu_confirmed"] == 1
+
+    # Non-Confirmed (Auto) MangaPixer link does not overwrite.
+    assert r_auto["mu_id"] == 77777 and s_rows[s_auto.id]["mu_id"] == 77777
+
+    # Inherited parent item does not overwrite a subseries' own unconfirmed link.
+    assert r_sub["mu_id"] == 66666 and s_rows[s_sub.id]["mu_id"] == 66666

@@ -12,7 +12,7 @@ import logging
 import os
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 from urllib.parse import quote
 
 from PySide6.QtCore import (
@@ -320,6 +320,11 @@ class _SortProxy(QSortFilterProxyModel):
         return key(left.row(), col) < key(right.row(), col)
 
 
+def _norm_folder(path) -> str:
+    """Normalized folder path for set membership across raw/resolved path comparisons."""
+    return os.path.normcase(os.path.normpath(str(path)))
+
+
 def _when(moment: Optional[datetime.datetime]) -> str:
     """``03:30`` today, ``Oct 7 19:21`` before."""
     if moment is None:
@@ -440,6 +445,12 @@ class MainWindow(QMainWindow):
         self._scan_queued_scopes: Dict[int, Optional[set]] = {}   # ... their folders (None: the whole root)
         self._scan_queue_all = False                       # ... or every root
         self._scan_scopes: Optional[Dict[int, Optional[set]]] = None   # the running scan's folders (None: roots)
+        self._scan_from_rename_or_move = False             # the running scan followed a rename or library move
+        self._scan_queued_from_rename_or_move = False      # ... same for a queued follow-up scan
+        self._next_scan_from_rename_or_move = False        # set before _scan_paths on a library move
+        self._pending_mp_sync_roots: set = set()           # renamed roots awaiting ScanRetry's MangaPixer sync
+        self._pending_mp_sync_folders: set = set()         # moved folders awaiting a MangaPixer sync
+        self._pending_moved_pairs: List[Tuple[str, str]] = []  # (old, new) from _after_library_move
         self._worker: ScanWorker | None = None
         self._mu_thread: QThread | None = None
         self._mu_worker: MuWorker | None = None
@@ -1730,6 +1741,7 @@ class MainWindow(QMainWindow):
                                    "rescanning")
         if not roots:
             return
+        self._pending_mp_sync_roots.update(r.id for r in roots)
         scopes: Dict[int, Optional[set]] = {}
         try:
             paths, self._journal_seen = journal_folders_since(self._db, self._journal_seen)
@@ -1739,9 +1751,9 @@ class MainWindow(QMainWindow):
         for r in roots:
             scopes.setdefault(r.id, None)
         if all(v is None for v in scopes.values()):
-            self._start_scan(roots)
+            self._start_scan(roots, from_rename_or_move=True)
         else:
-            self._start_scan(roots, scopes)
+            self._start_scan(roots, scopes, from_rename_or_move=True)
 
     def _retry_pending_scans(self, sync_after: bool = False) -> None:
         """A rename or an add asked MangaPixer for a scan; one it held back (cooldown, a scan running) is asked again
@@ -1878,6 +1890,8 @@ class MainWindow(QMainWindow):
         """The connection, the mappings or the synced items may have changed: re-read MangaPixer's data."""
         from ..identity.carry import carries_since
 
+        self._pending_mp_sync_roots.clear()
+        self._pending_mp_sync_folders.clear()
         self._mp_resolver = None
         self._mp_items = {}
         self._model.refresh_states()
@@ -1886,6 +1900,24 @@ class MainWindow(QMainWindow):
             self._apply_identity_changes(carries_since(self._db, carry_before))
         except Exception:  # noqa: BLE001
             _log.warning("Reading MangaPixer's carried series failed", exc_info=True)
+        # A sync may also have reconciled mismatched unconfirmed links_cache rows: refresh in-memory entries.
+        try:
+            cached_all = mu_cache.load_all()
+            reconciled_entries = []
+            for r in range(self._model.rowCount()):
+                e = self._model.entry_at(r)
+                if e is None:
+                    continue
+                cached = cached_all.get(str(e.folder))
+                if cached and (e.mu_id != cached.get("mu_id") or e.mu_title != cached.get("mu_title")
+                               or bool(e.mu_confirmed) != bool(cached.get("mu_confirmed", False))):
+                    _apply_cache(e, cached)
+                    reconciled_entries.append(e)
+            if reconciled_entries:
+                self._model.forget_states(reconciled_entries)
+                self._model.set_entries(self._model.entries())
+        except Exception:  # noqa: BLE001
+            _log.warning("Refreshing reconciled MangaUpdates cache rows failed", exc_info=True)
         self._update_missing_count()
         self._show_roots()
         # MangaPixer's titles and volume lists name the files: a volume learned, a new title -> Rename pending again.
@@ -1963,12 +1995,16 @@ class MainWindow(QMainWindow):
         self._start_scan([root])
 
     def _start_scan(self, roots: Optional[Sequence[Root]] = None,
-                    scopes: Optional[Dict[int, Optional[set]]] = None) -> None:
+                    scopes: Optional[Dict[int, Optional[set]]] = None, *,
+                    from_rename_or_move: bool = False) -> None:
         """Scan *roots* (None: every library folder) in the background. *scopes* (``{root id: folder names}``, see
         :func:`mangalist.scanner.folder_scopes`) reads only those folders of a root; a root not in it is read whole.
         Asked while a scan runs, it follows that scan (queued scopes are joined; a long folder list reads the root)."""
+        from_rename_or_move = bool(from_rename_or_move or self._next_scan_from_rename_or_move)
+        self._next_scan_from_rename_or_move = False
         if self._thread is not None:
             # a scan is running: this one follows it (a rename's rescan used to be dropped here)
+            self._scan_queued_from_rename_or_move = self._scan_queued_from_rename_or_move or from_rename_or_move
             if roots is None:
                 self._scan_queue_all = True
             elif not self._scan_queue_all:
@@ -1990,6 +2026,7 @@ class MainWindow(QMainWindow):
             if all(v is None for v in scopes.values()):
                 scopes = None
         self._scan_scopes = scopes or None
+        self._scan_from_rename_or_move = from_rename_or_move
         self._scanning_ids = [r.id for r in roots]
 
         self._top.set_scanning(True)
@@ -2208,8 +2245,15 @@ class MainWindow(QMainWindow):
         if callable(retire):
             retire()                            # findings whose gaps this scan shows filled leave Found
 
+        from_rename_or_move = bool(self._scan_from_rename_or_move or self._next_scan_from_rename_or_move)
+        self._scan_from_rename_or_move = False
+        self._next_scan_from_rename_or_move = False
+        moved_pairs, self._pending_moved_pairs = self._pending_moved_pairs, []
+        carried_pairs = list(renamed) + moved_pairs
+
         if self._cfg.get("mu_autostart"):
-            self._start_mu_lookup(list(entries))
+            self._start_mu_lookup(list(entries), auto=True, carried_pairs=carried_pairs,
+                                  from_rename_or_move=from_rename_or_move)
 
     def _drop_root_rows(self, root_id: Optional[int]) -> None:
         rows = self._model.entries()
@@ -2236,12 +2280,15 @@ class MainWindow(QMainWindow):
         scanned, self._scanning_ids = self._scanning_ids, []
         self._scan_scopes = None
         queued_all, queued, scopes = self._scan_queue_all, self._scan_queued, self._scan_queued_scopes
+        queued_rename_move = self._scan_queued_from_rename_or_move
         self._scan_queue_all, self._scan_queued, self._scan_queued_scopes = False, None, {}
+        self._scan_queued_from_rename_or_move = False
         if queued_all or queued:
             if not queued_all and queued and any(v is not None for v in scopes.values()):
-                QTimer.singleShot(0, lambda: self._start_scan(queued, scopes))
+                QTimer.singleShot(0, lambda: self._start_scan(queued, scopes, from_rename_or_move=queued_rename_move))
             else:
-                QTimer.singleShot(0, lambda: self._start_scan(None if queued_all else queued))
+                QTimer.singleShot(0, lambda: self._start_scan(None if queued_all else queued,
+                                                              from_rename_or_move=queued_rename_move))
         win = self._renamer_window
         if win is not None and hasattr(win, "library_rescanned"):
             win.library_rescanned(scanned)
@@ -2428,10 +2475,16 @@ class MainWindow(QMainWindow):
 
     # --- MangaUpdates background lookup ----------------------------------
 
-    def _start_mu_lookup(self, entries: List[MangaEntry]) -> None:
+    def _start_mu_lookup(self, entries: List[MangaEntry], *, auto: bool = False,
+                         carried_pairs: Sequence[Tuple[Any, Any]] = (),
+                         from_rename_or_move: bool = False) -> None:
         """Start a background worker to enrich *entries* with MU data. Which of them MangaPixer knows is read off the
         UI thread for the folders not resolved yet (a MangaPixer lookup resolves each folder on the library share: 3 s
-        for a whole library at the end of a scan)."""
+        for a whole library at the end of a scan).
+
+        When *auto* is True (post-scan automatic lookup), folders awaiting a post-rename / post-move MangaPixer sync,
+        folders whose pre-rename path was known to MangaPixer, and carried/post-rename entries that already have a
+        ``links_cache`` match are skipped so MangaUpdates is not re-searched against a newly shortened folder name."""
         self._mu_lookup_gen += 1                    # a lookup still deciding what to fetch is dropped
         if self._mu_thread is not None:
             self._mu_worker.abort()
@@ -2442,26 +2495,70 @@ class MainWindow(QMainWindow):
             self._start_creator_names()
             return
         entries = list(entries)
+        sync_pending = self._scan_retry is not None and self._scan_retry.sync_pending
+        if self._pending_mp_sync_roots and not sync_pending:
+            self._pending_mp_sync_roots.clear()
+        pending_roots = set(self._pending_mp_sync_roots) if (auto and sync_pending) else set()
+        pending_folders = set(self._pending_mp_sync_folders) if auto else set()
+        carried_list = [(str(old), str(new)) for old, new in carried_pairs] if auto else []
+        carried_targets = {_norm_folder(new) for _old, new in carried_list}
+
         unresolved = [(e.root_id, str(e.folder)) for e in entries if str(e.folder) not in self._mp_items]
-        if not unresolved:
-            self._run_mu_lookup(entries, set())
+        need_mp_check = bool(unresolved or pending_roots or pending_folders or carried_list)
+        if not need_mp_check:
+            self._run_mu_lookup(entries, set(), auto=auto, from_rename_or_move=from_rename_or_move,
+                                carried_targets=carried_targets)
             return
         gen, db = self._mu_lookup_gen, self._db
 
-        def known_now(known) -> None:
-            if gen == self._mu_lookup_gen:
-                self._run_mu_lookup(entries, set(known))
+        def known_now(res) -> None:
+            if gen != self._mu_lookup_gen:
+                return
+            known, deferred = res
+            self._run_mu_lookup(entries, set(known), deferred_for_mp=set(deferred), auto=auto,
+                                from_rename_or_move=from_rename_or_move, carried_targets=carried_targets)
 
         def failed(message: str) -> None:
             _log.warning("Reading which folders MangaPixer knows failed: %s", message)
-            known_now(set())
+            known_now((set(), set()))
 
         own = {str(e.folder): e for e in entries}
-        self._background(lambda: wanted.mangapixer_known(db, unresolved, own), known_now, failed, None)
 
-    def _run_mu_lookup(self, entries: List[MangaEntry], known_folders: set) -> None:
+        def resolve_known():
+            known = wanted.mangapixer_known(db, unresolved, own) if unresolved else set()
+            deferred = set()
+            if auto and (pending_roots or pending_folders or carried_list):
+                try:
+                    resolver = wanted.open_resolver(db)
+                except Exception:  # noqa: BLE001 - a broken cache must not stop the lookup
+                    resolver = None
+                if resolver is not None:
+                    for e in entries:
+                        if e.root_id is not None and resolver.mapping_for(e.root_id) is not None:
+                            if e.root_id in pending_roots or _norm_folder(e.folder) in pending_folders:
+                                deferred.add(str(e.folder))
+                    for old_folder, new_folder in carried_list:
+                        try:
+                            loc = db._locate(old_folder)
+                            if loc is None:
+                                continue
+                            old_res = resolver.resolve(loc[0], loc[1])
+                            if wanted.item_of(old_res, own.get(new_folder)) is not None:
+                                deferred.add(new_folder)
+                        except Exception:  # noqa: BLE001
+                            _log.debug("Checking pre-rename MangaPixer item for %s failed", old_folder, exc_info=True)
+            return known, deferred
+
+        self._background(resolve_known, known_now, failed, None)
+
+    def _run_mu_lookup(self, entries: List[MangaEntry], known_folders: set, *,
+                       deferred_for_mp: Iterable[str] = (),
+                       auto: bool = False,
+                       from_rename_or_move: bool = False,
+                       carried_targets: Iterable[str] = ()) -> None:
         """The MangaUpdates worker for *entries*, but the folders MangaPixer knows (*known_folders*, plus those the
-        table resolved already) and the entries no longer shown."""
+        table resolved already), folders waiting for a post-rename / post-move MangaPixer sync, carried links on an
+        automatic post-rename / post-move scan, and the entries no longer shown."""
         # Owner decision (MangaPixer Data Source, 2026-10-02): for folders MangaPixer knows, MangaList
         # fetches nothing itself - their knowledge comes from the MangaPixer export.
         def known(e: MangaEntry) -> bool:
@@ -2470,14 +2567,36 @@ class MainWindow(QMainWindow):
                 return wanted.item_of(self._mp_items[key], e) is not None
             return key in known_folders
 
-        skipped = [e for e in entries if known(e)]
-        if skipped:
-            entries = [e for e in entries if not known(e)]
+        deferred_set = set(deferred_for_mp)
+        carried_set = set(carried_targets)
+
+        skipped_known = [e for e in entries if known(e)]
+        remaining = [e for e in entries if not known(e)]
+        skipped_deferred = [e for e in remaining if str(e.folder) in deferred_set]
+        remaining = [e for e in remaining if str(e.folder) not in deferred_set]
+        skipped_carried = []
+        if auto and (from_rename_or_move or carried_set):
+            kept = []
+            for e in remaining:
+                if e.mu_id is not None and (from_rename_or_move or _norm_folder(e.folder) in carried_set):
+                    skipped_carried.append(e)
+                else:
+                    kept.append(e)
+            remaining = kept
+
+        if skipped_known:
             self._status_label.setText(
-                f"{len(skipped)} folder(s) skipped: MangaPixer knows them (sync MangaPixer to refresh)")
-            if not entries:
-                self._start_creator_names()
-                return
+                f"{len(skipped_known)} folder(s) skipped: MangaPixer knows them (sync MangaPixer to refresh)")
+        elif skipped_deferred:
+            _log.info("Deferring automatic MU lookup for %d renamed/moved folder(s) awaiting MangaPixer sync",
+                      len(skipped_deferred))
+        if skipped_carried:
+            _log.info("Keeping existing MU match for %d renamed/moved folder(s) on automatic post-rename scan",
+                      len(skipped_carried))
+        entries = remaining
+        if not entries:
+            self._start_creator_names()
+            return
 
         # Build (source_row, entry) pairs - the row of each entry still in the model (a scan may have replaced it
         # while MangaPixer was asked).
@@ -3239,10 +3358,15 @@ class MainWindow(QMainWindow):
             return result.message
         if not result.ok:
             self.tell_move("Moved only in part", result.message)
+        self._pending_mp_sync_folders.update(_norm_folder(dst) for _src, dst in result.moved)
+        self._pending_moved_pairs.extend((str(src), str(dst)) for src, dst in result.moved)
         self._apply_identity_changes(result.moved)      # the examined marks moved in the database; the scan does the rest
         self._scan_note = result.message
+        self._next_scan_from_rename_or_move = True
         if not self._scan_paths(result.paths):
             self._scan_note = None
+            self._next_scan_from_rename_or_move = False
+            self._pending_moved_pairs.clear()
         return result.message
 
     def folder_for_series(self, series_id: int) -> Optional[str]:
