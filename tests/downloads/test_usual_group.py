@@ -316,3 +316,88 @@ def test_another_copy_of_the_chapter_in_the_folder_stops_the_replacement_before_
     assert new.status == S.FAILED and "chapter 4 is already in the folder" in new.error
     assert f"Ch. 0004.00 Vol. 001 (Example Title 204) [{OTHER}].cbz" in files(lib)
     assert ReplacementStore(db).all() == []             # nothing was held
+
+
+def test_an_in_place_update_with_the_same_chapter_id_replaces_the_provisional_copy(db, lib, tmp_path):
+    """Aggregators (e.g. Weeb Central) update a chapter in place at the same URL, keeping the same integer chapter id:
+    once the provisional copy is REMOVED from the download host, the usual group's replacement with that same chapter
+    id is sent instead of looping on 'already sent'."""
+    check(db, lib)
+    ledger = lib.backend.chapter_ledger
+    (first,) = ledger.all_records()
+    assert first.info_hash == "204" and first.group == OTHER
+    arrive(lib, 204)
+    old_name = f"Ch. 0004.00 Vol. 001 (Example Title 204) [{OTHER}].cbz"
+    assert ledger.get(first.id).status == S.REMOVED and old_name in files(lib)
+
+    # The source updates chapter 4 IN PLACE at the same URL -> same chapter id 204, new scanlator USUAL
+    lib.suwayomi.chapter_list = [c for c in lib.suwayomi.chapter_list if c.id != 204] + [chapter(204, "4", USUAL)]
+    report = check(db, lib)
+    assert report.usual == 1
+    assert any(f"ch 4 from {USUAL} replaces {OTHER}'s copy: Sent ch 4" in line for line in report.lines)
+    all_recs = list(ledger.all_records())
+    assert len(all_recs) == 2
+    second = all_recs[1]
+    assert second.info_hash == "204" and second.status == S.SENT and second.group == USUAL
+    assert ledger.request(second.id)[ug.KEY_REPLACES] == first.id
+
+    # In flight: a second check or direct send does not send it twice
+    assert check(db, lib).usual == 0
+    w_in_flight = ug.Watched(first.id, "4", OTHER, USUAL, MANGADEX.id, str(lib.folder / old_name), "2099-01-01",
+                             "204", S.REMOVED)
+    match = MangaMatch(MANGADEX, MANGA, HOW_MANGADEX)
+    dup = ug.send_usual_copies(lib.suwayomi, ledger, lib.series_id, match, [(w_in_flight, chapter(204, "4", USUAL))])[0]
+    assert not dup.records and dup.skipped == ["ch 4: already on its way"]
+
+    # Replacement arrives: old copy held, new copy filed, watch over
+    arrive(lib, 204)
+    new_name = f"Ch. 0004.00 Vol. 001 (Example Title 204) [{USUAL}].cbz"
+    assert new_name in files(lib) and old_name not in files(lib)
+    assert ledger.get(second.id).status == S.REMOVED
+    assert ledger.request(first.id)[ug.KEY_REPLACED_BY] == second.id
+    assert check(db, lib).usual == 0
+    # Even a direct resend for the already-replaced provisional record is blocked
+    again = ug.send_usual_copies(lib.suwayomi, ledger, lib.series_id, match,
+                                 [(w_in_flight, chapter(204, "4", USUAL))])[0]
+    assert not again.records and again.skipped == ["ch 4: already sent"]
+
+
+def test_in_place_replacement_cancelled_and_failed_retries(db, lib):
+    check(db, lib)
+    ledger = lib.backend.chapter_ledger
+    (first,) = ledger.all_records()
+    arrive(lib, 204)
+    lib.suwayomi.chapter_list = [c for c in lib.suwayomi.chapter_list if c.id != 204] + [chapter(204, "4", USUAL)]
+
+    # A failed in-place replacement can be retried
+    assert check(db, lib).usual == 1
+    failed = list(ledger.all_records())[-1]
+    lib.suwayomi.queued.pop(204)
+    ledger.set_status(failed.id, S.FAILED, expect=(S.SENT,), error="source error")
+    assert check(db, lib).usual == 1
+
+    # Cancelling an in-place replacement ends the watch and blocks direct resends
+    cancelled = list(ledger.all_records())[-1]
+    lib.suwayomi.queued.pop(204)
+    ledger.cancel(cancelled.id)
+    assert ug.watched(db, ledger, lib.series_id) == [] and check(db, lib).usual == 0
+    old_name = f"Ch. 0004.00 Vol. 001 (Example Title 204) [{OTHER}].cbz"
+    w = ug.Watched(first.id, "4", OTHER, USUAL, MANGADEX.id, str(lib.folder / old_name), "2099-01-01", "204", S.REMOVED)
+    match = MangaMatch(MANGADEX, MANGA, HOW_MANGADEX)
+    dup = ug.send_usual_copies(lib.suwayomi, ledger, lib.series_id, match, [(w, chapter(204, "4", USUAL))])[0]
+    assert not dup.records and dup.skipped == ["ch 4: already sent"]
+
+
+def test_in_place_update_waits_while_provisional_record_is_still_filed(db, lib):
+    check(db, lib)
+    ledger = lib.backend.chapter_ledger
+    (first,) = ledger.all_records()
+    arrive(lib, 204)
+    # Simulate the provisional record still sitting in FILED (host still holds its old CBZ)
+    with db.connect(durable=True) as con:
+        con.execute("UPDATE ledger SET status = ? WHERE id = ?", (S.FILED, first.id))
+    lib.suwayomi.chapter_list = [c for c in lib.suwayomi.chapter_list if c.id != 204] + [chapter(204, "4", USUAL)]
+    (w,) = ug.watched(db, ledger, lib.series_id)
+    pairs, notes = ug.usual_copies(lib.suwayomi.chapter_list, [w], source_id=MANGADEX.id)
+    assert pairs == [] and any("waiting for the previous copy" in n for n in notes)
+    assert check(db, lib).usual == 0

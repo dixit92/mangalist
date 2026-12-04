@@ -70,6 +70,11 @@ class ScanRetry(QObject):
     def sync_armed(self) -> bool:
         return self._sync_timer.isActive()
 
+    @property
+    def sync_pending(self) -> bool:
+        """True from a rename's ``check(sync_after=True)`` until the post-rename MangaPixer sync finishes or fails."""
+        return not self._stopped and (self._sync_wanted or self._sync_timer.isActive() or self._sync_call is not None)
+
     def check(self, sync_after: bool = False) -> None:
         """Something may have left a request pending (a rename, an add): look now, then wait for the next due one.
         *sync_after*: files were renamed - re-read MangaPixer once its scans have started."""
@@ -82,6 +87,7 @@ class ScanRetry(QObject):
 
     def stop(self) -> None:
         self._stopped = True
+        self._sync_wanted = False
         self._timer.stop()
         self._sync_timer.stop()
         for call in (self._call, self._sync_call):

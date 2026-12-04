@@ -12,6 +12,9 @@ Pattern rules (close to ``.gitignore``, case-insensitive because the library is 
 - A trailing ``/`` matches folders only (``Scans/``).
 - ``*`` matches within one name, ``?`` one character, ``[abc]`` / ``[!abc]`` a set, ``**`` as a whole
   segment any number of folders (``**/Raw/*.zip``).
+- Metacharacters can be escaped as single-character bracket classes: ``[[]``, ``[]]``, ``[*]``, ``[?]``
+  (see :func:`escape_pattern` and :func:`folder_pattern`). Existing unescaped bracketed folder names
+  such as ``Series [English Title]/**`` also match literally.
 
 An excluded folder is not descended into, so nothing below it is scanned.
 """
@@ -22,11 +25,60 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, List, Optional, Pattern, Tuple
+from typing import Iterable, List, Optional, Pattern, Set, Tuple
+
+_GLOB_META = re.compile(r"([*?\[\]])")
 
 
 class InvalidPattern(ValueError):
     pass
+
+
+def escape_pattern(text: str) -> str:
+    """Escape glob metacharacters (``*``, ``?``, ``[``, ``]``) in *text* so it matches literally."""
+    return _GLOB_META.sub(r"[\1]", text)
+
+
+def folder_pattern(rel_posix_path: str) -> str:
+    """Anchored exclusion pattern ``<escaped>/**`` for a literal root-relative folder path.
+
+    Escapes glob metacharacters (such as ``[English Title]`` in MangaList's folder naming scheme) so the
+    pattern matches that exact folder and its contents rather than treating brackets as a character class.
+    """
+    rel = (rel_posix_path or "").strip().replace("\\", "/")
+    while rel.startswith("./"):
+        rel = rel[2:]
+    rel = rel.strip("/")
+    if not rel or rel == ".":
+        raise InvalidPattern("empty folder path")
+    return normalize_pattern(f"{escape_pattern(rel)}/**")
+
+
+def _find_class_end(seg: str, start: int) -> int:
+    """Index of the closing ``]`` for the bracket expression starting at *start* (``[``), or ``-1`` if unclosed.
+
+    Handles escaped ``[]]`` and negated ``[!]]``; rejects empty negated ``[!]``.
+    """
+    if seg.startswith("[]]", start):
+        return start + 2
+    if seg.startswith("[!]]", start):
+        return start + 3
+    if seg.startswith("[!]", start):
+        return -1
+    return seg.find("]", start + 1)
+
+
+def _has_unclosed_bracket(text: str) -> bool:
+    i, n = 0, len(text)
+    while i < n:
+        if text[i] == "[":
+            j = _find_class_end(text, i)
+            if j < 0:
+                return True
+            i = j + 1
+        else:
+            i += 1
+    return False
 
 
 def normalize_pattern(pattern: str) -> str:
@@ -41,12 +93,12 @@ def normalize_pattern(pattern: str) -> str:
         raise InvalidPattern(f"empty path segment in {pattern!r}")
     if any(seg in (".", "..") for seg in p.rstrip("/").split("/")):
         raise InvalidPattern(f"'.' and '..' are not allowed in a pattern: {pattern!r}")
-    if p.count("[") != p.count("]"):
+    if _has_unclosed_bracket(p):
         raise InvalidPattern(f"unbalanced [ ] in {pattern!r}")
     return p
 
 
-def _translate_segment(seg: str) -> str:
+def _translate_segment(seg: str, *, literal_brackets: bool = False) -> str:
     out: List[str] = []
     i, n = 0, len(seg)
     while i < n:
@@ -58,7 +110,7 @@ def _translate_segment(seg: str) -> str:
         elif c == "?":
             out.append("[^/]")
         elif c == "[":
-            j = seg.find("]", i + 1)
+            j = _find_class_end(seg, i)
             if j < 0:
                 out.append(re.escape(c))
             else:
@@ -66,8 +118,22 @@ def _translate_segment(seg: str) -> str:
                 neg = body.startswith("!")
                 if neg:
                     body = body[1:]
-                body = body.replace("\\", "\\\\").replace("^", "\\^")
-                out.append(f"[{'^' if neg else ''}{body}]" if body else re.escape(seg[i:j + 1]))
+                if not body:
+                    out.append(re.escape(seg[i:j + 1]))
+                elif not neg and body in ("[", "]", "*", "?"):
+                    out.append(re.escape(body))
+                elif not neg and (literal_brackets or any(ch.isspace() for ch in body)):
+                    out.append(re.escape(seg[i:j + 1]))
+                else:
+                    escaped = (body.replace("\\", "\\\\").replace("[", "\\[")
+                               .replace("]", "\\]").replace("^", "\\^"))
+                    cls = f"[{'^' if neg else ''}{escaped}]"
+                    try:
+                        re.compile(cls)
+                    except re.error:
+                        out.append(re.escape(seg[i:j + 1]))
+                    else:
+                        out.append(cls)
                 i = j
         else:
             out.append(re.escape(c))
@@ -75,14 +141,14 @@ def _translate_segment(seg: str) -> str:
     return "".join(out)
 
 
-def _compile_segments(segs: List[str]) -> Pattern[str]:
+def _compile_segments(segs: List[str], *, literal_brackets: bool = False) -> Pattern[str]:
     out = ""
     last = len(segs) - 1
     for i, seg in enumerate(segs):
         if seg == "**":
             out += ".*" if i == last else "(?:[^/]+/)*"
         else:
-            out += _translate_segment(seg)
+            out += _translate_segment(seg, literal_brackets=literal_brackets)
             if i != last:
                 out += "/"
     return re.compile("^" + out + "$", re.IGNORECASE | re.DOTALL)
@@ -96,16 +162,29 @@ class _Compiled:
 
 
 def compile_pattern(pattern: str) -> List[_Compiled]:
-    """One or two matchers for a pattern (``X/**`` also matches the folder ``X`` itself)."""
+    """One or more matchers for a pattern (``X/**`` also matches the folder ``X`` itself; patterns with
+    unescaped ``[...]`` also match those brackets literally so folder names like ``Series [EN]/**`` work)."""
     p = normalize_pattern(pattern)
     dir_only = p.endswith("/")
     body = p.rstrip("/")
     segs = body.split("/")
     if len(segs) == 1 and segs[0] != "**":
         segs = ["**", segs[0]]  # no slash: a name at any depth
-    compiled = [_Compiled(p, _compile_segments(segs), dir_only)]
+    compiled: List[_Compiled] = []
+    seen: Set[Tuple[str, bool]] = set()
+
+    def add(parts: List[str], only_dir: bool, literal_brackets: bool) -> None:
+        rx = _compile_segments(parts, literal_brackets=literal_brackets)
+        key = (rx.pattern, only_dir)
+        if key not in seen:
+            seen.add(key)
+            compiled.append(_Compiled(p, rx, only_dir))
+
+    add(segs, dir_only, False)
+    add(segs, dir_only, True)
     if len(segs) > 1 and segs[-1] == "**" and segs[:-1] != ["**"]:
-        compiled.append(_Compiled(p, _compile_segments(segs[:-1]), True))
+        add(segs[:-1], True, False)
+        add(segs[:-1], True, True)
     return compiled
 
 

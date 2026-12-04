@@ -305,8 +305,10 @@ class DownloadLedger:
         cancelled - is skipped. *extra*: more request keys (the extension host's database id); *extra_for*: more keys
         for one chapter (by its id: a provisional copy's usual group, the copy a replacement replaces). *replacing*:
         chapter numbers held by a provisional copy that the usual group's copy replaces (owner, 2026-11-06) - sent
-        although held, unless a download of that number is on its way already. Returns (records made, why each skipped
-        chapter was skipped)."""
+        although held (including when the source updated the same chapter id in place after the provisional copy was
+        removed from the program), unless a download of that number/chapter is already on its way or that provisional
+        copy already has a filed/removed/cancelled replacement. Returns (records made, why each skipped chapter was
+        skipped)."""
         self._writable(TOOL_SUWAYOMI)
         if backend not in CHAPTER_BACKENDS:
             raise DownloadError(f"unknown chapter backend {backend!r}")
@@ -319,39 +321,75 @@ class DownloadLedger:
         skipped: List[str] = []
         with self.connect(durable=True) as con:
             con.execute("BEGIN IMMEDIATE")          # the in-hand check and the inserts as one step
-            held, refs = self._chapters_in_hand(con, series_id, backend)
+            held, ref_holders = self._chapter_in_hand_details(con, series_id, backend)
             elsewhere = self._chapters_elsewhere(con, series_id, backend)
             waived = {exact_number(n) for n in replacing} - {None}
-            on_the_way = self._chapters_on_the_way(con, series_id) if waived else set()
+            if waived:
+                on_the_way, on_the_way_refs, in_flight_replaces, settled_replaces = self._replacement_state(
+                    con, series_id, backend)
+            else:
+                on_the_way = set()
+                on_the_way_refs = set()
+                in_flight_replaces = set()
+                settled_replaces = set()
             for ch in chapters:
                 number = exact_number(ch.number) if ch.number and not ch.number.startswith("-") else None
                 if number is None:
                     skipped.append(f"{ch.name}: no chapter number")
                     continue
-                if number in waived and str(ch.id) not in refs:
-                    if number in on_the_way:
+                ref = str(int(ch.id))
+                ch_extra = (extra_for or {}).get(int(ch.id)) or {}
+                replaces_id = ch_extra.get("replaces")
+                is_usual_replacement = isinstance(replaces_id, int) and not isinstance(replaces_id, bool)
+                replaces_files = ch_extra.get("replaces_files")
+                is_file_replacement = (isinstance(replaces_files, list)
+                                       and any(isinstance(p, str) and p for p in replaces_files))
+                if number in waived:
+                    if (number in on_the_way or ref in on_the_way_refs
+                            or (is_usual_replacement and replaces_id in in_flight_replaces)):
                         skipped.append(f"ch {number}: already on its way")
                         continue
-                elif str(ch.id) in refs or number in held:
+                    if is_usual_replacement and replaces_id in settled_replaces:
+                        skipped.append(f"ch {number}: already sent")
+                        continue
+                    holders = ref_holders.get(ref, [])
+                    if is_usual_replacement:
+                        # An in-place chapter update keeps the same chapter id; waive only the REMOVED provisional
+                        # record being replaced (once the program deleted its old copy), never another record or one
+                        # still FILED in the program.
+                        blocking = [h for h in holders
+                                    if not (h[0] == replaces_id and h[1] == DownloadStatus.REMOVED and number in h[2])]
+                    elif is_file_replacement:
+                        blocking = [h for h in holders if h[1] != DownloadStatus.REMOVED]
+                    else:
+                        blocking = holders
+                    if blocking:
+                        skipped.append(f"ch {number}: already sent")
+                        continue
+                elif ref in ref_holders or number in held:
                     skipped.append(f"ch {number}: already sent")
                     continue
-                if str(ch.id) in elsewhere:
+                if ref in elsewhere:
                     skipped.append(f"ch {number}: already on its way for another folder")
                     continue
                 request = {"title": ch.name, "wanted_chapters": [number], "chapter_id": int(ch.id),
                            "chapter_name": ch.name, "scanlator": ch.scanlator or "", "chapter_url": ch.real_url or ch.url,
                            "upload_date": ch.upload_date, "source_id": str(source.id),
                            "source_name": source.display_name, "manga_id": int(manga.id), "manga_title": manga.title,
-                           "batch": batch, **(extra or {}), **((extra_for or {}).get(int(ch.id)) or {})}
+                           "batch": batch, **(extra or {}), **ch_extra}
                 cur = con.execute(
                     "INSERT INTO ledger (created_at, updated_at, series_id, request, tool, destination, status,"
                     " external_ref, backend) VALUES (?,?,?,?,?,?,?,?,?)",
                     (now, now, int(series_id), json.dumps(request, ensure_ascii=False), TOOL_SUWAYOMI,
-                     str(target_dir), DownloadStatus.SENT, str(int(ch.id)), backend))
-                made.append(int(cur.lastrowid))
+                     str(target_dir), DownloadStatus.SENT, ref, backend))
+                rec_id = int(cur.lastrowid)
+                made.append(rec_id)
                 held.add(number)
-                refs.add(str(ch.id))
+                ref_holders.setdefault(ref, []).append((rec_id, DownloadStatus.SENT, (number,)))
                 on_the_way.add(number)
+                on_the_way_refs.add(ref)
+                if is_usual_replacement:
+                    in_flight_replaces.add(replaces_id)
         return [self.get(i) for i in made], skipped  # type: ignore[misc]
 
     def chapters_in_hand(self, series_id: int) -> Set[str]:
@@ -369,6 +407,11 @@ class DownloadLedger:
         "skipped 9 ... already sent" for chapters moved to the holding folder). The ids are compared within one program
         only: Suwayomi's and the extension host's both start at 1 (transition audit B2); a record of unknown program (an
         older build's) counts for both."""
+        numbers, ref_holders = DownloadLedger._chapter_in_hand_details(con, series_id, backend)
+        return numbers, set(ref_holders)
+
+    @staticmethod
+    def _chapter_in_hand_details(con, series_id: int, backend: str) -> Tuple[Set[str], Dict[str, List[Tuple[int, str, Tuple[str, ...]]]]]:
         filed = (DownloadStatus.FILED, DownloadStatus.REMOVED)
         keep = (*TRACKED, DownloadStatus.REMOVED)
         row = con.execute("SELECT r.path AS root, s.rel_path AS rel FROM series s JOIN roots r ON r.id = s.root_id"
@@ -381,16 +424,50 @@ class DownloadLedger:
             return any(os.path.isfile(os.path.join(series_dir, *str(f).replace("\\", "/").split("/"))) for f in files)
 
         numbers: Set[str] = set()
-        refs: Set[str] = set()
-        for r in con.execute(f"SELECT request, status, filed_files, external_ref, backend FROM ledger WHERE tool = ?"
+        ref_holders: Dict[str, List[Tuple[int, str, Tuple[str, ...]]]] = {}
+        for r in con.execute(f"SELECT id, request, status, filed_files, external_ref, backend FROM ledger WHERE tool = ?"
                              f" AND series_id = ? AND status IN ({','.join('?' * len(keep))})",
                              (TOOL_SUWAYOMI, int(series_id), *keep)):
             if r["status"] in filed and not still_there(_loads(r["filed_files"], [])):
                 continue
-            numbers.update(str(c) for c in _loads(r["request"], {}).get("wanted_chapters") or ())
-            if r["backend"] in (None, backend):
-                refs.add(r["external_ref"])
-        return numbers, refs
+            wanted = tuple(str(c) for c in _loads(r["request"], {}).get("wanted_chapters") or ())
+            numbers.update(wanted)
+            if r["backend"] in (None, backend) and r["external_ref"]:
+                ref_holders.setdefault(r["external_ref"], []).append((int(r["id"]), r["status"], wanted))
+        return numbers, ref_holders
+
+    @staticmethod
+    def _replacement_state(con, series_id: int, backend: str) -> Tuple[Set[str], Set[str], Set[int], Set[int]]:
+        """State for waived replacement sends of *series_id*:
+        - chapter numbers currently on their way (any backend),
+        - chapter ids (``external_ref``) currently on their way for *backend* (or unknown backend),
+        - provisional record ids whose replacement is currently on its way,
+        - provisional record ids already settled (replaced or replacement cancelled)."""
+        on_the_way: Set[str] = set()
+        on_the_way_refs: Set[str] = set()
+        in_flight_replaces: Set[int] = set()
+        settled_replaces: Set[int] = set()
+        in_flight_statuses = (DownloadStatus.QUEUED, DownloadStatus.SENT, DownloadStatus.DOWNLOADED)
+        settled_statuses = (DownloadStatus.FILED, DownloadStatus.REMOVED, DownloadStatus.CANCELLED)
+        for r in con.execute(
+            "SELECT id, request, status, external_ref, backend FROM ledger WHERE tool = ? AND series_id = ?",
+            (TOOL_SUWAYOMI, int(series_id)),
+        ):
+            req = _loads(r["request"], {})
+            status = r["status"]
+            replaces = req.get("replaces")
+            has_replaces = isinstance(replaces, int) and not isinstance(replaces, bool)
+            if status in in_flight_statuses:
+                on_the_way.update(str(c) for c in req.get("wanted_chapters") or ())
+                if r["backend"] in (None, backend) and r["external_ref"]:
+                    on_the_way_refs.add(r["external_ref"])
+                if has_replaces:
+                    in_flight_replaces.add(replaces)
+            elif status in settled_statuses and has_replaces:
+                settled_replaces.add(replaces)
+            if req.get("replaced_by"):
+                settled_replaces.add(int(r["id"]))
+        return on_the_way, on_the_way_refs, in_flight_replaces, settled_replaces
 
     @staticmethod
     def _chapters_on_the_way(con, series_id: int) -> Set[str]:

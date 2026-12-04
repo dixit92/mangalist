@@ -106,9 +106,33 @@ def _retire_filled(store) -> List[str]:
     return [f"{n} finding(s) no longer needed"] if n else []
 
 
+def _inside_roots(roots, paths) -> List[str]:
+    """Keep only *paths* inside one of *roots*: journal steps from filing or holding always have one side in a
+    staging or holding folder outside every library root, which should not be passed to :func:`folder_scopes`."""
+    import os
+    from pathlib import Path
+
+    bases: List[str] = []
+    for r in roots:
+        cand = {os.path.abspath(str(r.path))}
+        try:
+            cand.add(str(Path(r.path).resolve()))
+        except OSError:
+            pass
+        bases.extend(os.path.normcase(b).rstrip("/\\") for b in cand)
+    if not bases:
+        return []
+    out: List[str] = []
+    for p in paths:
+        norm = os.path.normcase(os.path.abspath(os.fspath(p)))
+        if any(norm == nb or norm.startswith(nb + os.sep) for nb in bases):
+            out.append(p)
+    return out
+
+
 def _scopes_after(store, records, journal_since) -> dict:
     """The folders a pass touched: each filed record's series (its row; the record's target folder when the row is
-    gone) and both sides of the journal steps written since *journal_since*."""
+    gone) and both sides of the journal steps written since *journal_since* (library-side paths only)."""
     from ..scanner import folder_scopes, journal_folders_since, merge_scopes, series_scopes
 
     roots = store.list_roots()
@@ -119,7 +143,7 @@ def _scopes_after(store, records, journal_since) -> dict:
     if journal_since is not None:
         try:
             paths, _mark = journal_folders_since(store, journal_since)
-            moved = folder_scopes(roots, paths)
+            moved = folder_scopes(roots, _inside_roots(roots, paths))
         except Exception:  # noqa: BLE001 - the filed series are still scanned
             _log.warning("Downloads: reading the journal for the after-filing scan failed", exc_info=True)
     return merge_scopes(known, loose, moved)
