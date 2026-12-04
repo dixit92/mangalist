@@ -188,3 +188,81 @@ def test_the_default_program_is_the_built_in_extensions_unless_suwayomi_was_set_
     assert settings.backend() == EXT
     with pytest.raises(ValueError):
         settings.set_backend("nope")
+
+
+def test_in_place_usual_group_replacement_same_chapter_id(db, chapters, tmp_path):
+    """An in-place update keeps the same chapter id: the provisional record's own REMOVED external_ref must not block
+    its usual-group replacement, while in-flight, already-replaced, cancelled, FILED, and normal sends stay blocked."""
+    root_dir = tmp_path / "lib"
+    series_a = root_dir / "A"
+    series_b = root_dir / "B"
+    series_a.mkdir(parents=True)
+    series_b.mkdir(parents=True)
+    (series_a / "Ch. 0004 [Unknown].cbz").write_bytes(b"provisional")
+    (series_b / "Ch. 0005 [Unknown].cbz").write_bytes(b"provisional")
+    root = db.add_root(str(root_dir), "Lib")
+    db.record_scan(root.id, root_dir, [store.SeriesSeen("A", None, 1), store.SeriesSeen("B", None, 1)])
+    sids = {s.rel_path: s.id for s in db.list_series()}
+    manga = SuwayomiManga(id=1, title="T", url="/m/1", source_id=SOURCE.id)
+
+    # Provisional record 1 for series A, chapter 4 (id=204): filed and REMOVED (file still on disk)
+    made, skipped = chapters.create_chapters(
+        sids["A"], [chapter(204, "4")], source=SOURCE, manga=manga, target_dir=str(series_a), batch="b1", backend=EXT,
+        extra_for={204: {"usual_group": "Official", "usual_until": "2099-01-01"}})
+    assert len(made) == 1 and not skipped
+    prov = made[0]
+    chapters.set_status(prov.id, S.DOWNLOADED, expect=(S.SENT,))
+    chapters.set_status(prov.id, S.FILED, expect=(S.DOWNLOADED,), filed_files=["Ch. 0004 [Unknown].cbz"])
+
+    # While provisional record is still FILED (host hasn't deleted its old CBZ), same-id replacement is blocked
+    made, skipped = chapters.create_chapters(
+        sids["A"], [chapter(204, "4")], source=SOURCE, manga=manga, target_dir=str(series_a), batch="b2", backend=EXT,
+        extra_for={204: {"replaces": prov.id, "replaces_group": "Unknown"}}, replacing=["4"])
+    assert not made and skipped == ["ch 4: already sent"]
+
+    chapters.set_status(prov.id, S.REMOVED, expect=(S.FILED,))
+
+    # Normal non-replacement send of same chapter id is still blocked
+    made, skipped = chapters.create_chapters(
+        sids["A"], [chapter(204, "4")], source=SOURCE, manga=manga, target_dir=str(series_a), batch="b3", backend=EXT)
+    assert not made and skipped == ["ch 4: already sent"]
+
+    # Usual-group replacement of the REMOVED provisional record with the SAME chapter id IS created
+    made, skipped = chapters.create_chapters(
+        sids["A"], [chapter(204, "4")], source=SOURCE, manga=manga, target_dir=str(series_a), batch="b4", backend=EXT,
+        extra_for={204: {"replaces": prov.id, "replaces_group": "Unknown"}}, replacing=["4"])
+    assert len(made) == 1 and not skipped and made[0].info_hash == "204"
+    repl = made[0]
+
+    # While replacement is in flight (SENT), another replacement send is blocked as 'already on its way'
+    made, skipped = chapters.create_chapters(
+        sids["A"], [chapter(204, "4")], source=SOURCE, manga=manga, target_dir=str(series_a), batch="b5", backend=EXT,
+        extra_for={204: {"replaces": prov.id, "replaces_group": "Unknown"}}, replacing=["4"])
+    assert not made and skipped == ["ch 4: already on its way"]
+
+    # Once replacement is FILED / REMOVED, another replacement send with the same chapter id is blocked
+    (series_a / "Ch. 0004 [Official].cbz").write_bytes(b"official")
+    chapters.set_status(repl.id, S.DOWNLOADED, expect=(S.SENT,))
+    chapters.set_status(repl.id, S.FILED, expect=(S.DOWNLOADED,), filed_files=["Ch. 0004 [Official].cbz"])
+    chapters.set_status(repl.id, S.REMOVED, expect=(S.FILED,))
+    chapters.note_usual_copy(prov.id, repl.id)
+    made, skipped = chapters.create_chapters(
+        sids["A"], [chapter(204, "4")], source=SOURCE, manga=manga, target_dir=str(series_a), batch="b6", backend=EXT,
+        extra_for={204: {"replaces": prov.id, "replaces_group": "Unknown"}}, replacing=["4"])
+    assert not made and skipped == ["ch 4: already sent"]
+
+    # Series B: cancelled replacement with same chapter id blocks further replacements
+    (prov_b,), _ = chapters.create_chapters(
+        sids["B"], [chapter(305, "5")], source=SOURCE, manga=manga, target_dir=str(series_b), batch="b7", backend=EXT,
+        extra_for={305: {"usual_group": "Official", "usual_until": "2099-01-01"}})
+    chapters.set_status(prov_b.id, S.DOWNLOADED, expect=(S.SENT,))
+    chapters.set_status(prov_b.id, S.FILED, expect=(S.DOWNLOADED,), filed_files=["Ch. 0005 [Unknown].cbz"])
+    chapters.set_status(prov_b.id, S.REMOVED, expect=(S.FILED,))
+    (repl_b,), _ = chapters.create_chapters(
+        sids["B"], [chapter(305, "5")], source=SOURCE, manga=manga, target_dir=str(series_b), batch="b8", backend=EXT,
+        extra_for={305: {"replaces": prov_b.id, "replaces_group": "Unknown"}}, replacing=["5"])
+    chapters.cancel(repl_b.id)
+    made, skipped = chapters.create_chapters(
+        sids["B"], [chapter(305, "5")], source=SOURCE, manga=manga, target_dir=str(series_b), batch="b9", backend=EXT,
+        extra_for={305: {"replaces": prov_b.id, "replaces_group": "Unknown"}}, replacing=["5"])
+    assert not made and skipped == ["ch 5: already sent"]

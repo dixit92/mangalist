@@ -182,6 +182,8 @@ class Watched:
     source_id: str
     path: str                           # where its file is now (absolute)
     until: str                          # the last day of the watch
+    external_ref: str = ""              # the provisional record's chapter id (same id on in-place source update)
+    status: str = ""                    # FILED (program still holds its copy) | REMOVED (program deleted it)
 
 
 def watched(db, ledger, series_id: int, now: Optional[datetime] = None) -> List[Watched]:
@@ -223,7 +225,7 @@ def watched(db, ledger, series_id: int, now: Optional[datetime] = None) -> List[
         if path is None or not (os.path.normcase(path).startswith(os.path.normcase(series_dir.rstrip(os.sep)) + os.sep)):
             continue                    # its file is gone (deleted, held, moved out): nothing to replace
         out.append(Watched(rid, rec.wanted_chapters[0], rec.group, usual, str(req.get("source_id") or ""), path,
-                           until))
+                           until, rec.info_hash, rec.status))
     return out
 
 
@@ -275,6 +277,9 @@ def usual_copies(chapters: Sequence[SuwayomiChapter], watch: Sequence[Watched], 
             continue
         copy = next((ch for ch in per.get(number, {}).values() if same_group(ch.scanlator, w.usual)), None)
         if copy is not None:
+            if w.status == DownloadStatus.FILED and w.external_ref and str(copy.id) == w.external_ref:
+                notes.append(f"ch {w.number}: waiting for the previous copy to be removed from the download folder")
+                continue
             if int(copy.id) not in queued:
                 pairs.append((w, copy))
             continue
