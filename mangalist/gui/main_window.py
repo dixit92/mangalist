@@ -47,7 +47,6 @@ from ..scanner import (
     RootScan,
     apply_kind_hint,
     folder_scopes,
-    journal_folders_since,
     journal_mark,
     merge_scopes,
     scan_and_record_library,
@@ -481,6 +480,69 @@ def _norm_folder(path) -> str:
     return os.path.normcase(os.path.normpath(str(path)))
 
 
+def _rename_journal_folders_since(db, mark, roots: Sequence[Root],
+                                  undone_seen: Optional[Set[int]] = None) -> Tuple[List[str], Tuple[int, str]]:
+    """Sources and destinations of Renamer plans (``PLAN_REASON``) belonging to *roots* added or changed since *mark*,
+    filtered to paths inside *roots* so unrelated chapter arrivals, extension-host staging paths and other roots'
+    journal plans are never pulled into ``_on_library_renamed``'s scan scope."""
+    from ..renamer import PLAN_REASON as RENAME_PLAN_REASON
+
+    now = journal_mark(db)
+    if mark is None or not roots:
+        return [], now
+    root_bases: Set[str] = set()
+    for r in roots:
+        root_bases.add(_norm_folder(r.path))
+        try:
+            root_bases.add(_norm_folder(Path(r.path).resolve()))
+        except OSError:
+            pass
+    root_prefixes = tuple(b.rstrip(os.sep) + os.sep for b in root_bases)
+
+    def _in_roots(path: str) -> bool:
+        norm = _norm_folder(path)
+        return any(norm.startswith(prefix) for prefix in root_prefixes)
+
+    def _plan_matches_root(plan_root: Optional[str]) -> bool:
+        if not plan_root:
+            return True
+        if _norm_folder(plan_root) in root_bases:
+            return True
+        try:
+            return _norm_folder(Path(plan_root).resolve()) in root_bases
+        except OSError:
+            return False
+
+    paths: List[str] = []
+    with db.connect() as con:
+        rows = con.execute(
+            "SELECT s.id, s.plan_id, s.state, s.updated_at, s.src, s.dst, p.root_path"
+            " FROM journal_steps s"
+            " JOIN journal_plans p ON p.id = s.plan_id"
+            " WHERE p.reason = ? AND ("
+            "   s.id > ? OR s.updated_at > ?"
+            "   OR (s.state = 'undone' AND s.updated_at >= ?)"
+            " )"
+            " ORDER BY s.id",
+            (RENAME_PLAN_REASON, int(mark[0]), str(mark[1]), str(mark[1])),
+        ).fetchall()
+    seen_undone = undone_seen if undone_seen is not None else set()
+    for r in rows:
+        if not _plan_matches_root(r["root_path"]):
+            continue
+        is_new_or_newer = int(r["id"]) > int(mark[0]) or str(r["updated_at"]) > str(mark[1])
+        if not is_new_or_newer:
+            # Same-second undo fallback: include once per undone step id.
+            if r["state"] != "undone" or int(r["id"]) in seen_undone:
+                continue
+        if r["state"] == "undone":
+            seen_undone.add(int(r["id"]))
+        for p in (r["src"], r["dst"]):
+            if p and _in_roots(p):
+                paths.append(p)
+    return paths, now
+
+
 def _when(moment: Optional[datetime.datetime]) -> str:
     """``03:30`` today, ``Oct 7 19:21`` before."""
     if moment is None:
@@ -552,6 +614,7 @@ class MainWindow(QMainWindow):
             self._journal_seen = journal_mark(self._db)
         except Exception:  # noqa: BLE001 - without it a rename rescans its whole library
             self._journal_seen = None
+        self._journal_undone_seen: Set[int] = set()
         win = self._cfg.get("window") or {}
         self.resize(int(win.get("w", 1440)), int(win.get("h", 900)))
 
@@ -1901,7 +1964,9 @@ class MainWindow(QMainWindow):
         self._pending_mp_sync_roots.update(r.id for r in roots)
         scopes: Dict[int, Optional[set]] = {}
         try:
-            paths, self._journal_seen = journal_folders_since(self._db, self._journal_seen)
+            paths, self._journal_seen = _rename_journal_folders_since(
+                self._db, self._journal_seen, roots, self._journal_undone_seen
+            )
             scopes = {rid: names for rid, names in folder_scopes(roots, paths).items()}
         except Exception:  # noqa: BLE001 - read the libraries whole
             _log.warning("Reading the renamed folders from the journal failed", exc_info=True)
