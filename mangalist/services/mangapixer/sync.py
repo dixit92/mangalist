@@ -23,10 +23,12 @@ After the libraries are synced, roots without a manual mapping are mapped automa
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from ...store.db import utcnow
 from ...store.mangapixer import LibraryRow, MangaPixerCache
@@ -67,6 +69,7 @@ class SyncResult:
     token_rejected: bool = False
     mappings: Dict[int, Any] = field(default_factory=dict)
     carried: List[Any] = field(default_factory=list)   # mangalist.identity.carry.CarryResult (carriedFrom)
+    reconciled: int = 0                                # unconfirmed links_cache / series.mu_id healed from MangaPixer
 
     @property
     def renamed(self) -> List[Tuple[Any, Any]]:
@@ -79,7 +82,8 @@ class SyncResult:
                                "archives_dropped": s.archives_dropped, "error": s.error}
                               for s in self.libraries],
                 "token_rejected": self.token_rejected,
-                "series_carried": sum(1 for c in self.carried if c.carried)}
+                "series_carried": sum(1 for c in self.carried if c.carried),
+                "links_reconciled": self.reconciled}
 
 
 def is_folder(item: Dict[str, Any]) -> bool:
@@ -192,6 +196,142 @@ def _apply_carries(cache: MangaPixerCache, result: "SyncResult") -> None:
         _log.warning("MangaPixer: applying the carriedFrom pairs to MangaList's series failed", exc_info=True)
 
 
+def _confirmed_mu_record(res) -> Optional[Tuple[int, Dict[str, Any]]]:
+    """``(mu_id, record)`` when *res* is a direct (non-inherited) Confirmed MangaUpdates item from MangaPixer."""
+    if res is None or res.inherited or res.link_state != "Confirmed":
+        return None
+    rec = res.record
+    if not isinstance(rec, dict) or rec.get("provider") != "mangaupdates":
+        return None
+    raw_id = rec.get("externalId")
+    if raw_id is None:
+        return None
+    try:
+        return int(str(raw_id).strip()), rec
+    except (TypeError, ValueError):
+        return None
+
+
+def reconcile_unconfirmed_links(cache: MangaPixerCache, *, skip_folders: Iterable[str] = ()) -> int:
+    """Heal unconfirmed (``mu_confirmed = 0``) ``links_cache`` and ``series.mu_id`` rows that disagree with a direct
+    Confirmed MangaUpdates link in MangaPixer's export. User-confirmed (``mu_confirmed = 1``) links are never modified.
+    *skip_folders* preserves a target folder's own link when ``carriedFrom`` explicitly kept it."""
+    from .resolve import Resolver
+
+    store = cache.store
+    resolver = Resolver(cache)
+    skipped = {os.path.normcase(os.path.normpath(str(f))) for f in skip_folders if f}
+    reconciled = 0
+    handled_series: set = set()
+    with store.connect() as con:
+        link_rows = con.execute(
+            "SELECT folder, mu_id, mu_confirmed FROM links_cache WHERE mu_confirmed = 0"
+        ).fetchall()
+        for row in link_rows:
+            if skipped and os.path.normcase(os.path.normpath(str(row["folder"]))) in skipped:
+                located = store._locate(row["folder"])
+                if located is not None:
+                    srow = con.execute(
+                        "SELECT id FROM series WHERE root_id = ? AND rel_path = ?",
+                        located,
+                    ).fetchone()
+                    if srow is not None:
+                        handled_series.add(srow["id"])
+                continue
+            located = store._locate(row["folder"])
+            if located is None:
+                continue
+            root_id, rel_path = located
+            confirmed = _confirmed_mu_record(resolver.resolve(root_id, rel_path))
+            if confirmed is None:
+                continue
+            mp_mu_id, rec = confirmed
+            srow = con.execute(
+                "SELECT id, mu_id, mu_confirmed FROM series WHERE root_id = ? AND rel_path = ?",
+                (root_id, rel_path),
+            ).fetchone()
+            if srow is not None and srow["mu_confirmed"]:
+                handled_series.add(srow["id"])
+                continue
+            cur_id = row["mu_id"]
+            if cur_id is not None and int(cur_id) == mp_mu_id:
+                if srow is not None and not srow["mu_confirmed"] and srow["mu_id"] != mp_mu_id:
+                    con.execute("UPDATE series SET mu_id = ?, mu_confirmed = 0 WHERE id = ? AND mu_confirmed = 0",
+                                (mp_mu_id, srow["id"]))
+                    reconciled += 1
+                if srow is not None:
+                    handled_series.add(srow["id"])
+                continue
+            lic = rec.get("licensedEn")
+            lic_int = None if not isinstance(lic, bool) else (1 if lic else 0)
+            alts = [str(a).strip() for a in (rec.get("altTitles") or []) if isinstance(a, str) and a.strip()]
+            cur = con.execute(
+                "UPDATE links_cache"
+                " SET mu_id = ?, mu_title = ?, mu_url = ?, licensed = ?, mu_confirmed = 0,"
+                "     mu_associated = ?, mu_score = 0.0,"
+                "     scan_latest_chapter = NULL, publisher_name = NULL,"
+                "     publisher_chapters = NULL, publisher_volumes = NULL, publisher_status = NULL,"
+                "     scan_latest_volume = NULL, anilist_id = NULL, anilist_chapters = NULL,"
+                "     anilist_volumes = NULL, completed_in_origin = NULL,"
+                "     mu_band = NULL, mu_reasons = '[]'"
+                " WHERE folder = ? AND mu_confirmed = 0",
+                (
+                    mp_mu_id,
+                    str(rec.get("title") or ""),
+                    str(rec.get("siteUrl") or ""),
+                    lic_int,
+                    json.dumps(alts, ensure_ascii=False),
+                    row["folder"],
+                ),
+            )
+            if cur.rowcount:
+                reconciled += 1
+                if srow is not None:
+                    con.execute(
+                        "UPDATE series SET mu_id = ?, mu_confirmed = 0 WHERE id = ? AND mu_confirmed = 0",
+                        (mp_mu_id, srow["id"]),
+                    )
+                    handled_series.add(srow["id"])
+                _log.info("MangaPixer reconcile: %s unconfirmed MU %s -> confirmed MU %s",
+                          row["folder"], cur_id, mp_mu_id)
+
+        series_rows = con.execute(
+            "SELECT id, root_id, rel_path, mu_id FROM series"
+            " WHERE status = 'present' AND mu_confirmed = 0 AND mu_id IS NOT NULL"
+        ).fetchall()
+        for srow in series_rows:
+            if srow["id"] in handled_series:
+                continue
+            confirmed = _confirmed_mu_record(resolver.resolve(srow["root_id"], srow["rel_path"]))
+            if confirmed is None:
+                continue
+            mp_mu_id, _rec = confirmed
+            if int(srow["mu_id"]) == mp_mu_id:
+                continue
+            cur = con.execute(
+                "UPDATE series SET mu_id = ?, mu_confirmed = 0 WHERE id = ? AND mu_confirmed = 0",
+                (mp_mu_id, srow["id"]),
+            )
+            if cur.rowcount:
+                reconciled += 1
+                _log.info("MangaPixer reconcile: series %d (%s) unconfirmed MU %s -> confirmed MU %s",
+                          srow["id"], srow["rel_path"], srow["mu_id"], mp_mu_id)
+    if reconciled:
+        _log.info("MangaPixer: reconciled %d mismatched unconfirmed link(s)", reconciled)
+    return reconciled
+
+
+def _reconcile_links(cache: MangaPixerCache, result: "SyncResult") -> None:
+    try:
+        kept_links = [
+            str(c.new_folder) for c in result.carried
+            if getattr(c, "new_folder", None) and "link" in (getattr(c, "kept", None) or ())
+        ]
+        result.reconciled = reconcile_unconfirmed_links(cache, skip_folders=kept_links)
+    except Exception:  # noqa: BLE001 - reconciliation must not fail the sync itself
+        _log.warning("MangaPixer: reconciling mismatched unconfirmed links failed", exc_info=True)
+
+
 def sync_all(cache: MangaPixerCache, client: Optional[mpc.MangaPixerClient] = None, force_full: bool = False,
              progress: Optional[ProgressFn] = None, should_stop: Optional[StopFn] = None,
              manual: bool = False, list_series: Optional[Callable[[int], List[str]]] = None,
@@ -288,6 +428,7 @@ def _sync_all(cache: MangaPixerCache, client, force_full, progress, should_stop,
         except Exception:  # noqa: BLE001 - a mapping problem must not lose the synced data
             _log.exception("MangaPixer: automatic mapping failed")
         _apply_carries(cache, result)
+        _reconcile_links(cache, result)
         n = len(result.libraries)
         if failed:
             result.status = "error"

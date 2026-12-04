@@ -431,12 +431,14 @@ class MangaTableModel(QAbstractTableModel):
         first, last = top_left.row(), bottom_right.row()
         n = len(self._entries)
         keys = [id(self._entries[r]) for r in range(max(first, 0), min(last, n - 1) + 1)]
+        not_state_col = top_left.column() == bottom_right.column() and top_left.column() in NOT_STATE_INPUTS
         for k in keys:                  # what a cell shows changed: its sort keys go (cheap; any column)
             self._sort_keys.pop(k, None)
-            self._aliases.pop(k, None)
+            if not not_state_col:
+                self._aliases.pop(k, None)
         if self._pushing:
             return                      # a push's own repaint (or the same rows again): the states stay
-        if top_left.column() == bottom_right.column() and top_left.column() in NOT_STATE_INPUTS:
+        if not_state_col:
             return                      # the Dupe / Library / Rename column alone: the state does not read them
         if roles and {int(r) for r in roles} <= NOT_STATE_ROLES:
             return                      # a tint (the row being looked up) or the mode chip
@@ -788,14 +790,38 @@ class MangaTableModel(QAbstractTableModel):
             return ()
         return tuple(self._dupe_map.get(e.mu_title.strip().lower(), ()))
 
+    def _emit_column_rows(self, rows: List[int], col: int, roles: List[int]) -> None:
+        """Emit ``dataChanged`` on *col* only for contiguous runs of *rows* (avoids proxy re-filtering all rows)."""
+        if not rows:
+            return
+        start = prev = rows[0]
+        for r in rows[1:]:
+            if r == prev + 1:
+                prev = r
+                continue
+            self.dataChanged.emit(self.index(start, col), self.index(prev, col), roles)
+            start = prev = r
+        self.dataChanged.emit(self.index(start, col), self.index(prev, col), roles)
+
     def set_same_series(self, report) -> None:
         """The series held in two folders (a :class:`mangalist.same_series.SameSeriesReport`): from now on they - and
         no longer a shared MangaUpdates title - make the Duplicates cell, the chip's count and :meth:`duplicate_series`."""
-        self._same = {f: [(c.folder, c.where) for c in copies] for f, copies in report.others_by_folder().items()}
-        self._same_pairs = [(p.key, p.title, p.folders, (p.a.root_id, p.b.root_id)) for p in report.pairs]
-        if self._entries:
-            self.dataChanged.emit(self.index(0, COL_DUPE), self.index(len(self._entries) - 1, COL_DUPE),
-                                  [Qt.DisplayRole, Qt.ToolTipRole, Qt.UserRole])
+        new_same = {f: [(c.folder, c.where) for c in copies] for f, copies in report.others_by_folder().items()}
+        new_pairs = [(p.key, p.title, p.folders, (p.a.root_id, p.b.root_id)) for p in report.pairs]
+        if self._same is not None and new_same == self._same and new_pairs == self._same_pairs:
+            return
+        old_same = self._same
+        if old_same is None:
+            before_dupes = {r for r in range(len(self._entries)) if self.is_duplicate(r)}
+            self._same = new_same
+            self._same_pairs = new_pairs
+            changed = [r for r in range(len(self._entries)) if (r in before_dupes) or bool(self._same_others(r))]
+        else:
+            flipped = {f for f in set(new_same) | set(old_same) if new_same.get(f) != old_same.get(f)}
+            self._same = new_same
+            self._same_pairs = new_pairs
+            changed = [r for r, e in enumerate(self._entries) if str(e.folder) in flipped]
+        self._emit_column_rows(changed, COL_DUPE, [Qt.DisplayRole, Qt.ToolTipRole, Qt.UserRole])
 
     def _same_others(self, row: int) -> List[Tuple[str, str]]:
         return (self._same or {}).get(str(self._entries[row].folder), []) if self.in_scope(row) else []
@@ -829,10 +855,13 @@ class MangaTableModel(QAbstractTableModel):
 
     def set_duplicate_file_counts(self, counts: Dict[str, Tuple[int, int]]) -> None:
         """Per series folder: how many volume and chapter numbers are held by more than one file."""
-        self._dupe_files = {str(k): (int(v[0]), int(v[1])) for k, v in counts.items()}
-        if self._entries:
-            self.dataChanged.emit(self.index(0, COL_DUPE), self.index(len(self._entries) - 1, COL_DUPE),
-                                  [Qt.DisplayRole, Qt.ToolTipRole, Qt.UserRole])
+        new = {str(k): (int(v[0]), int(v[1])) for k, v in counts.items() if int(v[0]) or int(v[1])}
+        if new == self._dupe_files:
+            return
+        flipped = {f for f in set(new) | set(self._dupe_files) if new.get(f, (0, 0)) != self._dupe_files.get(f, (0, 0))}
+        self._dupe_files = new
+        changed = [r for r, e in enumerate(self._entries) if str(e.folder) in flipped]
+        self._emit_column_rows(changed, COL_DUPE, [Qt.DisplayRole, Qt.ToolTipRole, Qt.UserRole])
 
     def set_rename_counts(self, counts: Dict[str, int]) -> None:
         """Per series folder: how many files the renamer would rename (Rename pending: a flag in the State column, the
@@ -852,9 +881,7 @@ class MangaTableModel(QAbstractTableModel):
                                       _STATE_ROLES)
             finally:
                 self._pushing = False
-        if self._entries:
-            self.dataChanged.emit(self.index(0, COL_RENAME), self.index(len(self._entries) - 1, COL_RENAME),
-                                  [Qt.DisplayRole, Qt.ToolTipRole, Qt.UserRole])
+        self._emit_column_rows(rows, COL_RENAME, [Qt.DisplayRole, Qt.ToolTipRole, Qt.UserRole])
 
     def set_mode_chips(self, chips: Mapping[str, str]) -> None:
         """folder -> the automatic-downloads chip its Title cell shows (the series' own mode, where it differs from

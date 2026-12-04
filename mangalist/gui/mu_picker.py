@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -13,27 +13,38 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
-    QMessageBox,
     QPushButton,
     QVBoxLayout,
 )
 
+from .. import mu_client
 from ..mu_client import search_series
+from .background import start_call
+
+_ORIG_SEARCH_SERIES = search_series
 
 
 class MuPickerDialog(QDialog):
     """Shows candidate MangaUpdates matches and lets the user pick one.
 
     After ``exec()``, read ``.selected`` for the chosen record dict, or None.
+    Searches run off the UI thread via *background* (defaults to :func:`start_call`) so the dialog
+    never freezes the Qt event loop while waiting on MangaUpdates.
     """
 
-    def __init__(self, initial_query: str, candidates: List[Dict[str, Any]], parent=None):
+    def __init__(self, initial_query: str, candidates: Optional[List[Dict[str, Any]]] = None, parent=None, *,
+                 search_fn: Optional[Callable[..., List[Dict[str, Any]]]] = None,
+                 background: Optional[Callable[..., Any]] = None):
         super().__init__(parent)
         self.setWindowTitle("Select MangaUpdates Match")
         self.setMinimumWidth(560)
         self.setMinimumHeight(400)
         self.selected: Optional[Dict[str, Any]] = None
-        self._candidates = list(candidates)
+        self._candidates: List[Dict[str, Any]] = []
+        self._search_fn = search_fn
+        self._background = background or start_call
+        self._call: Any = None
+        self._search_gen = 0
 
         layout = QVBoxLayout(self)
 
@@ -61,9 +72,28 @@ class MuPickerDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
-        self._populate(self._candidates)
+        if candidates is None:
+            if initial_query.strip():
+                self._do_search()
+            else:
+                self._populate([])
+        else:
+            self._populate(list(candidates))
 
     # ------------------------------------------------------------------
+
+    def _resolve_search_fn(self) -> Callable[..., List[Dict[str, Any]]]:
+        if self._search_fn is not None:
+            return self._search_fn
+        if search_series is not _ORIG_SEARCH_SERIES:
+            return search_series
+        return mu_client.search_series
+
+    def _abandon_search(self) -> None:
+        self._search_gen += 1
+        call, self._call = self._call, None
+        if call is not None and hasattr(call, "abandon"):
+            call.abandon()
 
     def _populate(self, records: List[Dict[str, Any]]) -> None:
         self._list.clear()
@@ -91,17 +121,33 @@ class MuPickerDialog(QDialog):
         query = self._search_edit.text().strip()
         if not query:
             return
+        self._abandon_search()
+        gen = self._search_gen
+        fn = self._resolve_search_fn()
         self._status.setText("Searching…")
         self._search_btn.setEnabled(False)
-        self.repaint()
-        try:
-            results = search_series(query, page_size=15)
-            self._populate(results)
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self, "Search failed", str(exc))
-            self._status.setText("Search failed")
-        finally:
+        token = object()
+        self._call = token
+
+        def on_done(results) -> None:
+            if gen != self._search_gen:
+                return
+            self._populate(list(results or ()))
+
+        def on_error(message: str) -> None:
+            if gen != self._search_gen:
+                return
+            self._status.setText(f"Search failed: {message}" if message else "Search failed")
+
+        def on_finished() -> None:
+            if gen != self._search_gen:
+                return
+            self._call = None
             self._search_btn.setEnabled(True)
+
+        call = self._background(lambda: fn(query, page_size=15), on_done, on_error, on_finished)
+        if self._call is token:
+            self._call = call
 
     def _accept_selection(self) -> None:
         item = self._list.currentItem()
@@ -109,3 +155,7 @@ class MuPickerDialog(QDialog):
             return
         self.selected = item.data(Qt.UserRole)
         self.accept()
+
+    def done(self, result: int) -> None:
+        self._abandon_search()
+        super().done(result)
