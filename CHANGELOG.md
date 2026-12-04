@@ -7,6 +7,16 @@ push the tag. CI refuses a tag without its section here and uses the section as 
 
 ## [Unreleased]
 
+## [2026.12.0] - 2026-12-04
+
+The seventieth MangaList release (testing build): fixes from a live-run audit — post-rename and post-move MangaUpdates lookups wait for MangaPixer sync, usual-group replacements handle in-place chapter updates, library exclusions match bracketed folder names, and `Fix MU match` and arrival rescans no longer stall the UI.
+
+- **Post-rename and post-move MangaUpdates sync race fixed.** Moving a series to another library or renaming its folder now waits for MangaPixer sync to finish before looking up MangaUpdates, so a series that already carries a confirmed MangaUpdates link in MangaPixer is no longer mislinked to a wrong search hit. MangaPixer sync also reconciles mismatched unconfirmed links (`mu_confirmed = 0`) against MangaPixer's confirmed MangaUpdates ID while preserving user-confirmed links and kept-link (`carriedFrom`) targets.
+- **Usual-group replacement handles in-place chapter updates.** When a source updates a provisional chapter in place under the same chapter ID (keeping the same `external_ref`), re-queuing the usual group's replacement is no longer blocked in an "already sent" loop after the provisional copy is removed, while active, filed, settled, and cancelled replacements remain guarded against duplicates.
+- **Library exclusions match bracketed folder names.** Excluding a folder whose name contains `[...]` (such as an alternate English title in square brackets) now escapes glob metacharacters cleanly, and existing unescaped bracketed exclusions stored in settings match the literal folder name without breaking wildcard globs (`[abc]`, `[0-9]`, `[!A]*`).
+- **Responsive UI during `Fix MU match` and targeted arrival rescans.** `Fix MU match` now runs MangaUpdates search and detail lookups off the UI thread, and targeted arrival rescans preload volume claims in the background worker and emit minimal row updates instead of repainting the entire table.
+- **Scoped post-rename rescans and quieter headless logs.** Library renames now rescan only folders from the affected library's rename plans instead of unrelated journal entries, and the headless arrival job filters non-library staging and holding paths before logging `Scan scope`.
+
 ## [2026.11.9] - 2026-11-24
 
 The sixty-ninth MangaList release (testing build): a slimmer List context menu with grouped submenus, interactive Details panel actions, a contextual multi-select bulk bar, a `Ctrl+K` quick actions palette, and a skip-rename prefix filter.
