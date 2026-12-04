@@ -422,6 +422,28 @@ def test_exclude_from_its_library_adds_an_anchored_pattern_and_rescans_that_root
     assert win.exclude_from_library([entry]) == 0                                # already excluded: nothing added
 
 
+def test_exclude_from_library_escapes_brackets_and_matches_folder(make_window, tmp_path):
+    from mangalist.store.exclusions import ExclusionSet
+
+    lib = tmp_path / "Library"
+    rel = "Sample Series [English Title]/Side"
+    target = lib / rel
+    target.mkdir(parents=True)
+    win = make_window(entries=False)
+    root = win._db.add_root(str(lib))
+    entry = _entry("Side")
+    entry.folder, entry.root_id = target, root.id
+    win._start_scan = lambda roots=None, scopes=None: None
+    win.confirm_exclude = lambda names: True
+    assert win.exclude_from_library([entry]) == 1
+    patterns = win._db.get_root(root.id).exclusions
+    assert patterns == ["Sample Series [[]English Title[]]/Side/**"]
+    ex = ExclusionSet(patterns)
+    assert ex.excludes(rel, is_dir=True)
+    assert ex.excludes(f"{rel}/Extra.cbz", is_dir=False)
+    assert not ex.excludes("Sample Series [English Title]/Main/Vol. 001.cbz", is_dir=False)
+
+
 def test_the_last_column_is_never_squeezed_below_its_header(make_window, qapp):
     # owner, 2026-10-11: "the last column gets cut off" / "I cannot drag the last column back to the viewable area" -
     # the stretched last column got only what was left of the view (its header read "LAS"), its right edge at the

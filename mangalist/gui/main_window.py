@@ -1682,7 +1682,10 @@ class MainWindow(QMainWindow):
 
     def _exclusion_for(self, entry) -> Optional[Tuple[Root, str]]:
         """(the entry's root, the anchored pattern for its folder): ``<folder>/**`` hides that folder (and itself) in
-        that root only - a pattern without a ``/`` would hide every folder of that name."""
+        that root only - a pattern without a ``/`` would hide every folder of that name; glob metacharacters such as
+        ``[English Title]`` brackets are escaped so standard scheme folder names match literally."""
+        from ..store.exclusions import folder_pattern
+
         root = next((r for r in self._roots() if r.id == getattr(entry, "root_id", None)), None)
         if root is None:
             return None
@@ -1690,7 +1693,7 @@ class MainWindow(QMainWindow):
             rel = Path(entry.folder).resolve().relative_to(Path(root.path).resolve()).as_posix()
         except ValueError:
             return None
-        return (root, f"{rel}/**") if rel and rel != "." else None
+        return (root, folder_pattern(rel)) if rel and rel != "." else None
 
     def confirm_exclude(self, names: Sequence[str]) -> bool:
         """Ask before excluding (tests answer for the owner by replacing this on the window)."""
