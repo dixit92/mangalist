@@ -10,6 +10,7 @@ from __future__ import annotations
 import datetime
 import logging
 import os
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -55,7 +56,7 @@ from ..scanner import (
 )
 from ..store import Journal, Root, RootError
 from ..unbundled import UnbundledFolders
-from ..volume_contents import ClaimsByFolder
+from ..volume_contents import ClaimsByFolder, safe_load_claims
 from . import lanes
 from .app_icon import build_app_icon
 from .downloads_backend import create_backend as create_downloads_backend
@@ -99,6 +100,125 @@ def root_of(path: str, roots: Sequence[Root]) -> Optional[Root]:
     return best
 
 
+class _WindowClaims(ClaimsByFolder):
+    """Thread-safe :class:`ClaimsByFolder` supporting background preloading and per-folder invalidation so a targeted
+    arrival rescan never re-parses the whole library's missing archives on the UI thread."""
+
+    def __init__(self, db):
+        super().__init__(db)
+        self._lock = threading.RLock()
+        self._stale_folders: Set[str] = set()
+        self._partial: Dict[int, Tuple[Any, ...]] = {}
+
+    def reset(self) -> None:
+        with self._lock:
+            super().reset()
+            self._stale_folders.clear()
+            self._partial.clear()
+
+    def apply_full(self, claims: Dict[int, Tuple[Any, ...]],
+                   series_by_folder: Optional[Dict[str, Optional[int]]] = None) -> None:
+        with self._lock:
+            self._claims = dict(claims)
+            self._series = dict(series_by_folder) if series_by_folder is not None else {}
+            self._stale_folders.clear()
+            self._partial.clear()
+
+    def apply_partial(self, folders: Iterable[Any], claims_by_sid: Dict[int, Tuple[Any, ...]],
+                      series_by_folder: Dict[str, Optional[int]]) -> None:
+        with self._lock:
+            for folder in folders:
+                key = str(folder)
+                self._stale_folders.discard(key)
+                old_sid = self._series.pop(key, None)
+                if old_sid is not None and old_sid not in claims_by_sid:
+                    if self._claims is not None:
+                        self._claims.pop(old_sid, None)
+                    self._partial.pop(old_sid, None)
+            for key, sid in series_by_folder.items():
+                self._stale_folders.discard(key)
+                self._series[key] = sid
+                if sid is not None:
+                    val = claims_by_sid.get(sid, ())
+                    if self._claims is not None:
+                        if val:
+                            self._claims[sid] = val
+                        else:
+                            self._claims.pop(sid, None)
+                    else:
+                        self._partial[sid] = val
+
+    def invalidate_folders(self, folders: Iterable[Any]) -> None:
+        """Mark only *folders* stale when claims are already loaded (fallback when no background preload ran)."""
+        with self._lock:
+            if self._claims is None:
+                for folder in folders:
+                    key = str(folder)
+                    old_sid = self._series.pop(key, None)
+                    if old_sid is not None:
+                        self._partial.pop(old_sid, None)
+                return
+            for folder in folders:
+                key = str(folder)
+                old_sid = self._series.pop(key, None)
+                if old_sid is not None:
+                    self._claims.pop(old_sid, None)
+                self._stale_folders.add(key)
+
+    def _lookup_sid(self, key: str) -> Optional[int]:
+        try:
+            row = self.store.series_for_folder(key)
+        except Exception:  # noqa: BLE001 - not scanned into the store: no records
+            row = None
+        return row.id if row is not None else None
+
+    def of(self, folder) -> Tuple[Any, ...]:
+        key = str(folder)
+        with self._lock:
+            if self._claims is not None:
+                if key not in self._stale_folders:
+                    if key in self._series:
+                        sid = self._series[key]
+                        return self._claims.get(sid, ()) if sid is not None else ()
+                    if not self._claims:
+                        return ()
+                    sid = self._lookup_sid(key)
+                    self._series[key] = sid
+                    return self._claims.get(sid, ()) if sid is not None else ()
+                sid = self._lookup_sid(key)
+                self._series[key] = sid
+                self._stale_folders.discard(key)
+                if sid is None:
+                    return ()
+                loaded = safe_load_claims(self.store, series_ids=[sid])
+                val = loaded.get(sid, ())
+                if val:
+                    self._claims[sid] = val
+                else:
+                    self._claims.pop(sid, None)
+                return val
+            if key in self._series:
+                sid = self._series[key]
+                if sid is None:
+                    return ()
+                if sid in self._partial:
+                    return self._partial[sid]
+            claims = self._claims = safe_load_claims(self.store)
+            if self._partial:
+                for sid, val in self._partial.items():
+                    if val:
+                        claims[sid] = val
+                    else:
+                        claims.pop(sid, None)
+                self._partial.clear()
+            if not claims:
+                return ()
+            if key not in self._series:
+                self._series[key] = self._lookup_sid(key)
+            sid = self._series[key]
+            return claims.get(sid, ()) if sid is not None else ()
+
+
 class _ScanStopped(Exception):
     """The window closed during a scan."""
 
@@ -115,12 +235,18 @@ class ScanWorker(QObject):
     failed = Signal(str)
     waiting = Signal()                      # the headless runner is scanning: this scan waits for it
 
-    def __init__(self, roots: Sequence[Root], db=None, scopes: Optional[Dict[int, Optional[set]]] = None):
+    def __init__(self, roots: Sequence[Root], db=None, scopes: Optional[Dict[int, Optional[set]]] = None, *,
+                 recorded: Optional[_WindowClaims] = None):
         super().__init__()
         self._roots = list(roots)
         self._db = db
         self._scopes = scopes
+        self._recorded = recorded
+        self._claims_preloaded: Set[int] = set()
         self._stop = False
+
+    def claims_preloaded(self, rs: RootScan) -> bool:
+        return id(rs) in self._claims_preloaded
 
     def stop(self) -> None:
         """Abandon the scan at the next folder (the root being read is not recorded; roots done stay recorded)."""
@@ -136,10 +262,40 @@ class ScanWorker(QObject):
             raise _ScanStopped()
         self.root_started.emit(number, count, name)
 
+    def _preload_claims(self, rs: RootScan, renamed) -> None:
+        """Refresh recorded volume claims off the UI thread so ``_apply_root_scan`` never stalls on ``load_claims``."""
+        if self._recorded is None or self._db is None or rs.error:
+            return
+        try:
+            if rs.scope is not None:
+                folder_to_sid: Dict[str, Optional[int]] = {}
+                for e in rs.entries:
+                    key = str(e.folder)
+                    try:
+                        row = self._db.series_for_folder(key)
+                    except Exception:  # noqa: BLE001
+                        row = None
+                    folder_to_sid[key] = row.id if row is not None else None
+                sids = [sid for sid in folder_to_sid.values() if sid is not None]
+                loaded = safe_load_claims(self._db, series_ids=sids) if sids else {}
+                affected = ([e.folder for e in rs.entries]
+                            + [p for pair in renamed or () for p in pair]
+                            + [Path(rs.folder) / name for name in rs.scope])
+                self._recorded.apply_partial(affected, loaded, folder_to_sid)
+            else:
+                self._recorded.apply_full(safe_load_claims(self._db))
+            self._claims_preloaded.add(id(rs))
+        except Exception:  # noqa: BLE001 - UI fallback still loads claims safely
+            _log.debug("Preloading volume claims in ScanWorker failed", exc_info=True)
+
+    def _on_root(self, rs: RootScan, renamed) -> None:
+        self._preload_claims(rs, renamed)
+        self.root_scanned.emit(rs, renamed)
+
     def run(self) -> None:
         try:
             result = scan_and_record_library(self._roots, self._db, progress=self._progress, on_start=self._started,
-                                             on_root=self.root_scanned.emit, scopes=self._scopes,
+                                             on_root=self._on_root, scopes=self._scopes,
                                              on_wait=self.waiting.emit)
         except _ScanStopped:
             return
@@ -410,7 +566,8 @@ class MainWindow(QMainWindow):
         self._mp_roots: dict = {}   # root id -> (stored path, resolved path), read once per resolver
         self._mp_roots_of = None    # ... the resolver they were read for
         self._unbundled = UnbundledFolders(self._db)     # the per-series Unbundled Chapters setting
-        self._recorded = ClaimsByFolder(self._db)        # which volume a chapter belongs to, by the series' records
+        self._recorded = _WindowClaims(self._db)         # which volume a chapter belongs to, by the series' records
+        self._fix_mu_calls: Set[Any] = set()             # active Fix MU match detail fetches (abandoned on close)
         self._model.set_state_providers(knowledge_for=self._knowledge_for, inventory_for=self._inventory_for,
                                         needs_kind_for=lambda e: bool(getattr(e, "needs_kind", False)),
                                         unbundled_for=lambda e: self._unbundled.choice(e.folder) or False)
@@ -1750,10 +1907,11 @@ class MainWindow(QMainWindow):
             _log.warning("Reading the renamed folders from the journal failed", exc_info=True)
         for r in roots:
             scopes.setdefault(r.id, None)
+        self._next_scan_from_rename_or_move = True
         if all(v is None for v in scopes.values()):
-            self._start_scan(roots, from_rename_or_move=True)
+            self._start_scan(roots)
         else:
-            self._start_scan(roots, scopes, from_rename_or_move=True)
+            self._start_scan(roots, scopes)
 
     def _retry_pending_scans(self, sync_after: bool = False) -> None:
         """A rename or an add asked MangaPixer for a scan; one it held back (cooldown, a scan running) is asked again
@@ -1995,12 +2153,11 @@ class MainWindow(QMainWindow):
         self._start_scan([root])
 
     def _start_scan(self, roots: Optional[Sequence[Root]] = None,
-                    scopes: Optional[Dict[int, Optional[set]]] = None, *,
-                    from_rename_or_move: bool = False) -> None:
+                    scopes: Optional[Dict[int, Optional[set]]] = None) -> None:
         """Scan *roots* (None: every library folder) in the background. *scopes* (``{root id: folder names}``, see
         :func:`mangalist.scanner.folder_scopes`) reads only those folders of a root; a root not in it is read whole.
         Asked while a scan runs, it follows that scan (queued scopes are joined; a long folder list reads the root)."""
-        from_rename_or_move = bool(from_rename_or_move or self._next_scan_from_rename_or_move)
+        from_rename_or_move = self._next_scan_from_rename_or_move
         self._next_scan_from_rename_or_move = False
         if self._thread is not None:
             # a scan is running: this one follows it (a rename's rescan used to be dropped here)
@@ -2044,7 +2201,7 @@ class MainWindow(QMainWindow):
         self._progress.setRange(0, 0)  # busy until first progress update
 
         thread = QThread(self)
-        worker = ScanWorker(roots, self._db, self._scan_scopes)
+        worker = ScanWorker(roots, self._db, self._scan_scopes, recorded=self._recorded)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
         worker.progress.connect(self._on_progress)
@@ -2122,7 +2279,9 @@ class MainWindow(QMainWindow):
                 self._table.selectRow(idx.row())
         self._table.verticalScrollBar().setValue(scroll)
 
-    def _prepare_entries(self, entries: Sequence[MangaEntry], renamed) -> None:
+    def _prepare_entries(self, entries: Sequence[MangaEntry], renamed, *,
+                         scope: Optional[set] = None, root_folder: Optional[Path] = None,
+                         claims_preloaded: bool = False) -> None:
         """What a scan's entries need before they are shown: the examined marks (moved with renamed series), the
         MangaUpdates data already cached."""
         self._reload_examined()                     # the scan may have carried marks with series
@@ -2144,10 +2303,23 @@ class MainWindow(QMainWindow):
             cached = cached_all.get(str(e.folder))
             if cached:
                 _apply_cache(e, cached)
-        self._mp_resolver = None  # folders may have been renamed or added
-        self._mp_items = {}
         self._unbundled.reset()
-        self._recorded.reset()
+        if scope is not None:
+            affected = [e.folder for e in entries] + [p for pair in renamed or () for p in pair]
+            if root_folder is not None:
+                affected.extend(Path(root_folder) / name for name in scope)
+            affected_keys = {str(p) for p in affected}
+            prefixes = tuple(str(Path(root_folder) / name).rstrip(os.sep) + os.sep
+                             for name in scope) if root_folder is not None else ()
+            for key in [k for k in self._mp_items if k in affected_keys or (prefixes and k.startswith(prefixes))]:
+                self._mp_items.pop(key, None)
+            if not claims_preloaded:
+                self._recorded.invalidate_folders(affected)
+        else:
+            self._mp_resolver = None  # folders may have been renamed or added
+            self._mp_items = {}
+            if not claims_preloaded:
+                self._recorded.reset()
 
     def _apply_root_scan(self, rs: RootScan, renamed=()) -> None:
         """Show one library folder's scan: its series replace the folder's rows (the other folders' rows stay); a
@@ -2157,7 +2329,9 @@ class MainWindow(QMainWindow):
         if rs.error:
             return
         self._scan_applied.add(rs.root_id)
-        self._prepare_entries(rs.entries, renamed)
+        preloaded = bool(self._worker is not None and self._worker.claims_preloaded(rs))
+        self._prepare_entries(rs.entries, renamed, scope=rs.scope, root_folder=rs.folder,
+                              claims_preloaded=preloaded)
         order = {r.id: i for i, r in enumerate(self._roots())}
         if rs.scope is not None:            # a folder scan: only those folders' rows change, in the scan's order
             rows = merge_folder_scan(self._model.entries(), rs.root_id, rs.folder, rs.scope, rs.entries)
@@ -2284,11 +2458,15 @@ class MainWindow(QMainWindow):
         self._scan_queue_all, self._scan_queued, self._scan_queued_scopes = False, None, {}
         self._scan_queued_from_rename_or_move = False
         if queued_all or queued:
-            if not queued_all and queued and any(v is not None for v in scopes.values()):
-                QTimer.singleShot(0, lambda: self._start_scan(queued, scopes, from_rename_or_move=queued_rename_move))
-            else:
-                QTimer.singleShot(0, lambda: self._start_scan(None if queued_all else queued,
-                                                              from_rename_or_move=queued_rename_move))
+            def _run_queued() -> None:
+                if queued_rename_move:
+                    self._next_scan_from_rename_or_move = True
+                if not queued_all and queued and any(v is not None for v in scopes.values()):
+                    self._start_scan(queued, scopes)
+                else:
+                    self._start_scan(None if queued_all else queued)
+
+            QTimer.singleShot(0, _run_queued)
         win = self._renamer_window
         if win is not None and hasattr(win, "library_rescanned"):
             win.library_rescanned(scanned)
@@ -3479,16 +3657,19 @@ class MainWindow(QMainWindow):
         return bool(self._download_tab.find_for(ids))
 
     def _on_fix_mu_match(self, src_row: int, entry: MangaEntry) -> None:
-        """Open the MU picker so the user can manually select the correct series."""
-        from ..mu_client import search_series
+        """Open the MU picker so the user can manually select the correct series (search and detail fetch run off the
+        UI thread so MangaUpdates network latency never freezes the window)."""
+        from .. import mu_client
         from .mu_worker import _apply_progress, _detail_progress
-        query = entry.english_title or entry.title
-        try:
-            candidates = search_series(query, page_size=15)
-        except Exception:  # noqa: BLE001
-            candidates = []
 
-        dlg = MuPickerDialog(query, candidates, parent=self)
+        query = entry.english_title or entry.title
+        dlg = MuPickerDialog(
+            query,
+            None,
+            parent=self,
+            search_fn=lambda q, page_size=15: mu_client.search_series(q, page_size=page_size),
+            background=self._background,
+        )
         if dlg.exec() != MuPickerDialog.Accepted or dlg.selected is None:
             return
 
@@ -3496,43 +3677,73 @@ class MainWindow(QMainWindow):
         mu_id = rec.get("series_id")
         mu_title = rec.get("title") or entry.title
         mu_url = rec.get("url") or ""
+        folder = entry.folder
 
-        # Fetch full detail: licensed flag + publisher/scan progress.
-        from .. import mu_client
-        licensed = None
-        detail = None
-        try:
-            detail = mu_client.get_series(mu_id)
-            licensed = detail.get("licensed")
-        except Exception:  # noqa: BLE001
-            pass
+        def fetch_detail():
+            try:
+                return mu_client.get_series(mu_id)
+            except Exception:  # noqa: BLE001 - still save the user's pick with defaults
+                _log.warning("Fix MU match: get_series failed for %s (id=%s)", mu_title, mu_id, exc_info=True)
+                return None
 
-        progress = _detail_progress(detail)
+        def apply_detail(detail) -> None:
+            licensed = detail.get("licensed") if isinstance(detail, dict) else None
+            progress = _detail_progress(detail)
+            # Locate the live entry (a scan may have replaced or moved the row while get_series ran).
+            row = None
+            target = entry
+            for r in range(self._model.rowCount()):
+                if self._model.entry_at(r) is entry:
+                    row = r
+                    break
+            if row is None:
+                found = self._row_for_folder(str(folder))
+                if found is not None:
+                    row = found
+                    live = self._model.entry_at(found)
+                    if live is not None:
+                        target = live
+            was_examined = target.examined
+            _clear_examined_if_newly_licensed(target, licensed)
+            target.mu_id = mu_id
+            target.mu_title = mu_title
+            target.mu_url = mu_url
+            target.licensed = licensed
+            target.mu_confirmed = True
+            # A manual pick is not scored by the matcher: no score, band or reasons.
+            target.mu_score = 0.0
+            target.mu_score_version = mu_cache.MU_SCORE_VERSION
+            target.mu_band = None
+            target.mu_reasons = []
+            _apply_progress(target, progress)
 
-        # Clear examined if becoming licensed
-        _clear_examined_if_newly_licensed(entry, licensed)
-        entry.mu_id = mu_id
-        entry.mu_title = mu_title
-        entry.mu_url = mu_url
-        entry.licensed = licensed
-        entry.mu_confirmed = True
-        # A manual pick is not scored by the matcher: no score, band or reasons.
-        entry.mu_score = 0.0
-        entry.mu_score_version = mu_cache.MU_SCORE_VERSION
-        entry.mu_band = None
-        entry.mu_reasons = []
-        _apply_progress(entry, progress)
+            mu_cache.save_entry(
+                folder, mu_id, mu_title, mu_url, licensed,
+                mu_confirmed=True, **progress,
+            )
+            if was_examined and not target.examined:
+                self._persist_examined()
+            if row is not None:
+                left = self._model.index(row, 0)
+                right = self._model.index(row, self._model.columnCount() - 1)
+                self._model.dataChanged.emit(left, right, [Qt.DisplayRole, Qt.BackgroundRole,
+                                                            Qt.ForegroundRole, Qt.ToolTipRole,
+                                                            Qt.UserRole])
+            self._status_label.setText(f"Matched {target.title} -> {mu_title}")
 
-        mu_cache.save_entry(
-            entry.folder, mu_id, mu_title, mu_url, licensed,
-            mu_confirmed=True, **progress,
-        )
+        self._status_label.setText(f"Fetching MangaUpdates details for {mu_title}…")
+        holder: List[Any] = [object()]
+        self._fix_mu_calls.add(holder[0])
 
-        left = self._model.index(src_row, 0)
-        right = self._model.index(src_row, self._model.columnCount() - 1)
-        self._model.dataChanged.emit(left, right, [Qt.DisplayRole, Qt.BackgroundRole,
-                                                    Qt.ForegroundRole, Qt.ToolTipRole,
-                                                    Qt.UserRole])
+        def finished() -> None:
+            self._fix_mu_calls.discard(holder[0])
+
+        call = self._background(fetch_detail, apply_detail, lambda _msg: apply_detail(None), finished)
+        if holder[0] in self._fix_mu_calls:
+            self._fix_mu_calls.discard(holder[0])
+            if call is not None:
+                holder[0] = call
+                self._fix_mu_calls.add(call)
 
     def _set_examined_for_rows(self, rows: List[int], examined: bool) -> None:
         changed = False
@@ -3624,6 +3835,10 @@ class MainWindow(QMainWindow):
             self._scan_retry.stop()
         if self._rename_call is not None and hasattr(self._rename_call, "abandon"):
             self._rename_call.abandon()
+        for call in list(self._fix_mu_calls):
+            if hasattr(call, "abandon"):
+                call.abandon()
+        self._fix_mu_calls.clear()
         if self._renamer_window is not None:
             self._renamer_window.close()
         self._derived_timer.stop()

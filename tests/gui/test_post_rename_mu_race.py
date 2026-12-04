@@ -150,12 +150,11 @@ def test_post_rename_scan_skips_mu_worker_while_mangapixer_sync_pending_and_manu
     win._scan_retry = SimpleNamespace(sync_pending=True, check=lambda sync_after=False: None, stop=lambda: None)
 
     scans = []
-    win._start_scan = lambda roots=None, scopes=None, *, from_rename_or_move=False: scans.append(
-        (roots, scopes, from_rename_or_move)
+    win._start_scan = lambda roots=None, scopes=None: scans.append(
+        (roots, scopes, win._next_scan_from_rename_or_move)
     )
     win._on_library_renamed([root.id])
     assert scans and scans[-1][2] is True
-    win._scan_from_rename_or_move = True
 
     # Local scan completes BEFORE MangaPixer syncs: MuWorker MUST NOT launch on the renamed folder.
     lib.scan_synchronously(win, [root])
