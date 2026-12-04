@@ -25,9 +25,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from ...store.db import utcnow
 from ...store.mangapixer import LibraryRow, MangaPixerCache
@@ -211,13 +212,15 @@ def _confirmed_mu_record(res) -> Optional[Tuple[int, Dict[str, Any]]]:
         return None
 
 
-def reconcile_unconfirmed_links(cache: MangaPixerCache) -> int:
+def reconcile_unconfirmed_links(cache: MangaPixerCache, *, skip_folders: Iterable[str] = ()) -> int:
     """Heal unconfirmed (``mu_confirmed = 0``) ``links_cache`` and ``series.mu_id`` rows that disagree with a direct
-    Confirmed MangaUpdates link in MangaPixer's export. User-confirmed (``mu_confirmed = 1``) links are never modified."""
+    Confirmed MangaUpdates link in MangaPixer's export. User-confirmed (``mu_confirmed = 1``) links are never modified.
+    *skip_folders* preserves a target folder's own link when ``carriedFrom`` explicitly kept it."""
     from .resolve import Resolver
 
     store = cache.store
     resolver = Resolver(cache)
+    skipped = {os.path.normcase(os.path.normpath(str(f))) for f in skip_folders if f}
     reconciled = 0
     handled_series: set = set()
     with store.connect() as con:
@@ -225,6 +228,16 @@ def reconcile_unconfirmed_links(cache: MangaPixerCache) -> int:
             "SELECT folder, mu_id, mu_confirmed FROM links_cache WHERE mu_confirmed = 0"
         ).fetchall()
         for row in link_rows:
+            if skipped and os.path.normcase(os.path.normpath(str(row["folder"]))) in skipped:
+                located = store._locate(row["folder"])
+                if located is not None:
+                    srow = con.execute(
+                        "SELECT id FROM series WHERE root_id = ? AND rel_path = ?",
+                        located,
+                    ).fetchone()
+                    if srow is not None:
+                        handled_series.add(srow["id"])
+                continue
             located = store._locate(row["folder"])
             if located is None:
                 continue
@@ -310,7 +323,11 @@ def reconcile_unconfirmed_links(cache: MangaPixerCache) -> int:
 
 def _reconcile_links(cache: MangaPixerCache, result: "SyncResult") -> None:
     try:
-        result.reconciled = reconcile_unconfirmed_links(cache)
+        kept_links = [
+            str(c.new_folder) for c in result.carried
+            if getattr(c, "new_folder", None) and "link" in (getattr(c, "kept", None) or ())
+        ]
+        result.reconciled = reconcile_unconfirmed_links(cache, skip_folders=kept_links)
     except Exception:  # noqa: BLE001 - reconciliation must not fail the sync itself
         _log.warning("MangaPixer: reconciling mismatched unconfirmed links failed", exc_info=True)
 
