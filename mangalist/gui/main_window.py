@@ -674,6 +674,10 @@ class MainWindow(QMainWindow):
         self._worker: ScanWorker | None = None
         self._mu_thread: QThread | None = None
         self._mu_worker: MuWorker | None = None
+        self._mu_retiring: List[Tuple[QThread, MuWorker]] = []
+        self._mu_mp_call: Any = None
+        self._mu_pair_entries: Dict[int, MangaEntry] = {}
+        self._mu_pending_auto: Optional[Tuple[List[MangaEntry], List[Tuple[Any, Any]], bool]] = None
         self._mu_entries: List[MangaEntry] = []
         self._mu_lookup_gen = 0                            # bumped by every start / stop of the MangaUpdates lookup
         self._sig_thread: QThread | None = None
@@ -2494,8 +2498,13 @@ class MainWindow(QMainWindow):
         carried_pairs = list(renamed) + moved_pairs
 
         if self._cfg.get("mu_autostart"):
-            self._start_mu_lookup(list(entries), auto=True, carried_pairs=carried_pairs,
-                                  from_rename_or_move=from_rename_or_move)
+            if folders_only and self._mu_active():
+                if entries:
+                    self._queue_mu_auto(list(entries), carried_pairs=carried_pairs,
+                                        from_rename_or_move=from_rename_or_move)
+            else:
+                self._start_mu_lookup(list(entries), auto=True, carried_pairs=carried_pairs,
+                                      from_rename_or_move=from_rename_or_move)
 
     def _drop_root_rows(self, root_id: Optional[int]) -> None:
         rows = self._model.entries()
@@ -2721,6 +2730,56 @@ class MainWindow(QMainWindow):
 
     # --- MangaUpdates background lookup ----------------------------------
 
+    def _mu_active(self) -> bool:
+        """True while a MangaUpdates lookup (or its pre-flight MangaPixer check) is in progress."""
+        return self._mu_thread is not None or self._mu_mp_call is not None
+
+    def _queue_mu_auto(self, entries: List[MangaEntry], *,
+                       carried_pairs: Sequence[Tuple[Any, Any]] = (),
+                       from_rename_or_move: bool = False) -> None:
+        """Queue folder-level scan entries to be checked after an in-progress MU lookup finishes."""
+        if self._mu_pending_auto is None:
+            self._mu_pending_auto = (list(entries), list(carried_pairs), bool(from_rename_or_move))
+            return
+        prev_entries, prev_carried, prev_rename = self._mu_pending_auto
+        by_folder = {str(e.folder): e for e in prev_entries}
+        for e in entries:
+            by_folder[str(e.folder)] = e
+        self._mu_pending_auto = (
+            list(by_folder.values()),
+            prev_carried + list(carried_pairs),
+            prev_rename or bool(from_rename_or_move),
+        )
+
+    def _retire_mu(self) -> None:
+        """Abort the active MU lookup without orphaning its thread: keep tracking it until it exits so closeEvent
+        waits for it, and disconnect its signals so it cannot touch the model or clear a replacement's Stop button."""
+        mp_call, self._mu_mp_call = self._mu_mp_call, None
+        if mp_call is not None and hasattr(mp_call, "abandon"):
+            mp_call.abandon()
+        thread, worker = self._mu_thread, self._mu_worker
+        self._mu_thread = None
+        self._mu_worker = None
+        self._mu_pair_entries = {}
+        if thread is not None and worker is not None:
+            for sig in (worker.entry_started, worker.entry_updated):
+                try:
+                    sig.disconnect()
+                except (RuntimeError, TypeError):
+                    pass
+            worker.abort()
+            thread.quit()
+            if not getattr(thread, "isFinished", lambda: False)():
+                pair = (thread, worker)
+                self._mu_retiring.append(pair)
+                thread.finished.connect(
+                    lambda p=pair: self._mu_retiring.remove(p) if p in self._mu_retiring else None
+                )
+                if getattr(thread, "isFinished", lambda: False)() and pair in self._mu_retiring:
+                    self._mu_retiring.remove(pair)
+            self._model.set_mu_processing_row(None)
+            self._list.set_mu_running(False)
+
     def _start_mu_lookup(self, entries: List[MangaEntry], *, auto: bool = False,
                          carried_pairs: Sequence[Tuple[Any, Any]] = (),
                          from_rename_or_move: bool = False) -> None:
@@ -2732,10 +2791,7 @@ class MainWindow(QMainWindow):
         folders whose pre-rename path was known to MangaPixer, and carried/post-rename entries that already have a
         ``links_cache`` match are skipped so MangaUpdates is not re-searched against a newly shortened folder name."""
         self._mu_lookup_gen += 1                    # a lookup still deciding what to fetch is dropped
-        if self._mu_thread is not None:
-            self._mu_worker.abort()
-            self._mu_thread = None
-            self._mu_worker = None
+        self._retire_mu()
 
         if not entries:
             self._start_creator_names()
@@ -2756,10 +2812,13 @@ class MainWindow(QMainWindow):
                                 carried_targets=carried_targets)
             return
         gen, db = self._mu_lookup_gen, self._db
+        token = object()
+        self._mu_mp_call = token
 
         def known_now(res) -> None:
             if gen != self._mu_lookup_gen:
                 return
+            self._mu_mp_call = None
             known, deferred = res
             self._run_mu_lookup(entries, set(known), deferred_for_mp=set(deferred), auto=auto,
                                 from_rename_or_move=from_rename_or_move, carried_targets=carried_targets)
@@ -2795,7 +2854,9 @@ class MainWindow(QMainWindow):
                             _log.debug("Checking pre-rename MangaPixer item for %s failed", old_folder, exc_info=True)
             return known, deferred
 
-        self._background(resolve_known, known_now, failed, None)
+        call = self._background(resolve_known, known_now, failed, None)
+        if self._mu_mp_call is token:
+            self._mu_mp_call = call
 
     def _run_mu_lookup(self, entries: List[MangaEntry], known_folders: set, *,
                        deferred_for_mp: Iterable[str] = (),
@@ -2857,33 +2918,57 @@ class MainWindow(QMainWindow):
             self._start_creator_names()
             return
 
+        if self._mu_thread is not None:
+            self._retire_mu()
         worker = MuWorker(pairs)
         thread = QThread(self)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
-        worker.entry_started.connect(self._on_mu_entry_started)
-        worker.entry_updated.connect(self._on_mu_entry_updated)
+        worker.entry_started.connect(lambda row, w=worker: self._on_mu_entry_started(row, w))
+        worker.entry_updated.connect(lambda entry, row, w=worker: self._on_mu_entry_updated(entry, row, w))
         worker.finished.connect(thread.quit)
         release_on_ui_thread(thread, worker)          # never deleteLater in its own thread (a deadlock)
         thread.finished.connect(thread.deleteLater)
-        thread.finished.connect(self._on_mu_thread_finished)
+        thread.finished.connect(lambda t=thread: self._on_mu_thread_finished(t))
         self._mu_thread = thread
         self._mu_worker = worker
+        self._mu_pair_entries = {r: e for r, e in pairs}
         self._list.set_mu_running(True)
         thread.start()
 
-    def _on_mu_entry_started(self, row: int) -> None:
+    def _resolve_mu_row(self, entry: Optional[MangaEntry], row: int) -> Optional[int]:
+        """Find *entry*'s current source-model row (rows may have shifted or been removed since MuWorker started)."""
+        if entry is not None:
+            if 0 <= row < self._model.rowCount() and self._model.entry_at(row) is entry:
+                return row
+            found = self._row_for_folder(str(entry.folder))
+            if found is not None and self._model.entry_at(found) is entry:
+                return found
+            return None
+        if 0 <= row < self._model.rowCount():
+            return row
+        return None
+
+    def _on_mu_entry_started(self, row: int, worker=None) -> None:
         """Highlight the row currently being fetched from MangaUpdates."""
-        self._model.set_mu_processing_row(row)
+        if worker is not None and worker is not self._mu_worker:
+            return
+        entry = self._mu_pair_entries.get(row)
+        self._model.set_mu_processing_row(self._resolve_mu_row(entry, row))
 
     def _clear_mu_processing_row(self, row: int) -> None:
         self._model.set_mu_processing_row(None)
 
-    def _on_mu_entry_updated(self, entry: MangaEntry, row: int) -> None:
+    def _on_mu_entry_updated(self, entry: MangaEntry, row: int, worker=None) -> None:
         """Called from the MU worker thread via signal; refreshes one row."""
+        if worker is not None and worker is not self._mu_worker:
+            return
         self._clear_mu_processing_row(row)
-        left = self._model.index(row, 0)
-        right = self._model.index(row, self._model.columnCount() - 1)
+        actual = self._resolve_mu_row(entry, row)
+        if actual is None:
+            return
+        left = self._model.index(actual, 0)
+        right = self._model.index(actual, self._model.columnCount() - 1)
         self._model.dataChanged.emit(left, right, [Qt.DisplayRole, Qt.BackgroundRole,
                                                     Qt.ForegroundRole, Qt.ToolTipRole,
                                                     Qt.UserRole])
@@ -2893,13 +2978,22 @@ class MainWindow(QMainWindow):
         for col in (COL_MU_TITLE, COL_LICENSED, COL_BEHIND, COL_STATE, COL_GAPS, COL_OFFICIAL):
             self._table.resizeColumnToContents(col)
 
-    def _on_mu_thread_finished(self) -> None:
+    def _on_mu_thread_finished(self, thread=None) -> None:
+        if thread is not None and thread is not self._mu_thread:
+            return
         stopped = bool(getattr(self._mu_worker, "aborted", False))
         self._model.set_mu_processing_row(None)
         self._mu_thread = None
         self._mu_worker = None
+        self._mu_pair_entries = {}
         self._list.set_mu_running(False)
         if not stopped:
+            pending, self._mu_pending_auto = self._mu_pending_auto, None
+            if pending is not None:
+                pending_entries, pending_carried, pending_rename = pending
+                self._start_mu_lookup(pending_entries, auto=True, carried_pairs=pending_carried,
+                                      from_rename_or_move=pending_rename)
+                return
             self._start_creator_names()
 
     def _start_creator_names(self) -> None:
@@ -2948,10 +3042,16 @@ class MainWindow(QMainWindow):
         if not self._mu_entries:
             QMessageBox.information(self, "No data", "Scan a folder first.")
             return
+        if self._mu_active():
+            return
         self._start_mu_lookup(self._mu_entries)
 
     def _on_mu_stop(self) -> None:
         self._mu_lookup_gen += 1                    # a lookup still asking MangaPixer does not start either
+        self._mu_pending_auto = None
+        mp_call, self._mu_mp_call = self._mu_mp_call, None
+        if mp_call is not None and hasattr(mp_call, "abandon"):
+            mp_call.abandon()
         if self._mu_worker is not None:
             _log.info("MangaUpdates lookup stopped by the owner")
             self._mu_worker.abort()
@@ -2959,11 +3059,13 @@ class MainWindow(QMainWindow):
 
     def _stop_mu(self, wait_ms: int = 5000) -> None:
         self._mu_lookup_gen += 1
-        if self._mu_worker is not None:
-            self._mu_worker.abort()
-        if self._mu_thread is not None:
-            self._mu_thread.quit()
-            self._mu_thread.wait(wait_ms)
+        self._mu_pending_auto = None
+        self._retire_mu()
+        for thread, worker in list(self._mu_retiring):
+            worker.abort()
+            thread.quit()
+            thread.wait(wait_ms)
+        self._mu_retiring.clear()
 
     # --- Selection from elsewhere -------------------------------------------
 

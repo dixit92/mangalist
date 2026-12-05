@@ -32,12 +32,23 @@ def _preview(dlg):
     return [dlg.preview_list.item(i).text() for i in range(dlg.preview_list.count())]
 
 
+def _wait_preview(qapp, dlg, timeout_s: float = 5.0):
+    import time
+    deadline = time.monotonic() + timeout_s
+    while dlg._preview_call is not None and time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(0.01)
+    qapp.processEvents()
+    assert dlg._preview_call is None, "roots preview did not finish in time"
+
+
 def test_add_root_with_exclusions_and_live_preview(qapp, db, lib):
     dlg = RootsEditor(db, browse=lambda *a: "")
     assert dlg.root_list.count() == 0
     assert dlg.add_root(str(lib)) is not None
     assert dlg.root_list.count() == 1 and dlg.name_edit.text() == "Manga"
     assert dlg.enforce_combo.currentData() == "ask"
+    _wait_preview(qapp, dlg)
 
     dlg.pattern_edit.setText("@Oneshots/**")                 # typed, not added yet: previewed live
     assert _preview(dlg) == ["@Oneshots/   (+2 inside)"]
@@ -83,6 +94,7 @@ def test_remove_and_overlap_errors(qapp, db, lib, tmp_path):
 def test_an_unreachable_root_has_no_preview(qapp, db, tmp_path):
     db.add_root(str(tmp_path / "offline share"))
     dlg = RootsEditor(db)
+    _wait_preview(qapp, dlg)
     assert "not reachable" in dlg.preview_label.text()
 
 
@@ -262,6 +274,7 @@ def test_roots_editor_previews_and_saves_bracketed_folder_exclusions(qapp, db, l
     make_archive(library / "Other [EN]" / "Vol. 001.cbz")
     db.add_root(str(library), "Manga")
     dlg = RootsEditor(db)
+    _wait_preview(qapp, dlg)
 
     dlg.pattern_edit.setText("Romaji Title [English Title]/**")
     assert _preview(dlg) == ["Romaji Title [English Title]/   (+1 inside)"]
@@ -279,3 +292,45 @@ def test_roots_editor_previews_and_saves_bracketed_folder_exclusions(qapp, db, l
         "Romaji Title [English Title]/**",
         "Other [[]EN[]]/**",
     ]
+
+
+def test_roots_editor_preview_runs_off_ui_thread_and_abandons_on_stop(qapp, db, lib, monkeypatch):
+    import threading
+    from mangalist.gui import roots_dialog
+
+    ui_tid = threading.get_ident()
+    seen_tids = []
+    started = threading.Event()
+    release = threading.Event()
+    orig_list_tree = roots_dialog.list_tree
+
+    def slow_list_tree(path):
+        seen_tids.append(threading.get_ident())
+        started.set()
+        release.wait(5)
+        return orig_list_tree(path)
+
+    monkeypatch.setattr(roots_dialog, "list_tree", slow_list_tree)
+    db.add_root(str(lib), "Manga")
+    dlg = RootsEditor(db)
+    assert started.wait(5)
+    assert seen_tids and seen_tids[0] != ui_tid
+    assert "Reading folder for preview" in dlg.preview_label.text()
+
+    dlg.pattern_edit.setText("@Oneshots/**")
+    release.set()
+    _wait_preview(qapp, dlg)
+    assert _preview(dlg) == ["@Oneshots/   (+2 inside)"]
+    assert len(seen_tids) == 1  # cached after first background walk
+
+    # Verify stop() abandons an in-flight preview cleanly
+    started.clear()
+    release.clear()
+    dlg._listings.clear()
+    dlg.update_preview()
+    assert started.wait(5)
+    call = dlg._preview_call
+    dlg.stop()
+    assert dlg._preview_call is None and call.abandoned
+    release.set()
+    dlg.deleteLater()

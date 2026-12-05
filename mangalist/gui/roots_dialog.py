@@ -13,7 +13,7 @@ from __future__ import annotations
 import copy
 from dataclasses import replace
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
@@ -41,6 +41,7 @@ from ..store.exclusions import InvalidPattern, TreeListing, list_tree, normalize
 from ..store.roots import validate_root
 from ..store.schema import AUTO_MODE_DEFAULT, AUTO_MODES, ENFORCE_NAMING_DEFAULT
 from .automation_rules import MODE_HELP, MODE_LABELS, default_entry_label
+from .background import start_call
 from .palette import current
 
 BrowseFn = Callable[[QWidget, str, str], str]
@@ -79,17 +80,27 @@ def _default_browse(parent: QWidget, title: str, start: str) -> str:
 
 class RootsEditor(QWidget):
     def __init__(self, db, parent: Optional[QWidget] = None, browse: Optional[BrowseFn] = None,
-                 button_style: str = "", select: int = 0, auto_modes: bool = True):
+                 button_style: str = "", select: int = 0, auto_modes: bool = True, *,
+                 background: Optional[Callable[..., Any]] = None):
         super().__init__(parent)
         self.setObjectName("rootsEditor")
         self._db = db
         self._browse = browse or _default_browse
         self._button_style = button_style
         self._auto_modes = auto_modes               # automatic downloads are available (downloads on)
+        self._background = background or start_call
         self._drafts: List[Root] = [copy.deepcopy(r) for r in db.list_roots()]
         self._saved = {r.id: copy.deepcopy(r) for r in self._drafts}
         self._removed: List[int] = []
-        self._listings: Dict[str, TreeListing] = {}
+        self._listings: Dict[str, Optional[TreeListing]] = {}
+        self._preview_call: Any = None
+        self._preview_path: Optional[str] = None
+        self._preview_gen = 0
+        self._live_calls: List[Any] = []
+        live_calls = self._live_calls
+        self.destroyed.connect(lambda _obj=None, calls=live_calls: [
+            c.abandon() for c in list(calls) if hasattr(c, "abandon")
+        ] and calls.clear())
         self._loading = False
         self.changed = False
         self.modes_changed = False                  # the last commit changed a library's automatic-download mode
@@ -394,31 +405,29 @@ class RootsEditor(QWidget):
         self.changed = True
         self.update_preview()
 
-    def _listing(self, path: str) -> TreeListing:
-        if path not in self._listings:
-            self._listings[path] = list_tree(Path(path))
-        return self._listings[path]
+    def _abandon_preview(self) -> None:
+        self._preview_gen += 1
+        call, self._preview_call = self._preview_call, None
+        self._preview_path = None
+        if call is not None:
+            if call in self._live_calls:
+                self._live_calls.remove(call)
+            if hasattr(call, "abandon"):
+                call.abandon()
 
-    def update_preview(self) -> None:
-        """Show what the root's patterns, plus the one being typed, hide."""
-        self._update_buttons()
+    def stop(self) -> None:
+        """Abandon any in-flight preview directory walk."""
+        self._abandon_preview()
+
+    def closeEvent(self, event) -> None:
+        self.stop()
+        super().closeEvent(event)
+
+    def _render_preview(self, listing: Optional[TreeListing], patterns: List[str], typed_note: str) -> None:
         self.preview_list.clear()
-        r = self.current()
-        if r is None:
-            self.preview_label.setText("")
-            return
-        patterns = list(r.exclusions)
-        typed = self.pattern_edit.text()
-        typed_note = ""
-        if typed.strip():
-            try:
-                patterns.append(normalize_pattern(typed))
-            except InvalidPattern as exc:
-                typed_note = f" Pattern not valid: {exc}."
-        if not r.path or not Path(r.path).is_dir():
+        if listing is None:
             self.preview_label.setText("The folder is not reachable now; no preview." + typed_note)
             return
-        listing = self._listing(r.path)
         items = preview(listing, patterns)
         for it in items[:PREVIEW_LIMIT]:
             label = it.rel_path + ("/" if it.is_dir else "")
@@ -440,6 +449,79 @@ class RootsEditor(QWidget):
         if listing.truncated:
             text += " (Preview of the first part of the root only.)"
         self.preview_label.setText(text + typed_note)
+
+    def update_preview(self) -> None:
+        """Show what the root's patterns, plus the one being typed, hide. The directory walk runs off the UI thread."""
+        self._update_buttons()
+        self.preview_list.clear()
+        r = self.current()
+        if r is None:
+            self._abandon_preview()
+            self.preview_label.setText("")
+            return
+        patterns = list(r.exclusions)
+        typed = self.pattern_edit.text()
+        typed_note = ""
+        if typed.strip():
+            try:
+                patterns.append(normalize_pattern(typed))
+            except InvalidPattern as exc:
+                typed_note = f" Pattern not valid: {exc}."
+        if not r.path:
+            self._abandon_preview()
+            self.preview_label.setText("The folder is not reachable now; no preview." + typed_note)
+            return
+        path = r.path
+        if path in self._listings:
+            if self._preview_path is not None and self._preview_path != path:
+                self._abandon_preview()
+            self._render_preview(self._listings[path], patterns, typed_note)
+            return
+        if self._preview_call is not None and self._preview_path == path:
+            self.preview_label.setText("Reading folder for preview..." + typed_note)
+            return
+        self._abandon_preview()
+        gen = self._preview_gen
+        self._preview_path = path
+        self.preview_label.setText("Reading folder for preview..." + typed_note)
+        token = object()
+        self._preview_call = token
+
+        def read_tree() -> Optional[TreeListing]:
+            p = Path(path)
+            if not p.is_dir():
+                return None
+            return list_tree(p)
+
+        def on_done(listing: Optional[TreeListing]) -> None:
+            if gen != self._preview_gen:
+                return
+            self._listings[path] = listing
+            self._clear_preview_call(gen)
+            self.update_preview()
+
+        def on_error(_message: str) -> None:
+            if gen != self._preview_gen:
+                return
+            self._clear_preview_call(gen)
+            self.preview_label.setText("The folder is not reachable now; no preview." + typed_note)
+
+        def on_finished() -> None:
+            self._clear_preview_call(gen)
+
+        call = self._background(read_tree, on_done, on_error, on_finished)
+        if self._preview_call is token:
+            self._preview_call = call
+            if call is not None:
+                self._live_calls.append(call)
+
+    def _clear_preview_call(self, gen: int) -> None:
+        if gen != self._preview_gen:
+            return
+        call, self._preview_call = self._preview_call, None
+        self._preview_path = None
+        if call in self._live_calls:
+            self._live_calls.remove(call)
 
     # --- save ----------------------------------------------------------------------------------------
 
@@ -516,3 +598,7 @@ class RootsDialog(QDialog):
     def accept(self) -> None:
         if self.editor.commit():
             super().accept()
+
+    def done(self, result: int) -> None:
+        self.editor.stop()
+        super().done(result)
