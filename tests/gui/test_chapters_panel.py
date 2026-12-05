@@ -371,3 +371,22 @@ def test_a_default_folder_with_choices_is_shown_and_can_be_changed(qapp):
     assert panel.chosen_target_dir() == latest and "Season 03" in panel.folder_label.text()
     panel.folder_combo.setCurrentIndex(panel.folder_combo.findData(older))
     assert panel.chosen_target_dir() == older
+
+
+def test_rebuilding_rows_removes_stale_group_dropdown(qapp):
+    from dataclasses import replace
+
+    panel, backend, _ = make(qapp)
+    open_series(qapp, panel)
+    look = panel.lookup
+    multi_idx = next(i for i, row in enumerate(look.rows) if len(row.options) > 1)
+    assert panel.table.cellWidget(multi_idx, cp.COL_GROUP) is not None
+
+    # Rebuild the table with that row now having only a single option (e.g. after sending or refresh)
+    rows = list(look.rows)
+    expected_group = rows[multi_idx].default.scanlator
+    rows[multi_idx] = replace(rows[multi_idx], options=(rows[multi_idx].default,), in_hand=None)
+    rebuilt = replace(look, rows=tuple(rows))
+    panel.show_lookup(rebuilt)
+    assert panel.table.cellWidget(multi_idx, cp.COL_GROUP) is None
+    assert panel.table.item(multi_idx, cp.COL_GROUP).text() == expected_group

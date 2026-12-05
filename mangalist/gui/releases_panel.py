@@ -1033,7 +1033,14 @@ class ReleasesPanel(QWidget):
     def refresh_downloads(self) -> None:
         """Say which of the series' torrents are in qBittorrent or queued (the host calls this when its records
         reload)."""
-        live = in_hand(self._series_downloads())
+        all_records = self._series_downloads()
+        live = in_hand(all_records)
+        if self._downloads_for is not None and self._sent_hashes:
+            live_keys = {(r.info_hash or "").lower() for r in live if r.info_hash}
+            seen_keys = {(r.info_hash or "").lower() for r in all_records if r.info_hash}
+            stale = seen_keys - live_keys
+            if stale:
+                self._sent_hashes = {h for h in self._sent_hashes if (h or "").lower() not in stale}
         if not live:
             self.downloads_label.setVisible(False)
             self.downloads_label.setText("")
@@ -1046,6 +1053,14 @@ class ReleasesPanel(QWidget):
             self.downloads_label.setText(head + "\n".join(lines))
             self.downloads_label.setVisible(True)
         self._update_send()
+
+    def _sent_cancelled_or_gone(self, candidate: NyaaCandidate) -> bool:
+        """True when the host's records show this release is no longer in hand (e.g. cancelled, failed, or removed)."""
+        key = (candidate.info_hash or "").lower()
+        if not key or self._downloads_for is None:
+            return False
+        records = [r for r in self._series_downloads() if (r.info_hash or "").lower() == key]
+        return bool(records) and not in_hand(records)
 
     def _in_qbittorrent(self, candidate: NyaaCandidate) -> Optional[DownloadRecord]:
         """The series' record that has this release in hand: in qBittorrent, or queued."""
@@ -1133,6 +1148,9 @@ class ReleasesPanel(QWidget):
         if any(job.same(sid, candidate.info_hash) for job in self._send_queue):
             return "This release is already queued to send; it is not queued twice."
         existing = self._in_qbittorrent(candidate)
+        if existing is None and self._sent_cancelled_or_gone(candidate):
+            key = (candidate.info_hash or "").lower()
+            self._sent_hashes = {h for h in self._sent_hashes if (h or "").lower() != key}
         if candidate.info_hash in self._sent_hashes and (existing is None or existing.status != DownloadStatus.QUEUED):
             return "This release was already sent."
         if existing is not None:
@@ -1581,7 +1599,8 @@ class ReleasesPanel(QWidget):
 
     def _on_sent(self, job: SendJob, record: DownloadRecord) -> None:
         candidate = job.candidate
-        self._sent_hashes.add(candidate.info_hash)
+        if record.status != DownloadStatus.QUEUED:
+            self._sent_hashes.add(candidate.info_hash)
         self.sent_records.append(record)
         if record.status == DownloadStatus.QUEUED:
             self._send_outcomes[job.series_id] = (
