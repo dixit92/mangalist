@@ -140,3 +140,26 @@ def test_without_pillow_the_section_lists_by_the_names_and_says_why(views, lib, 
     assert "part 38.1 is held too, so the whole chapter 38 may be redundant" in shown
     assert "Pages: pages cannot be read here: Pillow is not installed." in shown
     assert "Hidden: 1 plain split (the whole is part 1)." in shown and view.discarded_paths() == []
+
+
+def test_verdict_updates_do_not_rebuild_duplicate_files_cards(views, lib):
+    """Updating content verdicts, toggling Show hidden, or Dismiss/Restore leaves the duplicate-files cards intact."""
+    p1 = lib.add("Dup Series", "Dup Series v01.cbz")
+    p2 = lib.add("Dup Series", "Dup Series v01 (Digital).cbz")
+    fake_zip(p1)
+    fake_zip(p2)
+    os.utime(p1, ns=(T0, T0))
+    os.utime(p2, ns=(T0 + 1, T0 + 1))
+    zip_series(lib, "Overlap Series", ("037", "038", "038.1", "038.2"))
+
+    view = views()
+    assert view.files_box.count() == 1
+    dup_card = view.files_box.itemAt(0).widget()
+    (group,) = view.whole_and_parts
+
+    assert view.dismiss(group)
+    assert view.files_box.itemAt(0).widget() is dup_card
+    view.set_show_hidden(True)
+    assert view.files_box.itemAt(0).widget() is dup_card
+    assert view.restore(group)
+    assert view.files_box.itemAt(0).widget() is dup_card

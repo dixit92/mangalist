@@ -345,6 +345,14 @@ class DuplicatesView(QWidget):
         self._groups: List[DuplicateGroup] = []
         self._rows: Dict[str, _FileRow] = {}               # path -> its row
         self._by_group: List[Tuple[DuplicateGroup, List[_FileRow]]] = []
+        self._dup_rows: Dict[str, _FileRow] = {}
+        self._dup_by_group: List[Tuple[DuplicateGroup, List[_FileRow]]] = []
+        self._dup_card_apply: Dict[Tuple[Optional[int], str], List[QPushButton]] = {}
+        self._dup_card_pick: Dict[Tuple[Optional[int], str], List[QCheckBox]] = {}
+        self._ov_rows: Dict[str, _FileRow] = {}
+        self._ov_by_group: List[Tuple[DuplicateGroup, List[_FileRow]]] = []
+        self._ov_card_apply: Dict[Tuple[Optional[int], str], List[QPushButton]] = {}
+        self._ov_card_pick: Dict[Tuple[Optional[int], str], List[QCheckBox]] = {}
         self._choice: Dict[str, bool] = {}                 # path -> discard?, kept across refreshes
         self._calls: List[BackgroundCall] = []
         self._generation = 0
@@ -524,8 +532,9 @@ class DuplicatesView(QWidget):
         elif not n:
             self.series_box.addWidget(_label("Looking for series in two folders..." if self._scanning
                                              else "No series is held in two folders.", "muted"))
+        roots = self._db.list_roots() if shown.pairs else []
         for pair in shown.pairs:
-            self.series_box.addWidget(self._pair_card(pair))
+            self.series_box.addWidget(self._pair_card(pair, roots))
         k = len(shown.splits)
         self.splits_heading.setText(f"PARTS OF ONE FRANCHISE IN DIFFERENT LIBRARIES  ·  {k}")
         self.splits_heading.setVisible(bool(k))
@@ -533,7 +542,7 @@ class DuplicatesView(QWidget):
         for split in shown.splits:
             self.splits_box.addWidget(self._split_card(split))
 
-    def _pair_card(self, pair: SamePair) -> QFrame:
+    def _pair_card(self, pair: SamePair, roots=None) -> QFrame:
         card = _frame("card")
         box = QVBoxLayout(card)
         box.setContentsMargins(16, 12, 16, 14)
@@ -565,7 +574,8 @@ class DuplicatesView(QWidget):
             box.addWidget(note)
         side = QHBoxLayout()
         side.setSpacing(12)
-        roots = self._db.list_roots()
+        if roots is None:
+            roots = self._db.list_roots()
         for copy in pair.copies:
             side.addWidget(self._folder_panel(copy, roots), 1)
         box.addLayout(side)
@@ -771,49 +781,98 @@ class DuplicatesView(QWidget):
             return groups
         return [g for g in groups if os.path.normpath(g.folder) == os.path.normpath(self._focus)]
 
-    def _render_files(self) -> None:
-        _clear(self.files_box)
-        _clear(self.parts_box)
-        self._rows.clear()
-        self._by_group.clear()
-        self._card_apply.clear()
-        self._card_pick.clear()
-        groups = self._shown_groups()
-        n_groups = len(groups)
-        n_series = len({(g.series_id, g.folder) for g in groups})
-        self.show_all_button.setVisible(self._focus is not None)
-        heading = "DUPLICATE FILES WITHIN A SERIES" if self._focus is None else "DUPLICATE FILES IN THIS SERIES"
-        self.files_heading.setText(heading + (f"  ·  {n_groups} number{'s' if n_groups != 1 else ''} in "
-                                              f"{n_series} series" if n_groups else ""))
-        if not n_groups:
-            empty = ("Looking for duplicate files..." if self._scanning
-                     else "No number is held by more than one file of a folder." if self._focus is None
-                     else "This series has no duplicate files.")
-            self.files_box.addWidget(_label(empty, "muted"))
-        self._render_cards(groups, self.files_box)
-        # whole chapters with parts: their own section and count (owner, 2026-10-18: "Own section, own count"), and of
-        # them only what the content verdicts do not hide (owner, 2026-10-24: "Content verdicts")
-        overlaps, hidden = split_shown(self._shown_groups(self._overlaps), self._verdicts)
-        n_over = len(overlaps)
-        n_over_series = len({(g.series_id, g.folder) for g in overlaps})
-        self.parts_heading.setText("WHOLE CHAPTERS WITH PARTS" + (
-            f"  ·  {n_over} chapter{'s' if n_over != 1 else ''} in {n_over_series} series" if n_over else ""))
-        self.parts_note.setVisible(bool(n_over))
-        if not n_over:
-            empty = ("Looking for whole chapters held with their parts..." if self._scanning
-                     else f"Could not look for whole chapters with parts: {self._overlaps_error}" if self._overlaps_error
-                     else "No whole chapter is held next to its parts." if self._focus is None
-                     else "This series holds no whole chapter next to its parts.")
-            if hidden and not self._scanning and not self._overlaps_error:
-                empty = ("Nothing to review: every whole chapter held next to its parts is hidden below." if self._focus
-                         is None else "Nothing to review in this series: its whole chapters with parts are hidden below.")
-            self.parts_box.addWidget(_label(empty, "muted"))
-        self._render_cards(overlaps, self.parts_box)
-        _clear(self.hidden_box)
-        self._render_hidden(hidden)
-        self._render_checking()
+    def _sync_section_state(self) -> None:
+        """Combine the duplicate-files and whole-and-parts section state tables without touching widgets."""
+        self._rows = {**self._dup_rows, **self._ov_rows}
+        self._by_group = [*self._dup_by_group, *self._ov_by_group]
+        self._card_apply = {}
+        for d in (self._dup_card_apply, self._ov_card_apply):
+            for k, buttons in d.items():
+                self._card_apply.setdefault(k, []).extend(buttons)
+        self._card_pick = {}
+        for d in (self._dup_card_pick, self._ov_card_pick):
+            for k, boxes in d.items():
+                self._card_pick.setdefault(k, []).extend(boxes)
 
-    def _render_cards(self, groups: Sequence[DuplicateGroup], box: QVBoxLayout) -> None:
+    def _render_files(self) -> None:
+        self._body.setUpdatesEnabled(False)
+        try:
+            self._render_duplicate_files(sync=False)
+            self._render_overlaps(sync=False)
+            self._sync_section_state()
+        finally:
+            self._body.setUpdatesEnabled(True)
+
+    def _render_duplicate_files(self, *, sync: bool = True) -> None:
+        if sync:
+            self._body.setUpdatesEnabled(False)
+        try:
+            _clear(self.files_box)
+            self._dup_rows.clear()
+            self._dup_by_group.clear()
+            self._dup_card_apply.clear()
+            self._dup_card_pick.clear()
+            groups = self._shown_groups()
+            n_groups = len(groups)
+            n_series = len({(g.series_id, g.folder) for g in groups})
+            self.show_all_button.setVisible(self._focus is not None)
+            heading = "DUPLICATE FILES WITHIN A SERIES" if self._focus is None else "DUPLICATE FILES IN THIS SERIES"
+            self.files_heading.setText(heading + (f"  ·  {n_groups} number{'s' if n_groups != 1 else ''} in "
+                                                  f"{n_series} series" if n_groups else ""))
+            if not n_groups:
+                empty = ("Looking for duplicate files..." if self._scanning
+                         else "No number is held by more than one file of a folder." if self._focus is None
+                         else "This series has no duplicate files.")
+                self.files_box.addWidget(_label(empty, "muted"))
+            self._render_cards(groups, self.files_box, self._dup_rows, self._dup_by_group,
+                               self._dup_card_apply, self._dup_card_pick)
+            if sync:
+                self._sync_section_state()
+        finally:
+            if sync:
+                self._body.setUpdatesEnabled(True)
+
+    def _render_overlaps(self, *, sync: bool = True) -> None:
+        if sync:
+            self._body.setUpdatesEnabled(False)
+        try:
+            _clear(self.parts_box)
+            _clear(self.hidden_box)
+            self._ov_rows.clear()
+            self._ov_by_group.clear()
+            self._ov_card_apply.clear()
+            self._ov_card_pick.clear()
+            # whole chapters with parts: their own section and count (owner, 2026-10-18: "Own section, own count"), and of
+            # them only what the content verdicts do not hide (owner, 2026-10-24: "Content verdicts")
+            overlaps, hidden = split_shown(self._shown_groups(self._overlaps), self._verdicts)
+            n_over = len(overlaps)
+            n_over_series = len({(g.series_id, g.folder) for g in overlaps})
+            self.parts_heading.setText("WHOLE CHAPTERS WITH PARTS" + (
+                f"  ·  {n_over} chapter{'s' if n_over != 1 else ''} in {n_over_series} series" if n_over else ""))
+            self.parts_note.setVisible(bool(n_over))
+            if not n_over:
+                empty = ("Looking for whole chapters held with their parts..." if self._scanning
+                         else f"Could not look for whole chapters with parts: {self._overlaps_error}" if self._overlaps_error
+                         else "No whole chapter is held next to its parts." if self._focus is None
+                         else "This series holds no whole chapter next to its parts.")
+                if hidden and not self._scanning and not self._overlaps_error:
+                    empty = ("Nothing to review: every whole chapter held next to its parts is hidden below." if self._focus
+                             is None else "Nothing to review in this series: its whole chapters with parts are hidden below.")
+                self.parts_box.addWidget(_label(empty, "muted"))
+            self._render_cards(overlaps, self.parts_box, self._ov_rows, self._ov_by_group,
+                               self._ov_card_apply, self._ov_card_pick)
+            self._render_hidden(hidden)
+            self._render_checking()
+            if sync:
+                self._sync_section_state()
+        finally:
+            if sync:
+                self._body.setUpdatesEnabled(True)
+
+    def _render_cards(self, groups: Sequence[DuplicateGroup], box: QVBoxLayout,
+                      rows_map: Dict[str, _FileRow], by_group: List[Tuple[DuplicateGroup, List[_FileRow]]],
+                      card_apply: Dict[Tuple[Optional[int], str], List[QPushButton]],
+                      card_pick: Dict[Tuple[Optional[int], str], List[QCheckBox]]) -> None:
         """One card per series of *groups* in *box* (a series can have a card in each section)."""
         card: Optional[QFrame] = None
         card_box: Optional[QVBoxLayout] = None
@@ -832,7 +891,7 @@ class DuplicatesView(QWidget):
                 pick.setChecked(key in self._picked)
                 pick.toggled.connect(lambda on, k=key: self._pick(k, on))
                 head.addWidget(pick)
-                self._card_pick.setdefault(key, []).append(pick)
+                card_pick.setdefault(key, []).append(pick)
                 head.addWidget(_label(group.title, "title"))
                 head.addSpacing(8)
                 head.addWidget(_Elided(group.folder, tone="muted"), 1)
@@ -849,12 +908,13 @@ class DuplicatesView(QWidget):
                 only.setToolTip("Delete the files marked Discard in this series only (after you confirm)")
                 only.clicked.connect(lambda _=False, k=key: self.apply(series=k))
                 head.addWidget(only)
-                self._card_apply.setdefault(key, []).append(only)
+                card_apply.setdefault(key, []).append(only)
                 card_box.addLayout(head)
                 box.addWidget(card)
-            card_box.addLayout(self._group_block(group))
+            card_box.addLayout(self._group_block(group, rows_map, by_group))
 
-    def _group_block(self, group: DuplicateGroup) -> QVBoxLayout:
+    def _group_block(self, group: DuplicateGroup, rows_map: Dict[str, _FileRow],
+                     by_group: List[Tuple[DuplicateGroup, List[_FileRow]]]) -> QVBoxLayout:
         block = QVBoxLayout()
         block.setSpacing(0)
         word = "Volume" if group.kind == "volume" else "Chapter"
@@ -921,9 +981,9 @@ class DuplicatesView(QWidget):
             row.chosen.connect(lambda path, discard, g=group: self._chose(g, path, discard))
             block.addWidget(row)
             rows.append(row)
-            self._rows[f.path] = row
+            rows_map[f.path] = row
             self._choice[f.path] = discard
-        self._by_group.append((group, rows))
+        by_group.append((group, rows))
         return block
 
     def _chose(self, group: DuplicateGroup, path: str, discard: bool) -> None:
@@ -982,15 +1042,21 @@ class DuplicatesView(QWidget):
         self._body.setEnabled(not working)                  # no Keep / Discard while the list is about to change
         self.apply_button.setText(f"Apply ({len(discards)})" if discards else "Apply")
         self.apply_button.setEnabled(bool(discards) and not busy and not self._blocked)
+        discards_by_series: Dict[Tuple[Optional[int], str], int] = {}
+        shown = set()
+        for g, rows in self._by_group:
+            key = (g.series_id, g.folder)
+            shown.add(key)
+            n_disc = sum(1 for r in rows if r.discard)
+            if n_disc:
+                discards_by_series[key] = discards_by_series.get(key, 0) + n_disc
         for key, buttons in self._card_apply.items():
-            n = sum(1 for g, rows in self._by_group if (g.series_id, g.folder) == key for r in rows if r.discard)
+            n = discards_by_series.get(key, 0)
             for button in buttons:
                 button.setText(f"Apply for this series ({n})" if n else "Apply for this series")
                 button.setEnabled(bool(n) and not busy and not self._blocked)
-        shown = {(g.series_id, g.folder) for g, _rows in self._by_group}
         self._picked &= shown                                   # a series that left the list is no longer ticked
-        picked_files = sum(1 for g, rows in self._by_group if (g.series_id, g.folder) in self._picked
-                           for r in rows if r.discard)
+        picked_files = sum(discards_by_series.get(key, 0) for key in self._picked)
         n_series = len(self._picked)
         self.apply_selected_button.setVisible(bool(n_series))
         self.apply_selected_button.setText(f"Apply to selected ({n_series} series, {picked_files} "
@@ -1074,7 +1140,7 @@ class DuplicatesView(QWidget):
         if judgement.verdicts == self._verdicts:
             return                                          # nothing new decided: no re-render
         self._take_judgement(judgement)
-        self._render_files()
+        self._render_overlaps()
         self._update_summary()
 
     def _render_checking(self) -> None:
@@ -1104,12 +1170,13 @@ class DuplicatesView(QWidget):
         self.show_hidden_button.setVisible(bool(parts))
         self.show_hidden_button.setText("Hide them" if self._show_hidden else f"Show hidden ({len(hidden)})")
         if self._show_hidden and hidden:
-            self._render_cards(hidden, self.hidden_box)
+            self._render_cards(hidden, self.hidden_box, self._ov_rows, self._ov_by_group,
+                               self._ov_card_apply, self._ov_card_pick)
 
     def set_show_hidden(self, on: bool) -> None:
         """List the hidden whole chapters with parts below the section (with Restore for a dismissed one), or not."""
         self._show_hidden = bool(on)
-        self._render_files()
+        self._render_overlaps()
         self._update_summary()
 
     def dismiss(self, group: DuplicateGroup) -> bool:
@@ -1128,7 +1195,7 @@ class DuplicatesView(QWidget):
                               error=True)
             return False
         self._verdicts[item_key(group)] = replace(verdict, dismissed=True)
-        self._render_files()
+        self._render_overlaps()
         self._update_summary()
         self.status.setText(f"Chapter {group.number} of {group.title} dismissed: it is shown again when one of its "
                             "files changes.")
@@ -1146,7 +1213,7 @@ class DuplicatesView(QWidget):
             self._show_report([f"Could not restore chapter {group.number}: {exc}"], error=True)
             return False
         self._verdicts[item_key(group)] = replace(verdict, dismissed=False)
-        self._render_files()
+        self._render_overlaps()
         self._update_summary()
         return True
 
