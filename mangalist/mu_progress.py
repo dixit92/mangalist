@@ -20,21 +20,53 @@ from __future__ import annotations
 import re
 from typing import Dict, List, Optional, Tuple
 
-_RE_CHAPTERS = re.compile(r"(\d+(?:\.\d+)?)\s*chapters?", re.IGNORECASE)
-_RE_VOLUMES = re.compile(r"(\d+(?:\.\d+)?)\s*(?:volumes?|vols?)", re.IGNORECASE)
+# "86 Chapters", "13+2 Volumes" (a sum), "18 Physical Volumes" (up to two words between the number and the unit).
+# Matches mangalist.matcher.mangaupdates.parse_publisher_edition while keeping fractional counts (e.g. 12.5).
+_RE_CHAPTERS = re.compile(
+    r"(?<![A-Za-z0-9.+])(\d+(?:\.\d+)?)(?:\s*\+\s*(\d+(?:\.\d+)?))?\s*(?:[A-Za-z-]+\s+){0,2}chapters?\b",
+    re.IGNORECASE,
+)
+_RE_VOLUMES = re.compile(
+    r"(?<![A-Za-z0-9.+])(\d+(?:\.\d+)?)(?:\s*\+\s*(\d+(?:\.\d+)?))?\s*(?:[A-Za-z-]+\s+){0,2}(?:volumes?|vols?\.?)(?![A-Za-z])",
+    re.IGNORECASE,
+)
+_RE_OMNIBUS_EDITION = re.compile(
+    r"omnibus|\b\d\s*-?\s*in\s*-?\s*1\b|perfect\s+edition|deluxe|big\s+edition",
+    re.IGNORECASE,
+)
+_RE_SEGMENTS = re.compile(r"[|\n]")
 
-# Words that signal the publisher has stopped releasing (case-insensitive).
-_STATUS_KEYWORDS = {
-    "ongoing":    "Ongoing",
-    "complete":   "Completed",  # matches "completed" and "complete"
-    "completed":  "Completed",
-    "finished":   "Completed",
-    "cancelled":  "Cancelled",
-    "canceled":   "Cancelled",
-    "discontinued": "Cancelled",
-    "hiatus":     "Hiatus",
-    "dropped":    "Dropped",
-}
+# Word-bounded status patterns (case-insensitive); checked in priority order so "Incomplete" / "Not Completed"
+# never matches "Completed".
+_STATUS_PATTERNS = (
+    (re.compile(r"\bongoing\b", re.IGNORECASE), "Ongoing"),
+    (re.compile(r"\b(?:incomplete|unfinished|not\s+completed?)\b", re.IGNORECASE), "Incomplete"),
+    (re.compile(r"\b(?:completed?|finished)\b", re.IGNORECASE), "Completed"),
+    (re.compile(r"\b(?:cancell?ed|discontinued)\b", re.IGNORECASE), "Cancelled"),
+    (re.compile(r"\bhiatus\b", re.IGNORECASE), "Hiatus"),
+    (re.compile(r"\bdropped\b", re.IGNORECASE), "Dropped"),
+)
+
+
+def _largest_count(pattern: "re.Pattern[str]", text: str) -> Optional[float]:
+    best: Optional[float] = None
+    for m in pattern.finditer(text):
+        try:
+            n = float(m.group(1))
+            if m.group(2) is not None:
+                n += float(m.group(2))
+        except ValueError:
+            continue
+        if n > 0 and (best is None or n > best):
+            best = n
+    return best
+
+
+def _extract_status(text: str) -> Optional[str]:
+    for pat, label in _STATUS_PATTERNS:
+        if pat.search(text):
+            return label
+    return None
 
 
 def parse_publisher_notes(notes: str) -> Tuple[Optional[float], Optional[float], Optional[str]]:
@@ -42,6 +74,10 @@ def parse_publisher_notes(notes: str) -> Tuple[Optional[float], Optional[float],
 
     Any of the three may be ``None`` if not present. Numbers are returned as
     ``float`` (some publishers use ``12.5``); callers may cast to int as needed.
+    Sums such as ``"13+2 Volumes"`` are totalled (``15.0``), omnibus / N-in-1
+    segments are ignored for regular counts (matching ``matcher.mangaupdates``),
+    and status words are matched on word boundaries so ``"Incomplete"`` never
+    reads as ``"Completed"``.
     """
     if not notes:
         return None, None, None
@@ -50,25 +86,20 @@ def parse_publisher_notes(notes: str) -> Tuple[Optional[float], Optional[float],
     volumes: Optional[float] = None
     status: Optional[str] = None
 
-    m = _RE_CHAPTERS.search(notes)
-    if m:
-        try:
-            chapters = float(m.group(1))
-        except ValueError:
-            pass
+    for segment in (p.strip() for p in _RE_SEGMENTS.split(notes)):
+        if not segment or _RE_OMNIBUS_EDITION.search(segment):
+            continue
+        c = _largest_count(_RE_CHAPTERS, segment)
+        if c is not None and (chapters is None or c > chapters):
+            chapters = c
+        v = _largest_count(_RE_VOLUMES, segment)
+        if v is not None and (volumes is None or v > volumes):
+            volumes = v
+        if status is None:
+            status = _extract_status(segment)
 
-    m = _RE_VOLUMES.search(notes)
-    if m:
-        try:
-            volumes = float(m.group(1))
-        except ValueError:
-            pass
-
-    lower = notes.lower()
-    for kw, label in _STATUS_KEYWORDS.items():
-        if kw in lower:
-            status = label
-            break
+    if status is None:
+        status = _extract_status(notes)
 
     return chapters, volumes, status
 

@@ -409,3 +409,54 @@ def test_a_deleted_identical_copy_is_recorded_as_a_deliberate_deletion(db, libra
     res = series_merge.merge_folders(db, check)
     assert res.deleted == ["Summoned Partner v02.cbz"]
     assert [Path(d.path).name for d in list_discards(db)] == ["Summoned Partner v02.cbz"]
+
+
+def test_failed_merge_undo_can_be_retried_cleanly(db, library, library2, apart, monkeypatch):
+    r1, r2 = apart
+    _dress(db, r2, "Summoned Partner (EN)", ledger=None)
+    gone_id = _dress(db, r1, "Summoned Partner", mu_id=4242, kind="chapters", ledger="completed")
+    series_merge.merge_folders(db, series_merge.check_merge(db, library / "Summoned Partner",
+                                                            library2 / "Summoned Partner (EN)"))
+    last = series_merge.last_merge(db)
+    assert last is not None and last.count == 3
+
+    # Fail the second undo rename transiently (after _restore_series and step 1 already succeeded).
+    real_rename = journal_mod.rename_noreplace
+    calls = {"n": 0}
+
+    def flaky_rename(src, dst):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError(errno.EACCES, "temporarily locked")
+        return real_rename(src, dst)
+
+    monkeypatch.setattr(journal_mod, "rename_noreplace", flaky_rename)
+    first = series_merge.undo_merge(db, last.plan_id)
+    assert first.status == "partly"
+    assert series_merge.last_merge(db) is not None
+    assert series_merge.last_merge(db).plan_id == last.plan_id
+
+    # Clear the obstacle and retry undo_merge: must complete cleanly without refusing on the already-restored series.
+    monkeypatch.setattr(journal_mod, "rename_noreplace", real_rename)
+    second = series_merge.undo_merge(db, last.plan_id)
+    assert second.status == "undone"
+    assert sorted(p.name for p in (library / "Summoned Partner").iterdir()) == [
+        "Extras", "Summoned Partner v01.cbz", "Summoned Partner v02.cbz"]
+    assert sorted(p.name for p in (library2 / "Summoned Partner (EN)").iterdir()) == ["Summoned Partner v03.cbz"]
+    back = db.get_series(r1.id, "Summoned Partner")
+    assert back is not None and back.id == gone_id and back.kind_hint == "chapters" and back.mu_id == 4242
+    assert series_merge.last_merge(db) is None
+
+
+def test_undo_still_refuses_when_a_new_series_was_recorded_at_the_merged_folder(db, library, library2, apart):
+    r1, r2 = apart
+    _dress(db, r2, "Summoned Partner (EN)", ledger=None)
+    _dress(db, r1, "Summoned Partner", mu_id=4242, ledger=None)
+    series_merge.merge_folders(db, series_merge.check_merge(db, library / "Summoned Partner",
+                                                            library2 / "Summoned Partner (EN)"))
+    last = series_merge.last_merge(db)
+    # Before any undo attempt, a brand-new series is created at the merged-away path.
+    make_archive(library / "Summoned Partner" / "Summoned Partner v99.cbz")
+    scan(db)
+    res = series_merge.undo_merge(db, last.plan_id)
+    assert res.status == "refused" and "a series is recorded at the merged-away folder again" in res.message

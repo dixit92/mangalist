@@ -241,7 +241,7 @@ def test_scheme_names_never_leak_units_from_the_title():
 
 
 def test_the_schemes_are_templates():
-    assert CHAPTER_SCHEME == "Ch. %CN4{-%CE4}{ Vol. %V3}{ (%CT)}{ [%G]}"
+    assert CHAPTER_SCHEME == "{%SQ - }Ch. %CN4{-%CE4}{ Vol. %V3}{ (%CT)}{ [%G]}"
     assert VOLUME_SCHEME == "{%SQ - }Vol. %V3{-%VE3}{ + %EX}{ [%G]}"
     assert TITLED_VOLUME_SCHEME == "%T{ %SQ} - Vol. %V3{-%VE3}{ [%G]}"
     assert DEFAULT_SCHEMES == (CHAPTER_SCHEME, VOLUME_SCHEME, TITLED_VOLUME_SCHEME)

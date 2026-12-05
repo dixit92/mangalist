@@ -181,6 +181,30 @@ def test_redact_leaves_ordinary_lines_alone():
     assert log_config.redact(line) == line
 
 
+@pytest.mark.parametrize("line", [
+    "Scan: 'My Secret: The Hidden World' (12 chapters)",
+    "Add a series: 'Secret: Love Story'",
+    "Matched 'Token: The Last Coin' -> mu:123",
+    "Matched 'Sid: Chronicles' -> mu:456",
+    "Matched 'Magic Cookie: Bake Off' -> mu:789",
+])
+def test_redact_does_not_mask_manga_titles(line):
+    assert log_config.redact(line) == line
+
+
+@pytest.mark.parametrize("line, secret", [
+    ("webhook secret=topSecretValue123", "topSecretValue123"),
+    ("payload {'secret': 'dictSecretValue'}", "dictSecretValue"),
+    ('payload {"secret": "jsonSecretValue"}', "jsonSecretValue"),
+    ("headers client_secret: headerSecretValue", "headerSecretValue"),
+    ("headers api_key: headerApiKeyValue", "headerApiKeyValue"),
+    ("headers password: headerPasswordValue", "headerPasswordValue"),
+])
+def test_redact_still_masks_structured_secrets(line, secret):
+    out = log_config.redact(line)
+    assert secret not in out and "***" in out
+
+
 def test_a_secret_in_a_message_or_a_traceback_never_reaches_the_file(logs):
     logs.setup()
     log = logging.getLogger("mangalist.services.mangapixer.client")

@@ -203,6 +203,8 @@ def mangadex_from_record(body: Mapping[str, Any]) -> MangaDexSeries:
     english = alt_english if len(english_alts) <= 1 else None
     if own_lang == "en" and romanised and not _same(own_title, romanised):
         english, romaji = own_title, romanised
+        if not any(_same(own_title, e) for e in english_alts):
+            english_alts.insert(0, own_title)
     else:
         romaji = own_title
     if english is not None and _same(english, romaji):
@@ -406,9 +408,10 @@ def _english_fields(md: Optional[MangaDexSeries]) -> Dict[str, Any]:
     keeps for the series, :func:`record_english`)."""
     if md is None:
         return {}
-    alts = list(md.english_alts or ())
+    from .english_titles import mangadex_only_english
+
     return {"anilist_id": md.anilist_id, "official_english": md.anilist_english,
-            "mangadex_english": alts[0] if len(alts) == 1 else None}
+            "mangadex_english": mangadex_only_english(md)}
 
 
 @dataclass
