@@ -171,6 +171,29 @@ class EnglishTitles:
         return list(out.values())
 
 
+def mangadex_only_english(md: Any) -> Optional[str]:
+    """MangaDex's sole English title for *md* (distinct from its romaji title), or None when MangaDex lists none or
+    several. Shared by :func:`fill` and :func:`mangalist.add_series._english_fields` so both paths cache
+    ``mangadex_english`` by the exact same rule."""
+    if md is None:
+        return None
+    from .folder_scheme import same_title
+
+    alts = [a.strip() for a in (getattr(md, "english_alts", ()) or ()) if isinstance(a, str) and a.strip()]
+    if len(alts) > 1:
+        return None
+    romaji = getattr(md, "romaji_title", None)
+    if len(alts) == 1:
+        candidate = alts[0]
+    else:
+        al_english = getattr(md, "anilist_english", None)
+        raw = getattr(md, "english_title", None)
+        candidate = raw.strip() if isinstance(raw, str) and raw.strip() and raw != al_english else None
+    if candidate is None or (romaji and same_title(candidate, romaji)):
+        return None
+    return candidate
+
+
 def record(db, ref: SeriesRef, english: Optional[str], *, mangadex_english: Optional[str] = None,
            mangadex_id: Optional[str] = None, now: Optional[_dt.datetime] = None) -> None:
     """Store what a caller already looked up (Add series: AniList's English title through MangaDex's link) - the
@@ -340,8 +363,7 @@ def fill(db, refs: Iterable[SeriesRef], *, now: Optional[_dt.datetime] = None,
         al = al_of.get(r.key)
         if report.stopped and (al is None or al not in english_of):
             continue                                     # not wholly looked up: asked next time
-        md_english = getattr(md, "english_title", None) if md is not None and len(
-            getattr(md, "english_alts", ()) or ()) <= 1 else None
+        md_english = mangadex_only_english(md)
         failed = r.key in md_failed or (al is not None and al in al_failed)
         english = english_of.get(al) if al is not None else None
         old = cached.get(r.key)
@@ -366,5 +388,5 @@ def fill(db, refs: Iterable[SeriesRef], *, now: Optional[_dt.datetime] = None,
 
 __all__ = [
     "EnglishEntry", "EnglishTitles", "FAILED", "FOUND", "FillReport", "NONE", "REFRESH_FOUND", "REFRESH_NONE",
-    "RETRY_FAILED", "SeriesRef", "fill", "record", "ref_key",
+    "RETRY_FAILED", "SeriesRef", "fill", "mangadex_only_english", "record", "ref_key",
 ]

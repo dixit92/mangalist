@@ -167,13 +167,15 @@ def decide(number: str, whole: ArchivePages, parts: Sequence[Tuple[str, ArchiveP
     control_pages = [h for _n, c in controls for h in c.hashes if h is not None]
     names = " + ".join(n for n, _p in parts)
     either = " / ".join(n for n, _p in parts)
-    # the wrong chapter: the whole file is a neighbour's pages (checked first: they would all read as credit pages)
+    # the wrong chapter: the whole file is a neighbour's pages (checked first: they would all read as credit pages).
+    # Require at least MIN_PAGES so a 1- or 2-page file (e.g. a single repeated credit/notice page) is never
+    # auto-verdicted as the wrong chapter with Discard preselected.
     best: Optional[Tuple[int, str]] = None
     for n, c in controls:
         hits = _hits(hw, [h for h in c.hashes if h is not None])
         if best is None or hits > best[0]:
             best = (hits, n)
-    if hw and best is not None and best[0] >= WRONG_SHARE * len(hw):
+    if len(hw) >= MIN_PAGES and best is not None and best[0] >= WRONG_SHARE * len(hw):
         return Decision(VERDICT_WRONG, f"{best[0]} of {len(hw)} pages of the file ch {number} are chapter {best[1]}'s "
                                        "pages", wrong_as=best[1])
     whole_own = [h for h in hw if not any(same_page(h, c) for c in control_pages)]

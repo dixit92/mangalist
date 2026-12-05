@@ -375,28 +375,42 @@ def test_bare_numbers_can_be_answered_chapters_in_the_renamer(qapp, db, tmp_path
         win.deleteLater()
 
 
-def test_answering_shows_the_wait_until_the_rescan(qapp, db, tmp_path):
-    # owner, 2026-10-11: "I clicked on 'chapters' here and the page was blank with no indication it was refreshing"
+def test_answering_updates_incrementally_and_notifies_host_without_blanking(qapp, db, tmp_path):
+    # Incremental single-series update: answering bare numbers notifies the host to rescan that series in the
+    # background, updates the preview in-place without blanking the window or re-running full-library dry_run,
+    # and ignores the subsequent library_rescanned signal so in-progress work is never clobbered.
     from ..renamer.conftest import rescan
 
     folder = tmp_path / "library4" / "Manga"
     folder.mkdir(parents=True)
-    root = make_library(db, folder, {"Bare Series": {"Bare Series 001 Read Online.cbz": payload("w1")}})
-    win = _window(qapp, _renamer(db, namer=None), Scope.root(root.id, "Manga"))
+    root = make_library(db, folder, {
+        "Bare Series": {"Bare Series 001 Read Online.cbz": payload("w1")},
+        "Other Series": {fmd2(1, "0001", "One", "G"): payload("o1")},
+    })
+    renamer = _renamer(db, namer=None)
+    win = _window(qapp, renamer, Scope.root(root.id, "Manga"))
     win.rescan_follows = True
     renamed, reread = [], []
     win.library_changed.connect(renamed.append)
     win.series_changed.connect(lambda roots, ids: reread.append((roots, ids)))
+    dry_calls = []
+    real_dry_run = renamer.dry_run
+    renamer.dry_run = lambda *a, **kw: dry_calls.append((a, kw)) or real_dry_run(*a, **kw)
     try:
+        # Select Bare Series (second row since Other Series has a rename)
+        bare_row = next(i for i in range(win.series_list.count()) if win.series_list.item(i).text() == "Bare Series")
+        win.series_list.setCurrentRow(bare_row)
         assert not win.kind_bar.isHidden()
         win.btn_kind_chapters.click()
-        # owner, 2026-10-17: nothing moved - the host rescans the series' folder, not the whole library
         assert reread == [([root.id], [db.get_series(root.id, "Bare Series").id])] and renamed == []
-        assert win.busy and not win.busy_bar.isHidden() and "Rescanning the library" in win.busy_label.text()
-        assert win.kind_bar.isHidden() and not win.btn_apply.isEnabled()
+        assert not win.busy and win.series_list.count() == 2
+        assert win.series_list.currentRow() == bare_row
+        assert win.kind_bar.isHidden() and win.dry_run.count(RENAME) == 2 and win.btn_apply.isEnabled()
+        assert dry_calls == []
+        # Host rescans in the background and calls library_rescanned: does not blank or trigger full dry_run.
         rescan(db)
         win.library_rescanned([root.id])
-        assert not win.busy and win.dry_run.count(RENAME) == 1
+        assert not win.busy and win.series_list.currentRow() == bare_row and dry_calls == []
     finally:
         win.deleteLater()
 
@@ -675,3 +689,312 @@ def test_excluded_prefix_files_are_shown_marked_excluded_and_not_pending(qapp, d
         assert (library / "Series Y" / "@Only Excluded.cbz").exists()
     finally:
         win.close()
+
+
+# --- Incremental single-series updates (no full-library dry_run) --------------------------------------------------
+
+
+def test_single_series_edits_do_not_call_full_dry_run_and_preserve_selection(qapp, db, tmp_path):
+    folder = tmp_path / "inc_lib" / "Manga"
+    folder.mkdir(parents=True)
+    cut = "0001 [Vol. 0001 Ch.cbz"
+    stray = "0050 [Ch. 0017.1.5 - Hiatus notice [Grp]].cbz"
+    root = make_library(db, folder, {
+        "Alpha Series": {fmd2(1, "0001", "One", "G"): payload("a1")},
+        "Beta Series": {cut: payload("b1"), stray: payload("b2"), fmd2(2, "0002", "Two", "G"): payload("b3")},
+    })
+    renamer = _renamer(db, namer=None)
+    win = _window(qapp, renamer, Scope.root(root.id, "Manga"))
+    win.rescan_follows = True
+    reread = []
+    win.series_changed.connect(lambda roots, ids: reread.append((roots, ids)))
+    dry_calls = []
+    real_dry_run = renamer.dry_run
+    renamer.dry_run = lambda *a, **kw: dry_calls.append(1) or real_dry_run(*a, **kw)
+    try:
+        beta_row = next(i for i in range(win.series_list.count()) if win.series_list.item(i).text() == "Beta Series")
+        win.series_list.setCurrentRow(beta_row)
+
+        # 1. Set chapter on one file -> incremental update, NO dry_run, selection stays on Beta Series
+        cut_path = str(folder / "Beta Series" / cut)
+        win._ask_units = lambda name, current: ("chapter", "1", "1")
+        assert win.set_units_for(cut_path)
+        assert dry_calls == []
+        assert win.series_list.currentRow() == beta_row
+        assert win.dry_run.count(RENAME) == 3
+
+        # 2. Forget the number set -> incremental update, NO dry_run
+        assert win.forget_units_for([cut_path]) == 1
+        assert dry_calls == []
+        assert win.series_list.currentRow() == beta_row
+        assert win.dry_run.count(RENAME) == 2
+
+        # 3. Delete one stray file -> incremental update, NO dry_run, emits series_changed, file gone from preview
+        stray_path = str(folder / "Beta Series" / stray)
+        win._confirm_delete = lambda name, size: True
+        assert win.delete_file(stray_path)
+        assert dry_calls == []
+        assert not Path(stray_path).exists()
+        assert reread == [([root.id], [db.get_series(root.id, "Beta Series").id])]
+        assert win.series_list.currentRow() == beta_row
+        assert stray not in [win.preview.topLevelItem(i).text(0) for i in range(win.preview.topLevelItemCount())]
+        # Host rescan completion does not trigger full dry_run or clobber selection
+        win.library_rescanned([root.id])
+        assert dry_calls == [] and win.series_list.currentRow() == beta_row
+    finally:
+        win.close()
+
+
+# --- Multi-select: checkboxes + Select all + ExtendedSelection + Batch actions ------------------------------------
+
+
+def test_checkboxes_select_all_and_folder_row_not_checkable(qapp, db, tmp_path):
+    from PySide6.QtWidgets import QAbstractItemView
+
+    folder = tmp_path / "chk_lib" / "Manga"
+    folder.mkdir(parents=True)
+    root = make_library(db, folder, {
+        "Old Folder": {
+            fmd2(1, "0001", "One", "G"): payload("f1"),
+            fmd2(2, "0002", "Two", "G"): payload("f2"),
+        }
+    })
+    r = Renamer(db, namer=FakeNamer(), rescan=None, request_scans=None,
+                title_for=lambda _root, s: ("Made Up Romaji", ()) if s.rel_path == "Old Folder" else None)
+    win = _window(qapp, r, Scope.root(root.id, "Manga"))
+    try:
+        assert win.preview.selectionMode() == QAbstractItemView.SelectionMode.ExtendedSelection
+        assert win.preview.topLevelItemCount() == 3                     # 1 folder row + 2 file rows
+        folder_item = win.preview.topLevelItem(0)
+        file_items = [win.preview.topLevelItem(1), win.preview.topLevelItem(2)]
+        assert not (folder_item.flags() & Qt.ItemFlag.ItemIsUserCheckable)
+        assert all(bool(it.flags() & Qt.ItemFlag.ItemIsUserCheckable) for it in file_items)
+        assert win.checked_paths() == []
+        assert win.check_all.checkState() == Qt.CheckState.Unchecked
+        assert not win.btn_batch_set.isEnabled() and not win.btn_batch_delete.isEnabled()
+
+        # Select all ticks ONLY file rows, never the folder row
+        win.check_all.click()
+        assert len(win.checked_paths()) == 2
+        assert win.check_all.checkState() == Qt.CheckState.Checked
+        assert "2 files selected" in win.selection_count.text()
+        assert win.btn_batch_set.isEnabled() and win.btn_batch_delete.isEnabled()
+        assert win.btn_batch_delete.text() == "Delete 2 files…"
+
+        # Unchecking one row moves Select all to PartiallyChecked
+        file_items[0].setCheckState(0, Qt.CheckState.Unchecked)
+        assert len(win.checked_paths()) == 1
+        assert win.check_all.checkState() == Qt.CheckState.PartiallyChecked
+
+        # Clicking Select all again ticks all, clicking once more unticks all
+        win.check_all.click()
+        assert len(win.checked_paths()) == 2 and win.check_all.checkState() == Qt.CheckState.Checked
+        win.check_all.click()
+        assert win.checked_paths() == [] and win.check_all.checkState() == Qt.CheckState.Unchecked
+
+        # ExtendedSelection highlight of 2 file rows (with none checked) also enables batch actions
+        folder_item.setSelected(True)
+        file_items[0].setSelected(True)
+        file_items[1].setSelected(True)
+        assert "2 files selected" in win.selection_count.text()         # folder row excluded from count
+        assert win.btn_batch_delete.text() == "Delete 2 files…"
+    finally:
+        win.close()
+
+
+def test_batch_units_dialog_sequential_and_manual_modes(qapp):
+    from decimal import Decimal
+    from mangalist.gui.renamer_view import BatchUnitsDialog
+    from mangalist.renamer import UNIT_CHAPTER, UNIT_VOLUME, FileUnits
+
+    paths = [f"/lib/S/000{i} [Vol. 0001 Ch.cbz" for i in range(1, 5)]
+    dlg = BatchUnitsDialog(paths)
+    # Sequential mode: start 1, step 1, shared volume 1
+    dlg.start_number.setText("1")
+    dlg.step_number.setText("1")
+    dlg.shared_volume.setText("1")
+    assert [dlg.table.item(r, 1).text() for r in range(4)] == ["1", "2", "3", "4"]
+    assert [dlg.table.item(r, 2).text() for r in range(4)] == ["1", "1", "1", "1"]
+    dlg._accept()
+    assert dlg.result() == 1
+    assert dlg.assignments() == [
+        (paths[i], FileUnits(UNIT_CHAPTER, Decimal(i + 1), Decimal(i + 1), Decimal(1)))
+        for i in range(4)
+    ]
+
+    # Sequential validation rejects non-positive step
+    dlg2 = BatchUnitsDialog(paths[:2])
+    dlg2.start_number.setText("1")
+    dlg2.step_number.setText("0")
+    dlg2._accept()
+    assert dlg2.result() == 0 and "greater than 0" in dlg2.error.text()
+
+    # Manual per-file mode: custom numbers + range + shared volume fallback & per-row volume override
+    dlg3 = BatchUnitsDialog(paths[:3])
+    dlg3.rb_manual.setChecked(True)
+    dlg3.shared_volume.setText("2")
+    dlg3.table.item(0, 1).setText("10")
+    dlg3.table.item(0, 2).setText("")             # inherits shared volume 2
+    dlg3.table.item(1, 1).setText("10.5")
+    dlg3.table.item(1, 2).setText("3")            # explicit per-row override
+    dlg3.table.item(2, 1).setText("11-12")
+    dlg3.table.item(2, 2).setText("")
+    dlg3._accept()
+    assert dlg3.result() == 1
+    assert dlg3.assignments() == [
+        (paths[0], FileUnits(UNIT_CHAPTER, Decimal("10"), Decimal("10"), Decimal("2"))),
+        (paths[1], FileUnits(UNIT_CHAPTER, Decimal("10.5"), Decimal("10.5"), Decimal("3"))),
+        (paths[2], FileUnits(UNIT_CHAPTER, Decimal("11"), Decimal("12"), Decimal("2"))),
+    ]
+
+    # Volume mode disables shared volume
+    dlg4 = BatchUnitsDialog(paths[:2])
+    dlg4.rb_volume.setChecked(True)
+    assert not dlg4.shared_volume.isEnabled()
+    dlg4.start_number.setText("5")
+    dlg4.step_number.setText("1")
+    dlg4._accept()
+    assert dlg4.assignments() == [
+        (paths[0], FileUnits(UNIT_VOLUME, Decimal(5), Decimal(5), None)),
+        (paths[1], FileUnits(UNIT_VOLUME, Decimal(6), Decimal(6), None)),
+    ]
+
+
+def test_batch_set_forget_and_delete_via_bar_and_context_menu(qapp, db, tmp_path):
+    from decimal import Decimal
+    from mangalist.renamer import UNIT_CHAPTER, FileUnits
+
+    folder = tmp_path / "batch_lib" / "Manga"
+    folder.mkdir(parents=True)
+    cuts = [f"000{i} [Vol. 0001 Ch.cbz" for i in range(1, 5)]
+    keep = fmd2(10, "0010", "Keep Me", "G")
+    files_map = {n: payload(f"p{i}") for i, n in enumerate(cuts, start=1)}
+    files_map[keep] = payload("keep")
+    root = make_library(db, folder, {
+        "Batch Series": files_map,
+        "Second Series": {fmd2(1, "0001", "Other", "G"): payload("other")},
+    })
+    renamer = _renamer(db, namer=None)
+    win = _window(qapp, renamer, Scope.root(root.id, "Manga"))
+    reread = []
+    win.series_changed.connect(lambda roots, ids: reread.append((roots, ids)))
+    dry_calls = []
+    real_dry_run = renamer.dry_run
+    renamer.dry_run = lambda *a, **kw: dry_calls.append(1) or real_dry_run(*a, **kw)
+    try:
+        batch_row = next(i for i in range(win.series_list.count()) if win.series_list.item(i).text() == "Batch Series")
+        win.series_list.setCurrentRow(batch_row)
+
+        # Check the 4 cut files and run batch Set via the selection bar
+        for i in range(win.preview.topLevelItemCount()):
+            it = win.preview.topLevelItem(i)
+            if it.text(0) in cuts:
+                it.setCheckState(0, Qt.CheckState.Checked)
+        assert len(win.checked_paths()) == 4
+        win._ask_batch_units = lambda paths: [
+            (p, FileUnits(UNIT_CHAPTER, Decimal(idx), Decimal(idx), Decimal(1)))
+            for idx, p in enumerate(paths, start=1)
+        ]
+        win.btn_batch_set.click()
+        assert dry_calls == []
+        batch_preview = next(s for s in win.dry_run.series if s.title == "Batch Series")
+        by_name = {f.name: f for f in batch_preview.files}
+        assert [by_name[n].target for n in cuts] == [
+            "Ch. 0001.00 Vol. 001.cbz",
+            "Ch. 0002.00 Vol. 001.cbz",
+            "Ch. 0003.00 Vol. 001.cbz",
+            "Ch. 0004.00 Vol. 001.cbz",
+        ]
+
+        # Check 2 of the 4 files and run batch Forget via context menu
+        checked_items = []
+        for i in range(win.preview.topLevelItemCount()):
+            it = win.preview.topLevelItem(i)
+            if it.text(0) in cuts[:2]:
+                it.setCheckState(0, Qt.CheckState.Checked)
+                checked_items.append(it)
+        menus = []
+        win._exec_menu = lambda menu, pos: menus.append(_texts(menu)) or _action(menu, "Forget the numbers I set (2 files)")
+        win._on_preview_menu(win.preview.visualItemRect(checked_items[0]).center())
+        assert "Set chapter / volume for 2 files…" in menus[-1]
+        assert "Forget the numbers I set (2 files)" in menus[-1]
+        assert "Delete 2 files…" in menus[-1]
+        assert dry_calls == []
+        assert renamer.file_units(str(folder / "Batch Series" / cuts[0])) is None
+        assert renamer.file_units(str(folder / "Batch Series" / cuts[1])) is None
+        assert renamer.file_units(str(folder / "Batch Series" / cuts[2])) is not None
+
+        # Check 2 files and run batch Delete with one confirmation (count & total size)
+        for i in range(win.preview.topLevelItemCount()):
+            it = win.preview.topLevelItem(i)
+            if it.text(0) in cuts[:2]:
+                it.setCheckState(0, Qt.CheckState.Checked)
+        expected_total = sum((folder / "Batch Series" / n).stat().st_size for n in cuts[:2])
+        asked = []
+        win._confirm_delete_many = lambda names, total: asked.append((list(names), total)) or False
+        win.btn_batch_delete.click()
+        assert len(asked) == 1 and sorted(asked[0][0]) == sorted(cuts[:2]) and asked[0][1] == expected_total
+        assert all((folder / "Batch Series" / n).exists() for n in cuts[:2])     # Cancel kept them
+
+        win._confirm_delete_many = lambda names, total: asked.append((list(names), total)) or True
+        win.btn_batch_delete.click()
+        assert len(asked) == 2
+        assert not any((folder / "Batch Series" / n).exists() for n in cuts[:2])
+        assert (folder / "Batch Series" / keep).exists()
+        assert dry_calls == []
+        assert reread == [([root.id], [db.get_series(root.id, "Batch Series").id])]
+        shown_names = [win.preview.topLevelItem(i).text(0) for i in range(win.preview.topLevelItemCount())]
+        assert cuts[0] not in shown_names and cuts[1] not in shown_names
+        assert "2 files deleted." in win.result_label.text()
+    finally:
+        win.close()
+
+
+# --- Audit 2026-11-10 GUI: Esc during "Renaming..." must not bypass the close guard -------------------------------
+
+
+def test_escape_and_reject_honour_close_guard_while_renaming(qapp, db, made):
+    from PySide6.QtCore import QEvent
+    from PySide6.QtGui import QKeyEvent
+
+    deferred = []
+
+    def defer_run(fn, on_done, on_error):
+        if not deferred:
+            # First call is initial refresh: run synchronously
+            deferred.append("init")
+            return sync_run(fn, on_done, on_error)
+        deferred.append((fn, on_done, on_error))
+        return None
+
+    win = RenamerWindow(
+        _renamer(db), Scope.root(made.id, "Manga"),
+        run=defer_run, confirm=lambda _t, _b: True,
+    )
+    win.show()
+    try:
+        win.apply()                                         # starts in-flight rename (_changing == True)
+        assert win.busy and win._changing and win.isVisible()
+
+        # Pressing Escape must NOT hide/close the dialog while renaming is in progress
+        esc = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
+        win.keyPressEvent(esc)
+        assert win.isVisible() and not win._closed
+        assert "Renaming is in progress" in win.result_label.text()
+
+        # Direct reject() must also be blocked while renaming is in progress
+        win.reject()
+        assert win.isVisible() and not win._closed
+
+        # close() must also be blocked
+        win.close()
+        assert win.isVisible() and not win._closed
+
+        # Finish the in-flight rename -> now Esc / reject closes cleanly and sets _closed
+        fn, on_done, _on_error = deferred[-1]
+        win._finish(on_done, fn())
+        assert not win._changing
+        win.reject()
+        assert not win.isVisible() and win._closed
+    finally:
+        win.deleteLater()

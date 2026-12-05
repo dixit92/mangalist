@@ -156,14 +156,32 @@ def save(db: Any, settings: LogSettings) -> LogSettings:
 
 # --- the handlers ------------------------------------------------------------------------------------------------
 
+_SECRET_KEYS = (
+    r"token|access[_-]?token|auth[_-]?token|refresh[_-]?token|csrf[_-]?token|session[_-]?token|"
+    r"api[_-]?key|apikey|x-api-key|password|passwd|secret|client[_-]?secret|api[_-]?secret|"
+    r"cookie|set-cookie|sid"
+)
+# Keys that are safe to redact after an unquoted ':' (never ordinary English title words like "Secret:" or "Token:").
+_COLON_SECRET_KEYS = (
+    r"access[_-]?token|auth[_-]?token|refresh[_-]?token|csrf[_-]?token|session[_-]?token|"
+    r"x-[a-z0-9-]*token|api[_-]?key|apikey|x-api-key|password|passwd|client[_-]?secret|api[_-]?secret|"
+    r"shared[_-]?secret|webhook[_-]?secret|secret[_-]?key|set-cookie"
+)
+
 _SECRET_PATTERNS = (
-    # Authorization: Bearer abc / Authorization=Basic abc / Authorization: abc
-    (re.compile(r"(?i)\b(authorization|proxy-authorization)(\s*[:=]\s*)(?:(?:bearer|basic|token)\s+)?[^\s,;'\"]+"),
+    # Authorization: Bearer abc / Authorization=Basic abc / 'Authorization': 'Bearer abc'
+    (re.compile(r"(?i)\b(authorization|proxy-authorization)(['\"]?\s*[:=]\s*['\"]?)"
+                r"(?:(?:bearer|basic|token)\s+)?[^\s,;'\"}]+"),
      r"\1\2***"),
     (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+"), "Bearer ***"),
-    # token=abc, password: abc, api_key=abc, 'cookie': 'SID=abc'
-    (re.compile(r"(?i)\b(token|access[_-]?token|api[_-]?key|apikey|password|passwd|secret|cookie|set-cookie|sid)"
-                r"(['\"]?\s*[:=]\s*['\"]?)[^&\s,;'\"}]+"), r"\1\2***"),
+    # Explicit '=' assignment: token=abc, password=abc, api_key=abc, secret=abc, SID=abc
+    (re.compile(rf"(?i)\b({_SECRET_KEYS})(\s*=\s*['\"]?)[^&\s,;'\"" + r"}]+"), r"\1\2***"),
+    # Quoted dict / JSON key: 'password': 'abc', "secret": "abc", 'cookie': 'SID=abc'
+    (re.compile(rf"(?i)(['\"])({_SECRET_KEYS})\1(\s*:\s*['\"]?)[^&\s,;'\"" + r"}]+"), r"\1\2\1\3***"),
+    # Unambiguous colon-separated header / compound secret key: password: abc, api_key: abc, Set-Cookie: ...
+    (re.compile(rf"(?i)\b({_COLON_SECRET_KEYS})(\s*:\s*['\"]?)[^&\s,;'\"" + r"}]+"), r"\1\2***"),
+    # Cookie: name=value header (requires '=' so a title like "Magic Cookie: The Story" is untouched)
+    (re.compile(r"(?i)\b(cookie)(\s*:\s*['\"]?)[^\s,;'\"}]*=[^&\s,;'\"}]+"), r"\1\2***"),
 )
 
 

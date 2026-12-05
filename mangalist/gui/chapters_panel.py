@@ -543,6 +543,8 @@ class ChaptersPanel(QWidget):
     def _fill_rows(self, rows: Sequence[ChapterRow]) -> None:
         self._loading = True
         self.table.blockSignals(True)
+        for old_r in list(self._combos):
+            self.table.removeCellWidget(old_r, COL_GROUP)
         self.table.setRowCount(len(rows))
         self._combos = {}
         for r, row in enumerate(rows):
@@ -564,6 +566,7 @@ class ChaptersPanel(QWidget):
                 self._combos[r] = combo
                 self.table.setItem(r, COL_GROUP, cell(""))
             else:
+                self.table.removeCellWidget(r, COL_GROUP)
                 self.table.setItem(r, COL_GROUP, cell(_group_name(row.default.scanlator) if row.default else "-"))
             self.table.setItem(r, COL_TITLE, cell(row.default.name if row.default else ""))
         self.table.blockSignals(False)

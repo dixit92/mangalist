@@ -23,11 +23,13 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass
-from typing import Callable, List, Optional, Sequence, Set, Tuple
+from decimal import Decimal, InvalidOperation
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QButtonGroup,
     QCheckBox,
     QDialog,
@@ -44,6 +46,8 @@ from PySide6.QtWidgets import (
     QPushButton,
     QRadioButton,
     QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
     QTabWidget,
     QTreeWidget,
     QTreeWidgetItem,
@@ -71,6 +75,7 @@ from . import palette, theme
 from .download_widgets import ROLE_CHIPS, ROLE_SUB, TwoLineDelegate
 from .links import OPEN_FOLDER_LABEL
 from .links import open_folder as _open_folder
+from .tables import resizable_columns
 
 _log = logging.getLogger(__name__)
 
@@ -215,6 +220,234 @@ class UnitsDialog(QDialog):
         except ValueError as exc:
             self.error.setText(str(exc).capitalize() + ".")
             return
+        self.accept()
+
+
+def _parse_decimal(text: str, what: str, *, positive: bool = False) -> Decimal:
+    raw = (text or "").strip()
+    if not raw:
+        raise ValueError(f"{what} is required")
+    try:
+        val = Decimal(raw)
+    except InvalidOperation as exc:
+        raise ValueError(f"{what} must be a number") from exc
+    if not val.is_finite() or (val <= 0 if positive else val < 0):
+        raise ValueError(f"{what} must be {'greater than 0' if positive else '0 or greater'}")
+    return val
+
+
+class BatchUnitsDialog(QDialog):
+    """Set chapter or volume numbers for multiple files at once, supporting both sequential numbering (start, step,
+    optional shared volume) and manual per-file editing in one dialog."""
+
+    def __init__(self, paths: Sequence[str], current: Optional[Mapping[str, Optional[FileUnits]]] = None,
+                 parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._paths: List[str] = list(paths)
+        self._current: Dict[str, Optional[FileUnits]] = dict(current or {})
+        self._assignments: List[Tuple[str, FileUnits]] = []
+        self._updating_table = False
+        self._manual_rows: List[Tuple[str, str]] = []
+        for p in self._paths:
+            cur = self._current.get(p)
+            if cur is not None:
+                num = _number_text(cur.start, cur.end)
+                vol = _number_text(cur.volume, cur.volume) if cur.volume is not None else ""
+                self._manual_rows.append((num, vol))
+            else:
+                self._manual_rows.append(("", ""))
+
+        self.setWindowTitle(f"Set chapter / volume ({_plural(len(self._paths), 'file')})")
+        self.resize(620, 440)
+        lay = QVBoxLayout(self)
+        intro = QLabel(f"Assign chapter or volume numbers to {_plural(len(self._paths), 'file')}:")
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+
+        self.rb_chapter = QRadioButton("Chapter")
+        self.rb_volume = QRadioButton("Volume")
+        kind_group = QButtonGroup(self)
+        kind_group.addButton(self.rb_chapter)
+        kind_group.addButton(self.rb_volume)
+        kinds = QHBoxLayout()
+        kinds.addWidget(self.rb_chapter)
+        kinds.addWidget(self.rb_volume)
+        kinds.addStretch(1)
+        lay.addLayout(kinds)
+
+        self.rb_sequential = QRadioButton("Sequential numbering")
+        self.rb_manual = QRadioButton("Manual per-file")
+        mode_group = QButtonGroup(self)
+        mode_group.addButton(self.rb_sequential)
+        mode_group.addButton(self.rb_manual)
+        modes = QHBoxLayout()
+        modes.addWidget(self.rb_sequential)
+        modes.addWidget(self.rb_manual)
+        modes.addStretch(1)
+        lay.addLayout(modes)
+
+        form = QFormLayout()
+        seq_row = QHBoxLayout()
+        self.start_number = QLineEdit("1")
+        self.start_number.setPlaceholderText("1 or 12.5")
+        self.step_number = QLineEdit("1")
+        self.step_number.setPlaceholderText("1 or 0.5")
+        seq_row.addWidget(QLabel("Start"))
+        seq_row.addWidget(self.start_number)
+        seq_row.addWidget(QLabel("Step"))
+        seq_row.addWidget(self.step_number)
+        form.addRow("Sequence", seq_row)
+
+        self.shared_volume = QLineEdit()
+        self.shared_volume.setPlaceholderText("blank: each file's own, else the volume list's (manual: fills blank rows)")
+        form.addRow("Shared volume", self.shared_volume)
+        lay.addLayout(form)
+
+        self.table = QTableWidget(len(self._paths), 3)
+        self.table.setHorizontalHeaderLabels(["File", "Number", "Volume"])
+        self.table.verticalHeader().setVisible(False)
+        resizable_columns(self.table, {0: 360, 1: 110, 2: 110})
+        for r, p in enumerate(self._paths):
+            name_item = QTableWidgetItem(os.path.basename(p))
+            name_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            name_item.setToolTip(p)
+            self.table.setItem(r, 0, name_item)
+            self.table.setItem(r, 1, QTableWidgetItem(""))
+            self.table.setItem(r, 2, QTableWidgetItem(""))
+        self.table.itemChanged.connect(self._on_table_item_changed)
+        lay.addWidget(self.table, 1)
+
+        self.error = QLabel("")
+        self.error.setProperty("role", "muted")
+        lay.addWidget(self.error)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self._accept)
+        buttons.rejected.connect(self.reject)
+        lay.addWidget(buttons)
+
+        existing = [self._current.get(p) for p in self._paths if self._current.get(p) is not None]
+        all_volumes = bool(existing) and all(u.kind == UNIT_VOLUME for u in existing)
+        (self.rb_volume if all_volumes else self.rb_chapter).setChecked(True)
+        self.rb_sequential.setChecked(True)
+
+        self.rb_chapter.toggled.connect(self._sync_mode)
+        self.rb_sequential.toggled.connect(self._on_mode_toggled)
+        self.start_number.textChanged.connect(self._refresh_sequence_preview)
+        self.step_number.textChanged.connect(self._refresh_sequence_preview)
+        self.shared_volume.textChanged.connect(self._refresh_sequence_preview)
+        self._sync_mode()
+
+    def _on_mode_toggled(self, sequential: bool) -> None:
+        if not sequential and all(not num and not vol for num, vol in self._manual_rows):
+            # Carry the current sequential preview into manual rows so the user can tweak individual files.
+            for r in range(len(self._paths)):
+                num = self.table.item(r, 1).text().strip() if self.table.item(r, 1) else ""
+                vol = self.table.item(r, 2).text().strip() if self.table.item(r, 2) else ""
+                self._manual_rows[r] = (num, vol)
+        self._sync_mode()
+
+    def _on_table_item_changed(self, item: QTableWidgetItem) -> None:
+        if self._updating_table or self.rb_sequential.isChecked():
+            return
+        r = item.row()
+        if 0 <= r < len(self._manual_rows):
+            num = self.table.item(r, 1).text() if self.table.item(r, 1) else ""
+            vol = self.table.item(r, 2).text() if self.table.item(r, 2) else ""
+            self._manual_rows[r] = (num, vol)
+
+    def _sync_mode(self) -> None:
+        seq = self.rb_sequential.isChecked()
+        is_ch = self.rb_chapter.isChecked()
+        self.start_number.setEnabled(seq)
+        self.step_number.setEnabled(seq)
+        self.shared_volume.setEnabled(is_ch)
+        self._updating_table = True
+        try:
+            readonly = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+            editable = readonly | Qt.ItemFlag.ItemIsEditable
+            for r in range(len(self._paths)):
+                num_item = self.table.item(r, 1)
+                vol_item = self.table.item(r, 2)
+                if seq:
+                    num_item.setFlags(readonly)
+                    vol_item.setFlags(readonly)
+                else:
+                    num_item.setFlags(editable)
+                    vol_item.setFlags(editable if is_ch else readonly)
+                    num, vol = self._manual_rows[r]
+                    num_item.setText(num)
+                    vol_item.setText(vol if is_ch else "")
+        finally:
+            self._updating_table = False
+        if seq:
+            self._refresh_sequence_preview()
+
+    def _refresh_sequence_preview(self) -> None:
+        if not self.rb_sequential.isChecked():
+            return
+        is_ch = self.rb_chapter.isChecked()
+        vol_text = self.shared_volume.text().strip() if is_ch else ""
+        try:
+            start = _parse_decimal(self.start_number.text(), "start", positive=False)
+            step = _parse_decimal(self.step_number.text(), "step", positive=True)
+        except ValueError:
+            self._updating_table = True
+            try:
+                for r in range(len(self._paths)):
+                    self.table.item(r, 1).setText("")
+                    self.table.item(r, 2).setText(vol_text)
+            finally:
+                self._updating_table = False
+            return
+        self._updating_table = True
+        try:
+            for r in range(len(self._paths)):
+                val = start + step * r
+                self.table.item(r, 1).setText(_number_text(val, val))
+                self.table.item(r, 2).setText(vol_text)
+        finally:
+            self._updating_table = False
+
+    def _compute_assignments(self) -> List[Tuple[str, FileUnits]]:
+        kind = UNIT_VOLUME if self.rb_volume.isChecked() else UNIT_CHAPTER
+        shared_vol = self.shared_volume.text().strip() if kind == UNIT_CHAPTER else ""
+        if shared_vol:
+            file_units(UNIT_CHAPTER, "1", shared_vol)   # validate shared volume format once
+        out: List[Tuple[str, FileUnits]] = []
+        if self.rb_sequential.isChecked():
+            start = _parse_decimal(self.start_number.text(), "start", positive=False)
+            step = _parse_decimal(self.step_number.text(), "step", positive=True)
+            for i, path in enumerate(self._paths):
+                val = start + step * i
+                out.append((path, file_units(kind, _number_text(val, val), shared_vol)))
+            return out
+        for r, path in enumerate(self._paths):
+            num_text = (self.table.item(r, 1).text() if self.table.item(r, 1) else "").strip()
+            vol_text = (self.table.item(r, 2).text() if self.table.item(r, 2) else "").strip() if kind == UNIT_CHAPTER else ""
+            if not num_text:
+                if vol_text:
+                    raise ValueError(f"{os.path.basename(path)}: enter a number or clear its volume")
+                continue
+            try:
+                units = file_units(kind, num_text, vol_text or shared_vol)
+            except ValueError as exc:
+                raise ValueError(f"{os.path.basename(path)}: {exc}") from exc
+            out.append((path, units))
+        if not out:
+            raise ValueError("enter a number for at least one file")
+        return out
+
+    def assignments(self) -> List[Tuple[str, FileUnits]]:
+        return list(self._assignments)
+
+    def _accept(self) -> None:
+        try:
+            self._assignments = self._compute_assignments()
+        except ValueError as exc:
+            self.error.setText(str(exc).capitalize() + ".")
+            return
+        self.error.setText("")
         self.accept()
 
 
@@ -364,13 +597,50 @@ class RenamerWindow(QDialog):
         self.preview.setHeaderLabels(["Now", "After", "What happens"])
         self.preview.setRootIsDecorated(False)
         self.preview.setUniformRowHeights(True)
+        self.preview.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.preview.setColumnWidth(0, 360)
         self.preview.setColumnWidth(1, 360)
         self.preview.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.preview.customContextMenuRequested.connect(self._on_preview_menu)
         self.preview.itemDoubleClicked.connect(self._on_preview_double_click)
+        self.preview.itemChanged.connect(self._on_preview_item_changed)
+        self.preview.itemSelectionChanged.connect(self._update_selection_bar)
+
+        preview_pane = QWidget()
+        pp = QVBoxLayout(preview_pane)
+        pp.setContentsMargins(0, 0, 0, 0)
+        pp.setSpacing(6)
+        self.selection_bar = QWidget()
+        sb = QHBoxLayout(self.selection_bar)
+        sb.setContentsMargins(0, 0, 0, 0)
+        sb.setSpacing(8)
+        self.check_all = QCheckBox("Select all")
+        self.check_all.setAccessibleName("Select all")
+        self.check_all.setToolTip("Select all files in this series, or none")
+        self.check_all.clicked.connect(self._check_all_clicked)
+        self.selection_count = QLabel("")
+        self.selection_count.setProperty("role", "muted")
+        self.btn_batch_set = QPushButton("Set chapter / volume…")
+        self.btn_batch_set.setToolTip("Set chapter or volume numbers for the selected files")
+        self.btn_batch_set.clicked.connect(self._on_batch_set)
+        self.btn_batch_forget = QPushButton("Forget numbers")
+        self.btn_batch_forget.setToolTip("Forget the manual chapter or volume numbers set on the selected files")
+        self.btn_batch_forget.clicked.connect(self._on_batch_forget)
+        self.btn_batch_delete = QPushButton("Delete…")
+        self.btn_batch_delete.setToolTip("Delete the selected stray files for good (asks once)")
+        self.btn_batch_delete.clicked.connect(self._on_batch_delete)
+        sb.addWidget(self.check_all)
+        sb.addWidget(self.selection_count)
+        sb.addStretch(1)
+        sb.addWidget(self.btn_batch_set)
+        sb.addWidget(self.btn_batch_forget)
+        sb.addWidget(self.btn_batch_delete)
+        self.selection_bar.setVisible(False)
+        pp.addWidget(self.selection_bar)
+        pp.addWidget(self.preview, 1)
+
         split.addWidget(self.series_list)
-        split.addWidget(self.preview)
+        split.addWidget(preview_pane)
         split.setStretchFactor(0, 1)
         split.setStretchFactor(1, 3)
         split.setSizes([260, 780])
@@ -492,6 +762,7 @@ class RenamerWindow(QDialog):
         self.btn_duplicates.setVisible(current is not None and bool(current.collisions))
         self.btn_duplicates.setEnabled(not self._busy)
         self.btn_library.setEnabled(not self._busy and self._dry is not None and bool(self._dry.roots))
+        self._update_selection_bar()
 
     def _start(self, text: str, fn, on_done, *, changes: bool = False) -> None:
         if self._busy:
@@ -603,7 +874,7 @@ class RenamerWindow(QDialog):
             return
         self.refresh()
 
-    def _fill(self, dry: DryRun) -> None:
+    def _update_summary_labels(self, dry: DryRun) -> None:
         series = dry.series
         moving = sum(1 for s in series if s.renames)
         folders = len(dry.folders_to_rename)
@@ -621,9 +892,41 @@ class RenamerWindow(QDialog):
             if patterns else "")
         self.warning_label.setText("\n".join(dry.warnings))
         self.warning_label.setVisible(bool(dry.warnings))
+
+    @staticmethod
+    def _apply_series_item(item: QListWidgetItem, s: SeriesPreview) -> None:
+        c = s.counts()
+        bits = [f"{c[RENAME]} to rename" if c[RENAME] else s.error if s.error and not s.folder_rename
+                else "" if s.folder_rename
+                else "nothing to rename" if (c[COLLISION] or c[LEFT_ALONE]) else "in the scheme"]
+        if s.folder_rename:
+            bits.append("folder renamed")
+        elif s.folder_status == COLLISION:
+            bits.append("folder: name collision")
+        bits = [b for b in bits if b]
+        if c[COLLISION]:
+            bits.append(_plural(c[COLLISION], "collision"))
+        if c[LEFT_ALONE]:
+            bits.append(f"{c[LEFT_ALONE]} left alone")
+        if c.get(EXCLUDED):
+            bits.append(f"{c[EXCLUDED]} excluded")
+        item.setText(s.title)
+        item.setData(ROLE_SUB, " · ".join(b for b in bits if not b.endswith(("collision", "collisions"))))
+        item.setData(ROLE_CHIPS, [(_plural(c[COLLISION], "collision"), "bad")] if c[COLLISION] else None)
+        item.setToolTip(f"{s.title}\n{' · '.join(bits)}\n{s.folder}")
+
+    def _update_show_done(self) -> None:
+        everything = getattr(self, "_all_series", [])
+        done = [s for s in everything if _in_scheme(s)]
+        self.show_done.setText(f"Show series already in the scheme ({len(done)})" if done else
+                               "Show series already in the scheme")
+        self.show_done.setEnabled(bool(done))
+
+    def _fill(self, dry: DryRun) -> None:
+        self._update_summary_labels(dry)
         # series: the ones with something to do first
-        self._all_series: List[SeriesPreview] = sorted(series, key=lambda s: (not s.renames, not s.collisions,
-                                                                              s.title.casefold()))
+        self._all_series: List[SeriesPreview] = sorted(dry.series, key=lambda s: (not s.renames, not s.collisions,
+                                                                                  s.title.casefold()))
         self._fill_series()
         self._fill_notes(dry)
         self._update_buttons()
@@ -631,35 +934,14 @@ class RenamerWindow(QDialog):
     def _fill_series(self) -> None:
         """The series list: series already wholly in the scheme only when "Show series already in the scheme" is on."""
         everything = getattr(self, "_all_series", [])
-        done = [s for s in everything if _in_scheme(s)]
-        self.show_done.setText(f"Show series already in the scheme ({len(done)})" if done else
-                               "Show series already in the scheme")
-        self.show_done.setEnabled(bool(done))
+        self._update_show_done()
         current = self._current_series()
         self.series_list.blockSignals(True)
         self.series_list.clear()
         self._series: List[SeriesPreview] = [s for s in everything if self.show_done.isChecked() or not _in_scheme(s)]
         for s in self._series:
-            c = s.counts()
-            bits = [f"{c[RENAME]} to rename" if c[RENAME] else s.error if s.error and not s.folder_rename
-                    else "" if s.folder_rename
-                    else "nothing to rename" if (c[COLLISION] or c[LEFT_ALONE]) else "in the scheme"]
-            if s.folder_rename:
-                bits.append("folder renamed")
-            elif s.folder_status == COLLISION:
-                bits.append("folder: name collision")
-            bits = [b for b in bits if b]
-            if c[COLLISION]:
-                bits.append(_plural(c[COLLISION], "collision"))
-            if c[LEFT_ALONE]:
-                bits.append(f"{c[LEFT_ALONE]} left alone")
-            if c.get(EXCLUDED):
-                bits.append(f"{c[EXCLUDED]} excluded")
             item = QListWidgetItem(s.title)
-            item.setData(ROLE_SUB, " · ".join(b for b in bits if not b.endswith(("collision", "collisions"))))
-            if c[COLLISION]:
-                item.setData(ROLE_CHIPS, [(_plural(c[COLLISION], "collision"), "bad")])
-            item.setToolTip(f"{s.title}\n{' · '.join(bits)}\n{s.folder}")
+            self._apply_series_item(item, s)
             self.series_list.addItem(item)
         self.series_list.blockSignals(False)
         if self._series:
@@ -667,6 +949,94 @@ class RenamerWindow(QDialog):
             self.series_list.setCurrentRow(again)
         else:
             self.preview.clear()
+            self._show_kind_bar(None)
+            self._update_buttons()
+
+    def _refresh_current_series(self) -> None:
+        """Incrementally re-preview ONLY the current series and patch it into ``self._dry`` without a full-library
+        dry run."""
+        s = self._current_series()
+        if self._dry is None or s is None or s.series_id is None:
+            self.refresh()
+            return
+        repreview = getattr(self._renamer, "repreview_series", None) or getattr(self._renamer, "preview_series", None)
+        if not callable(repreview):
+            self.refresh()
+            return
+        sid = s.series_id
+        self._start("Updating preview…", lambda: repreview(sid), self._series_refreshed)
+
+    def _series_refreshed(self, updated: SeriesPreview) -> None:
+        dry = self._dry
+        if dry is None:
+            self.refresh()
+            return
+        patch = getattr(self._renamer, "patch_dry_run", None)
+        if callable(patch):
+            patched = patch(dry, updated)
+        else:
+            patched = False
+            for rdr in dry.roots:
+                for i, existing in enumerate(rdr.series):
+                    if (updated.series_id is not None and existing.series_id == updated.series_id) or existing.folder == updated.folder:
+                        rdr.series[i] = updated
+                        patched = True
+                        break
+                if patched:
+                    break
+        if not patched:
+            self.refresh()
+            return
+        list_scroll = self.series_list.verticalScrollBar().value()
+        preview_scroll = self.preview.verticalScrollBar().value()
+        all_series = getattr(self, "_all_series", [])
+        for i, existing in enumerate(all_series):
+            if (updated.series_id is not None and existing.series_id == updated.series_id) or existing.folder == updated.folder:
+                all_series[i] = updated
+                break
+        self._update_show_done()
+        visible = getattr(self, "_series", [])
+        row = next(
+            (i for i, existing in enumerate(visible)
+             if (updated.series_id is not None and existing.series_id == updated.series_id)
+             or existing.folder == updated.folder),
+            None,
+        )
+        if row is not None:
+            if self.show_done.isChecked() or not _in_scheme(updated):
+                visible[row] = updated
+                for i, s in enumerate(visible):
+                    item = self.series_list.item(i)
+                    if item is not None:
+                        self._apply_series_item(item, s)
+                self.series_list.verticalScrollBar().setValue(list_scroll)
+                if self.series_list.currentRow() == row:
+                    self._show_series(row, restore_scroll=preview_scroll)
+            else:
+                self.series_list.blockSignals(True)
+                visible.pop(row)
+                self.series_list.takeItem(row)
+                for i, s in enumerate(visible):
+                    item = self.series_list.item(i)
+                    if item is not None:
+                        self._apply_series_item(item, s)
+                self.series_list.blockSignals(False)
+                if visible:
+                    target = min(row, len(visible) - 1)
+                    self.series_list.blockSignals(True)
+                    self.series_list.setCurrentRow(target)
+                    self.series_list.blockSignals(False)
+                    self.series_list.verticalScrollBar().setValue(list_scroll)
+                    self._show_series(target)
+                else:
+                    self.preview.clear()
+                    self._show_kind_bar(None)
+        else:
+            self._fill_series()
+            self.series_list.verticalScrollBar().setValue(list_scroll)
+        self._update_summary_labels(dry)
+        self._fill_notes(dry)
+        self._update_buttons()
 
     def _current_series(self) -> Optional[SeriesPreview]:
         row = self.series_list.currentRow()
@@ -685,8 +1055,8 @@ class RenamerWindow(QDialog):
         self.btn_kind_volumes.setEnabled(enabled)
 
     def answer_kind(self, kind: str) -> bool:
-        """Save the selected series' "volumes or chapters?" answer, then look again (after the library's rescan when the
-        host rescans, like after a rename)."""
+        """Save the selected series' "volumes or chapters?" answer, notify the host to rescan that series in the
+        background, and update this series' preview incrementally without blanking the window."""
         s = self._current_series()
         if self._busy or s is None or s.series_id is None or not s.needs_kind:
             return False
@@ -696,7 +1066,9 @@ class RenamerWindow(QDialog):
             return False
         self.result_label.setProperty("tone", "ok")
         self.result_label.setText(f"{s.title}: its bare numbers are {kind} (saved for the series).")
-        self._after_change([s.root_id] if s.root_id is not None else [], series_ids=[s.series_id])
+        if s.root_id is not None:
+            self.series_changed.emit([s.root_id], [s.series_id])
+        self._refresh_current_series()
         return True
 
     def _recolor_preview(self) -> None:
@@ -709,56 +1081,64 @@ class RenamerWindow(QDialog):
                 for col in range(3):
                     item.setForeground(col, QBrush(QColor(color)))
 
-    def _show_series(self, _row: int) -> None:
-        self.preview.clear()
-        s = self._current_series()
-        self._show_kind_bar(s)
-        if s is None:
-            self._update_buttons()
-            return
-        show_all = self.show_unchanged.isChecked()
-        if _folder_row_shown(s, show_all):
-            self._add_folder_row(s)
-        order = {RENAME: 0, COLLISION: 1, LEFT_ALONE: 2, EXCLUDED: 3, UNCHANGED: 4}
-        for f in sorted(s.files, key=lambda f: (order.get(f.status, 9), f.name.casefold())):
-            if f.status == UNCHANGED and not show_all:
-                continue
-            rel_dir = os.path.relpath(f.folder, s.folder) if f.folder != s.folder else ""
-            prefix = f"{rel_dir}/" if rel_dir and rel_dir != "." else ""
-            after = (prefix + f.target) if f.status in (RENAME, COLLISION) and f.target else (
-                "(excluded)" if f.status == EXCLUDED
-                else "(as it is)" if f.status != UNCHANGED else prefix + f.name)
-            what = STATUS_TEXT[f.status] + (f": {f.reason}" if f.reason and f.status != COLLISION else
-                                            f" - {f.reason}" if f.reason else "")
-            if f.status == RENAME and f.format_held:
-                what += " - new volume name format (waits for your Rename, never automatic)"
-            elif f.status == RENAME and f.title_held:
-                what += " - new series title (waits for your Rename, never automatic)"
-            if f.status == LEFT_ALONE and not f.needs_kind:
-                what += " - right-click to set its chapter or volume"
-            flags = [t for t, on in (("title shortened", f.title_cut), ("group shortened", f.group_cut),
-                                     ("title holds a volume / chapter word", f.unit_words)) if on]
-            if flags and f.status == RENAME:
-                what += " (" + ", ".join(flags) + ")"
-            item = QTreeWidgetItem([prefix + f.name, after, what])
-            color = QBrush(QColor(status_colors()[f.status]))
-            for col in range(3):
-                item.setForeground(col, color)
-            item.setToolTip(0, f.path)
-            item.setToolTip(2, what)
-            item.setData(0, Qt.ItemDataRole.UserRole, f.status)
-            item.setData(0, ROLE_PATH, f.path)
-            self.preview.addTopLevelItem(item)
+    def _show_series(self, _row: int = -1, *, restore_scroll: Optional[int] = None) -> None:
+        self.preview.blockSignals(True)
+        try:
+            self.preview.clear()
+            s = self._current_series()
+            self._show_kind_bar(s)
+            if s is None:
+                return
+            show_all = self.show_unchanged.isChecked()
+            if _folder_row_shown(s, show_all):
+                self._add_folder_row(s)
+            order = {RENAME: 0, COLLISION: 1, LEFT_ALONE: 2, EXCLUDED: 3, UNCHANGED: 4}
+            for f in sorted(s.files, key=lambda f: (order.get(f.status, 9), f.name.casefold())):
+                if f.status == UNCHANGED and not show_all:
+                    continue
+                rel_dir = os.path.relpath(f.folder, s.folder) if f.folder != s.folder else ""
+                prefix = f"{rel_dir}/" if rel_dir and rel_dir != "." else ""
+                after = (prefix + f.target) if f.status in (RENAME, COLLISION) and f.target else (
+                    "(excluded)" if f.status == EXCLUDED
+                    else "(as it is)" if f.status != UNCHANGED else prefix + f.name)
+                what = STATUS_TEXT[f.status] + (f": {f.reason}" if f.reason and f.status != COLLISION else
+                                                f" - {f.reason}" if f.reason else "")
+                if f.status == RENAME and f.format_held:
+                    what += " - new volume name format (waits for your Rename, never automatic)"
+                elif f.status == RENAME and f.title_held:
+                    what += " - new series title (waits for your Rename, never automatic)"
+                if f.status == LEFT_ALONE and not f.needs_kind:
+                    what += " - right-click to set its chapter or volume"
+                flags = [t for t, on in (("title shortened", f.title_cut), ("group shortened", f.group_cut),
+                                         ("title holds a volume / chapter word", f.unit_words)) if on]
+                if flags and f.status == RENAME:
+                    what += " (" + ", ".join(flags) + ")"
+                item = QTreeWidgetItem([prefix + f.name, after, what])
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(0, Qt.CheckState.Unchecked)
+                color = QBrush(QColor(status_colors()[f.status]))
+                for col in range(3):
+                    item.setForeground(col, color)
+                item.setToolTip(0, f.path)
+                item.setToolTip(2, what)
+                item.setData(0, Qt.ItemDataRole.UserRole, f.status)
+                item.setData(0, ROLE_PATH, f.path)
+                self.preview.addTopLevelItem(item)
+        finally:
+            self.preview.blockSignals(False)
+        if restore_scroll is not None:
+            self.preview.verticalScrollBar().setValue(restore_scroll)
         self._update_buttons()
 
     def _add_folder_row(self, s: SeriesPreview) -> None:
-        """The series folder's own row (first): old name -> the scheme's ``<romaji> [<English>]``."""
+        """The series folder's own row (first): old name -> the scheme's ``<romaji> [<English>]`` (not checkable)."""
         status = s.folder_status
         now = os.path.basename(s.folder) + "/"
         after = (s.folder_target + "/") if status in (RENAME, COLLISION) and s.folder_target else (
             now if status == UNCHANGED else "(as it is)")
         what = FOLDER_TEXT.get(status, "") + (f": {s.folder_reason}" if s.folder_reason else "")
         item = QTreeWidgetItem([now, after, what])
+        item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
         font = item.font(0)
         font.setBold(True)
         color = QBrush(QColor(status_colors()[status]))
@@ -769,6 +1149,97 @@ class RenamerWindow(QDialog):
         item.setToolTip(2, what)
         item.setData(0, Qt.ItemDataRole.UserRole, status)
         self.preview.addTopLevelItem(item)
+
+    # --- multi-select (checkboxes + Select all + ExtendedSelection) -----------------------------------------------
+
+    def _file_items(self) -> List[QTreeWidgetItem]:
+        """All file rows currently shown in the preview (folder rows have no ROLE_PATH and are excluded)."""
+        out: List[QTreeWidgetItem] = []
+        for i in range(self.preview.topLevelItemCount()):
+            item = self.preview.topLevelItem(i)
+            if item.data(0, ROLE_PATH):
+                out.append(item)
+        return out
+
+    def checked_paths(self) -> List[str]:
+        """File paths whose row checkbox is ticked (in display order)."""
+        return [it.data(0, ROLE_PATH) for it in self._file_items() if it.checkState(0) == Qt.CheckState.Checked]
+
+    def _selected_file_items(self) -> List[QTreeWidgetItem]:
+        return [it for it in self._file_items() if it.isSelected()]
+
+    def _batch_target_items(self) -> List[QTreeWidgetItem]:
+        """Checked file rows when any are checked, else highlighted file rows when 2+ are selected."""
+        checked = [it for it in self._file_items() if it.checkState(0) == Qt.CheckState.Checked]
+        if checked:
+            return checked
+        selected = self._selected_file_items()
+        return selected if len(selected) >= 2 else []
+
+    def _on_preview_item_changed(self, item: QTreeWidgetItem, column: int) -> None:
+        if column == 0 and item.data(0, ROLE_PATH):
+            self._update_selection_bar()
+
+    def _sync_check_all(self) -> None:
+        items = self._file_items()
+        ticked = sum(1 for it in items if it.checkState(0) == Qt.CheckState.Checked)
+        self.check_all.blockSignals(True)
+        self.check_all.setEnabled(bool(items) and not self._busy)
+        self.check_all.setCheckState(
+            Qt.CheckState.Checked if items and ticked == len(items)
+            else Qt.CheckState.PartiallyChecked if ticked
+            else Qt.CheckState.Unchecked
+        )
+        self.check_all.blockSignals(False)
+
+    def _check_all_clicked(self, *_args) -> None:
+        items = self._file_items()
+        if not items or self._busy:
+            self._sync_check_all()
+            return
+        tick = not all(it.checkState(0) == Qt.CheckState.Checked for it in items)
+        state = Qt.CheckState.Checked if tick else Qt.CheckState.Unchecked
+        self.preview.blockSignals(True)
+        for it in items:
+            it.setCheckState(0, state)
+        self.preview.blockSignals(False)
+        self._update_selection_bar()
+
+    def _update_selection_bar(self) -> None:
+        files = self._file_items()
+        self.selection_bar.setVisible(bool(files))
+        self._sync_check_all()
+        targets = self._batch_target_items()
+        target_paths = [it.data(0, ROLE_PATH) for it in targets]
+        settable = [it.data(0, ROLE_PATH) for it in targets if it.data(0, Qt.ItemDataRole.UserRole) != EXCLUDED]
+        can_units = callable(getattr(self._renamer, "set_file_units", None))
+        manual = [p for p in target_paths if can_units and self._renamer.file_units(p) is not None]
+        can_delete = getattr(self._renamer, "db", None) is not None
+
+        self.selection_count.setText(f"{_plural(len(targets), 'file')} selected" if targets else "")
+        self.btn_batch_set.setEnabled(not self._busy and can_units and bool(settable))
+        self.btn_batch_forget.setText(f"Forget numbers ({len(manual)})" if manual else "Forget numbers")
+        self.btn_batch_forget.setEnabled(not self._busy and can_units and bool(manual))
+        self.btn_batch_delete.setText(f"Delete {_plural(len(target_paths), 'file')}…" if target_paths else "Delete…")
+        self.btn_batch_delete.setEnabled(not self._busy and can_delete and bool(target_paths))
+
+    def _on_batch_set(self) -> None:
+        paths = [it.data(0, ROLE_PATH) for it in self._batch_target_items()
+                 if it.data(0, Qt.ItemDataRole.UserRole) != EXCLUDED]
+        if len(paths) == 1:
+            self.set_units_for(paths[0])
+        elif len(paths) > 1:
+            self.set_units_for_many(paths)
+
+    def _on_batch_forget(self) -> None:
+        paths = [it.data(0, ROLE_PATH) for it in self._batch_target_items()]
+        if paths:
+            self.forget_units_for(paths)
+
+    def _on_batch_delete(self) -> None:
+        paths = [it.data(0, ROLE_PATH) for it in self._batch_target_items()]
+        if paths:
+            self.delete_files(paths)
 
     def _fill_notes(self, dry: DryRun) -> None:
         self.notes.clear()
@@ -813,7 +1284,7 @@ class RenamerWindow(QDialog):
             top.setExpanded(len(folders) <= 20)
         self.tabs.setTabText(1, f"To check ({total})" if total else "To check")
 
-    # --- one file's numbers ---------------------------------------------------------------------------------------
+    # --- file numbers & deletion (single and batch) ---------------------------------------------------------------
 
     def _exec_menu(self, menu: QMenu, pos):
         return menu.exec(pos)
@@ -822,26 +1293,55 @@ class RenamerWindow(QDialog):
         dialog = UnitsDialog(name, current, self)
         return dialog.answer() if dialog.exec() == QDialog.DialogCode.Accepted else None
 
+    def _ask_batch_units(self, paths: Sequence[str]) -> Optional[List[Tuple[str, FileUnits]]]:
+        current = {p: self._renamer.file_units(p) for p in paths}
+        dialog = BatchUnitsDialog(paths, current, self)
+        return dialog.assignments() if dialog.exec() == QDialog.DialogCode.Accepted else None
+
     def _on_preview_menu(self, pos) -> None:
         item = self.preview.itemAt(pos)
         path = item.data(0, ROLE_PATH) if item is not None else None
         if not path:
             return
+        checked = [it for it in self._file_items() if it.checkState(0) == Qt.CheckState.Checked]
+        selected = self._selected_file_items()
+        if checked and item in checked:
+            targets = checked
+        elif not checked and len(selected) >= 2 and item in selected:
+            targets = selected
+        else:
+            targets = [item]
+
         menu = QMenu(self.preview)
         act_open = menu.addAction(OPEN_FOLDER_LABEL)
         act_open.setToolTip("Show the folder this file is in")
         act_set = act_forget = act_delete = act_dupes = None
-        status = item.data(0, Qt.ItemDataRole.UserRole)
+        batch = len(targets) > 1
+        target_paths = [it.data(0, ROLE_PATH) for it in targets]
+        settable_paths = [it.data(0, ROLE_PATH) for it in targets
+                          if it.data(0, Qt.ItemDataRole.UserRole) != EXCLUDED]
+        can_units = callable(getattr(self._renamer, "set_file_units", None))
+        manual_paths = [p for p in target_paths if can_units and self._renamer.file_units(p) is not None]
+
         if not self._busy:
-            if status != EXCLUDED and callable(getattr(self._renamer, "set_file_units", None)):
+            if can_units and settable_paths:
                 menu.addSeparator()
-                act_set = menu.addAction("Set chapter / volume…")
-                act_set.setToolTip("Say which chapter or volume this file holds; it is then named by the scheme")
-                act_forget = (menu.addAction("Forget the number I set") if self._renamer.file_units(path) is not None
-                              else None)
+                if batch:
+                    act_set = menu.addAction(f"Set chapter / volume for {_plural(len(settable_paths), 'file')}…")
+                    act_set.setToolTip("Assign chapter or volume numbers to the selected files in one step")
+                else:
+                    act_set = menu.addAction("Set chapter / volume…")
+                    act_set.setToolTip("Say which chapter or volume this file holds; it is then named by the scheme")
+                if manual_paths:
+                    act_forget = menu.addAction(
+                        f"Forget the numbers I set ({_plural(len(manual_paths), 'file')})"
+                        if batch else "Forget the number I set"
+                    )
             if getattr(self._renamer, "db", None) is not None:
                 menu.addSeparator()
-                act_delete = menu.addAction("Delete this file…")
+                act_delete = menu.addAction(
+                    f"Delete {_plural(len(target_paths), 'file')}…" if batch else "Delete this file…"
+                )
                 act_delete.setToolTip("A stray file - a hiatus notice, an announcement page: delete it for good")
             if self._current_series() is not None:
                 act_dupes = menu.addAction("Review duplicates of this series…")
@@ -851,12 +1351,17 @@ class RenamerWindow(QDialog):
         if chosen is act_open:
             self.open_folder_of(path)
         elif chosen is act_set:
-            self.set_units_for(path)
+            if batch and len(settable_paths) > 1:
+                self.set_units_for_many(settable_paths)
+            else:
+                self.set_units_for(settable_paths[0])
         elif act_forget is not None and chosen is act_forget:
-            self._renamer.set_file_units(path, None)
-            self.refresh()
+            self.forget_units_for(manual_paths)
         elif chosen is act_delete:
-            self.delete_file(path)
+            if batch:
+                self.delete_files(target_paths)
+            else:
+                self.delete_file(path)
         elif chosen is act_dupes:
             self.duplicates_requested.emit(self._current_series().folder)
 
@@ -880,9 +1385,26 @@ class RenamerWindow(QDialog):
         box.exec()
         return box.clickedButton() is yes
 
+    def _confirm_delete_many(self, names: Sequence[str], total_size: int) -> bool:
+        shown = "\n".join(f"  {n}" for n in names[:5])
+        more = f"\n  … and {len(names) - 5} more" if len(names) > 5 else ""
+        box = QMessageBox(
+            QMessageBox.Icon.Warning,
+            f"Delete {_plural(len(names), 'file')}?",
+            f"Delete {_plural(len(names), 'file')} ({total_size / 1048576:.1f} MB total) for good?\n\n"
+            f"{shown}{more}\n\n"
+            "They are not moved anywhere - they cannot be put back.",
+        )
+        yes = box.addButton("Delete", QMessageBox.ButtonRole.DestructiveRole)
+        no = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(no)
+        box.exec()
+        return box.clickedButton() is yes
+
     def delete_file(self, path: str) -> bool:
         """Delete one stray file after the owner's yes (owner, 2026-10-17: "Hiatus notices can just be deleted"):
-        the guarded delete (:func:`mangalist.duplicates.discard_file`), then its series' folder is read again."""
+        the guarded delete (:func:`mangalist.duplicates.discard_file`), notify the host, and update this series'
+        preview incrementally."""
         from ..duplicates import discard_file, file_as_listed
 
         db = getattr(self._renamer, "db", None)
@@ -899,20 +1421,80 @@ class RenamerWindow(QDialog):
         if not outcome.deleted:
             self._say("bad", f"{name} was not deleted: {outcome.reason}.")
             return False
+        if hasattr(self._renamer, "note_deleted"):
+            self._renamer.note_deleted(path)
+        elif callable(getattr(self._renamer, "set_file_units", None)):
+            self._renamer.set_file_units(path, None)
         self._say("ok", f"{name} deleted.")
         s = self._current_series()
         if s is not None and s.root_id is not None and s.series_id is not None:
-            self._after_change([s.root_id], series_ids=[s.series_id])
+            self.series_changed.emit([s.root_id], [s.series_id])
+            self._refresh_current_series()
         else:
             self.refresh()
         return True
+
+    def delete_files(self, paths: Sequence[str]) -> int:
+        """Delete multiple selected stray files with one confirmation (count & total size), a guarded ``discard_file``
+        loop, host notification, and one incremental series update."""
+        from ..duplicates import discard_file, file_as_listed
+
+        unique = list(dict.fromkeys(p for p in paths if p))
+        if not unique:
+            return 0
+        if len(unique) == 1:
+            return 1 if self.delete_file(unique[0]) else 0
+        db = getattr(self._renamer, "db", None)
+        if self._busy or db is None:
+            return 0
+        readable: List[Tuple[str, int, str]] = []
+        missing: List[str] = []
+        for p in unique:
+            listed = file_as_listed(p)
+            if listed is None:
+                missing.append(os.path.basename(p))
+            else:
+                readable.append((p, listed[0], listed[1]))
+        if not readable:
+            self._say("bad", f"None of the {_plural(len(unique), 'file')} can be read - are they already gone?")
+            return 0
+        total_size = sum(size for _p, size, _m in readable)
+        if not self._confirm_delete_many([os.path.basename(p) for p, _s, _m in readable], total_size):
+            return 0
+        deleted: List[str] = []
+        failed: List[Tuple[str, str]] = [(n, "already gone") for n in missing]
+        for p, size, modified in readable:
+            outcome = discard_file(db, p, size, modified)
+            if outcome.deleted:
+                deleted.append(p)
+                if hasattr(self._renamer, "note_deleted"):
+                    self._renamer.note_deleted(p)
+                elif callable(getattr(self._renamer, "set_file_units", None)):
+                    self._renamer.set_file_units(p, None)
+            else:
+                failed.append((os.path.basename(p), outcome.reason))
+        if deleted and not failed:
+            self._say("ok", f"{_plural(len(deleted), 'file')} deleted.")
+        elif deleted:
+            self._say("bad", f"{_plural(len(deleted), 'file')} deleted; {_plural(len(failed), 'file')} not deleted "
+                             f"({failed[0][0]}: {failed[0][1]}).")
+        else:
+            self._say("bad", f"No files were deleted ({failed[0][0]}: {failed[0][1]}).")
+        if deleted:
+            s = self._current_series()
+            if s is not None and s.root_id is not None and s.series_id is not None:
+                self.series_changed.emit([s.root_id], [s.series_id])
+                self._refresh_current_series()
+            else:
+                self.refresh()
+        return len(deleted)
 
     def _say(self, tone: str, text: str) -> None:
         self.result_label.setProperty("tone", tone)
         self.result_label.setText(text)
 
     def set_units_for(self, path: str) -> bool:
-        """Ask what *path* holds, then look again: the file shows the scheme's name for it, to rename with the rest."""
+        """Ask what *path* holds, then update this series' preview incrementally."""
         if self._busy:
             return False
         answer = self._ask_units(os.path.basename(path), self._renamer.file_units(path))
@@ -928,8 +1510,38 @@ class RenamerWindow(QDialog):
         self.result_label.setText(f"{os.path.basename(path)}: {kind} {numbers.strip()}"
                                   + (f" of volume {volume.strip()}" if volume.strip() else "")
                                   + " - check its new name, then Rename.")
-        self.refresh()
+        self._refresh_current_series()
         return True
+
+    def set_units_for_many(self, paths: Sequence[str]) -> int:
+        """Assign chapter or volume numbers to multiple files in one batch dialog, then update this series once."""
+        unique = list(dict.fromkeys(p for p in paths if p))
+        if self._busy or not unique:
+            return 0
+        assignments = self._ask_batch_units(unique)
+        if not assignments:
+            return 0
+        for p, units in assignments:
+            self._renamer.set_file_units(p, units)
+        self._say("ok", f"Numbers set for {_plural(len(assignments), 'file')} - check their new names, then Rename.")
+        self._refresh_current_series()
+        return len(assignments)
+
+    def forget_units_for(self, paths: Sequence[str]) -> int:
+        """Forget manual chapter / volume numbers across *paths*, then update this series once."""
+        if self._busy:
+            return 0
+        targets = [p for p in dict.fromkeys(p for p in paths if p) if self._renamer.file_units(p) is not None]
+        if not targets:
+            return 0
+        for p in targets:
+            self._renamer.set_file_units(p, None)
+        if len(targets) == 1:
+            self._say("ok", f"{os.path.basename(targets[0])}: forgot the number you set.")
+        else:
+            self._say("ok", f"Forgot the numbers set for {_plural(len(targets), 'file')}.")
+        self._refresh_current_series()
+        return len(targets)
 
     # --- acting -------------------------------------------------------------------------------------------------
 
@@ -1072,6 +1684,7 @@ class RenamerWindow(QDialog):
             self.series_list.clear()
             self.preview.clear()
             self.kind_bar.setVisible(False)
+            self.selection_bar.setVisible(False)
             self.summary_label.setText("")
             self.patterns_label.setText("")
             # the window's busy bar while the library is read again (owner, 2026-10-11: "the page was blank with no
@@ -1103,11 +1716,7 @@ class RenamerWindow(QDialog):
         if s is not None:
             self.duplicates_requested.emit(s.folder)
 
-    def closeEvent(self, event) -> None:
-        if self._changing:                  # renaming or undoing: stay until it is done (its result must reach the list)
-            self.result_label.setText("Renaming is in progress - the window closes once it is done.")
-            event.ignore()
-            return
+    def _cleanup_on_close(self) -> None:
         call = self._call
         if call is not None and hasattr(call, "abandon"):
             call.abandon()
@@ -1117,4 +1726,25 @@ class RenamerWindow(QDialog):
         if english is not None and hasattr(english, "abandon"):
             english.abandon()
         self._english_call = None
+
+    def reject(self) -> None:
+        if self._changing:                  # Esc or programmatic reject must honour the same guard as closeEvent
+            self.result_label.setText("Renaming is in progress - the window closes once it is done.")
+            return
+        self._cleanup_on_close()
+        super().reject()
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape and self._changing:
+            self.result_label.setText("Renaming is in progress - the window closes once it is done.")
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def closeEvent(self, event) -> None:
+        if self._changing:                  # renaming or undoing: stay until it is done (its result must reach the list)
+            self.result_label.setText("Renaming is in progress - the window closes once it is done.")
+            event.ignore()
+            return
+        self._cleanup_on_close()
         super().closeEvent(event)

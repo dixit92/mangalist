@@ -894,12 +894,21 @@ def _evaluate(
     chapters_checked = False
     wanted_chapters: Set[Decimal] = set()          # the chapter numbers the gaps below ask for
     target = _chapter_target(k, extra_target)
+    max_held_chapter: Optional[Decimal] = (
+        max([*held.chapters, *(hi for _, hi in held.chapter_ranges)])
+        if held.has_chapters and "chapter" not in restarts else None
+    )
     if "chapter" in restarts:
         reasons.append("Chapter numbers start again in each folder of the series (e.g. each season) - not compared")
         target = None
     unbundled_missing: Optional[List[Decimal]] = None
     unbundled_target = target
-    if unbundled and held.has_volumes and target is not None:
+    chapter_ceiling: Optional[Decimal] = (
+        max(target, max_held_chapter) if target is not None and max_held_chapter is not None
+        else target if target is not None
+        else max_held_chapter
+    )
+    if unbundled and held.has_volumes and chapter_ceiling is not None:
         # Unbundled Chapters (the series' setting): the chapters after the last volume, whatever the folder holds so
         # far - added to what the rules below compare (the setting never takes a gap away). Where the last volume ends
         # is not known, the owner's "first chapter to get" says where to start; without it the folder is compared as
@@ -911,16 +920,20 @@ def _evaluate(
             if start.ask.needed:
                 common["needs_attention"] = tuple(dict.fromkeys(common["needs_attention"] + (ATTENTION_UNBUNDLED_START,)))
         if start.after is not None:
-            compared = chapters_checked = True
             if start.assumed:
                 # the owner's answer: the unmapped volumes hold the chapters up to it (never wanted as chapters)
                 held = replace(held, covered=held.covered | frozenset(start.assumed))
-            unbundled_missing = [c for c in _whole_numbers(start.after, target) if start.wants(c)
+            unbundled_missing = [c for c in _whole_numbers(start.after, chapter_ceiling) if start.wants(c)
                                  and not held.holds_chapter(c)]
-            if target != target.to_integral_value() and start.wants(target) and not held.holds_chapter(target):
+            if (target is not None and target != target.to_integral_value() and start.wants(target)
+                    and not held.holds_chapter(target)):
                 unbundled_missing.append(target)
-            unbundled_missing += [p for p in held.split_missing if start.wants(p) and p <= target
+            unbundled_missing += [p for p in held.split_missing if start.wants(p) and p <= chapter_ceiling
                                   and p not in unbundled_missing and not held.holds_chapter(p)]
+            if target is not None or unbundled_missing:
+                compared = chapters_checked = True
+            else:
+                unbundled_missing = None
     # A volumes-only folder holding volumes the volume list does not map: which chapters those hold is unknown, so the
     # chapter numbers are not compared (owner, 2026-10-11: every volume of a finished 4-koma held, the list mapped only
     # volumes 1-3, and MangaUpdates' strip count 717 made "missing ch 261-717").
@@ -940,21 +953,38 @@ def _evaluate(
     if target is not None and (held.has_chapters or not held.has_volumes or (not k.licensed and unbundled)):
         if held.has_chapters or not held.has_volumes or held.covered:
             compared = True
+            scan_to = max(target, max_held_chapter) if max_held_chapter is not None else target
             start = Decimal(1)
             if held.has_volumes and not held.covered and held.has_chapters:
                 # Volumes whose chapters are unknown: count from the first loose chapter held.
                 start = min(list(held.chapters) + [lo for lo, _ in held.chapter_ranges])
-            missing = [c for c in _whole_numbers(start, target) if not held.holds_chapter(c)]
+            missing = [c for c in _whole_numbers(start, scan_to) if not held.holds_chapter(c)]
             if target != target.to_integral_value() and not held.holds_chapter(target):
                 missing.append(target)
             # a missing part the folder holds after all (a range file, a volume) is not missing (owner, 2026-10-14)
-            missing += [p for p in held.split_missing if p <= target and p not in missing and not held.holds_chapter(p)]
+            missing += [p for p in held.split_missing if p <= scan_to and p not in missing and not held.holds_chapter(p)]
             if unbundled_missing is not None:
                 missing, unbundled_missing = sorted(set(missing) | set(unbundled_missing)), None
             gaps += _chapter_gaps(missing)
             wanted_chapters.update(missing)
             chapters_checked = True
             reasons.append(f"Latest chapter {fmt_num(target)}")
+    elif target is None and max_held_chapter is not None:
+        start = Decimal(1)
+        if held.has_volumes and not held.covered and held.has_chapters:
+            # Volumes whose chapters are unknown: count from the first loose chapter held.
+            start = min(list(held.chapters) + [lo for lo, _ in held.chapter_ranges])
+        missing = [c for c in _whole_numbers(start, max_held_chapter) if not held.holds_chapter(c)]
+        missing += [p for p in held.split_missing if p <= max_held_chapter and p not in missing
+                    and not held.holds_chapter(p)]
+        if unbundled_missing is not None:
+            missing, unbundled_missing = sorted(set(missing) | set(unbundled_missing)), None
+        if missing:
+            compared = True
+            gaps += _chapter_gaps(missing)
+            wanted_chapters.update(missing)
+            chapters_checked = True
+            reasons.append(f"Held chapters up to {fmt_num(max_held_chapter)} have gaps")
     elif target is not None and volumes_only and not k.licensed:
         compared = True
         more, why = _unlicensed_volume_gaps(k, held, gaps, target, extra_target)
@@ -975,7 +1005,10 @@ def _evaluate(
     if unbundled_missing is not None:           # a folder the rules above do not compare on chapters (volumes only)
         gaps += _chapter_gaps(unbundled_missing)
         wanted_chapters.update(unbundled_missing)
-        reasons.append(f"Latest chapter {fmt_num(unbundled_target)}")
+        if unbundled_target is not None:
+            reasons.append(f"Latest chapter {fmt_num(unbundled_target)}")
+        elif max_held_chapter is not None:
+            reasons.append(f"Held chapters up to {fmt_num(max_held_chapter)} have gaps")
 
     # Owner, 2026-10-16 (question 73: "Keep both, treat the volume as an upgrade"): with Unbundled chapters on, a missing
     # volume of the original edition that is not out in English, whose chapters are all held or wanted as chapters, is

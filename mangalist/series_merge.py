@@ -571,14 +571,18 @@ def _remove_if_empty(folder: str) -> bool:
     return True
 
 
+def _save_meta(db, plan_id: int, value: dict) -> None:
+    with db.connect() as con:
+        con.execute("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (f"{META_PREFIX}{plan_id}", json.dumps(value, ensure_ascii=False)))
+
+
 def _remember(db, plan_id: int, check: MergeCheck, removed: bool, identity: Optional[dict],
               deleted: Optional[List[str]] = None) -> None:
     value = {"merged_folder": check.merged_folder, "kept_folder": check.kept_folder, "merged_where": check.merged_where,
              "kept_where": check.kept_where, "kept_series_id": check.kept_series_id, "removed": removed,
              "identity": identity, "deleted": list(deleted or [])}
-    with db.connect() as con:
-        con.execute("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    (f"{META_PREFIX}{plan_id}", json.dumps(value, ensure_ascii=False)))
+    _save_meta(db, plan_id, value)
 
 
 def _recalled(db, plan_id: int) -> dict:
@@ -646,16 +650,23 @@ def _fold_series(db, old_id: Optional[int], kept_id: Optional[int]) -> Optional[
     return snap
 
 
-def _restore_series(db, snap: dict, kept_id: Optional[int]) -> Optional[str]:
-    """Put the folded series back as it was (undo, before the files move back); why not, or None."""
+def _restore_series(db, snap: dict, kept_id: Optional[int], *, retry: bool = False) -> Optional[str]:
+    """Put the folded series back as it was (undo, before the files move back); why not, or None.
+
+    When *retry* is True (retrying a previously failed undo), an existing row that already matches the folded series'
+    own ``(id, root_id, rel_path)`` is accepted as already restored rather than refusing the retry."""
     from .identity.carry import _Ctx, _sync_mu
 
     row = snap.get("series") or {}
     if not row:
         return None
     with db.connect() as con:
-        if con.execute("SELECT 1 FROM series WHERE id = ? OR (root_id = ? AND rel_path = ?)",
-                       (row["id"], row["root_id"], row["rel_path"])).fetchone():
+        existing = con.execute("SELECT id, root_id, rel_path FROM series WHERE id = ? OR (root_id = ? AND rel_path = ?)",
+                               (row["id"], row["root_id"], row["rel_path"])).fetchone()
+        if existing is not None:
+            if (retry and existing["id"] == row["id"] and existing["root_id"] == row["root_id"]
+                    and existing["rel_path"] == row["rel_path"]):
+                return None
             return "a series is recorded at the merged-away folder again - rescan, then move the files back by hand"
         ctx = _Ctx(con)
         cols = list(row.keys())
@@ -744,9 +755,24 @@ def undo_merge(db, plan_id: int, *, journal: Optional[Journal] = None, scan_wait
                 if meta.get("removed") and merged:
                     snap = meta.get("identity")
                     if snap:
-                        why = _restore_series(db, snap, meta.get("kept_series_id"))
-                        if why:
-                            return _refusal(why)
+                        if meta.get("identity_restored"):
+                            row = snap.get("series") or {}
+                            if row:
+                                with db.connect() as con:
+                                    existing = con.execute(
+                                        "SELECT id FROM series WHERE root_id = ? AND rel_path = ?",
+                                        (row["root_id"], row["rel_path"]),
+                                    ).fetchone()
+                                if existing is not None and existing["id"] != row["id"]:
+                                    return _refusal("a series is recorded at the merged-away folder again - rescan, "
+                                                    "then move the files back by hand")
+                        else:
+                            why = _restore_series(db, snap, meta.get("kept_series_id"),
+                                                  retry=(plan.status == "undo_failed"))
+                            if why:
+                                return _refusal(why)
+                            meta = dict(meta, identity_restored=True)
+                            _save_meta(db, plan_id, meta)
                     if not os.path.lexists(merged):
                         os.mkdir(merged)
                 after = journal.undo(plan_id, lock=locks)

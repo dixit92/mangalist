@@ -602,3 +602,42 @@ def test_a_bare_number_chapter_pack_is_refused(qapp):
     backend = PartialBackend(packs={"a" * 40: chapters})
     panel = open_panel(qapp, backend)
     assert panel.pack_state() == "refused" and "its files are chapters, not volumes" in panel.send_blocker()
+
+
+def test_cancelled_queued_and_sent_releases_do_not_stick_already_sent(qapp):
+    """After a queued or sent download is cancelled in the ledger, 'This release was already sent.' must clear."""
+    host_records = []
+
+    class RecordingBackend(PartialBackend):
+        def __init__(self, status):
+            super().__init__()
+            self.return_status = status
+
+        def send(self, series_id, cand, wanted_volumes, target_dir, **kw):
+            rec = dataclasses.replace(
+                record(id=len(host_records) + 1, series_id=series_id, wanted=wanted_volumes,
+                       title=cand.title, status=self.return_status),
+                info_hash=cand.info_hash,
+            )
+            host_records.append(rec)
+            return rec
+
+    # Case 1: queued under download budget, then cancelled
+    backend = RecordingBackend(DownloadStatus.QUEUED)
+    panel = ReleasesPanel(backend, confirm=lambda p, t: True, downloads_for=lambda _sid: list(host_records))
+    panel.open_target(target())
+    wait_until(qapp, lambda: panel._search_state == "done" and panel._placement is not None)
+    wait_until(qapp, lambda: panel.pack_state() not in ("waiting", "reading"))
+    sent(qapp, panel)
+    assert "already queued" in (panel.send_blocker() or "")
+    host_records[0] = dataclasses.replace(host_records[0], status=DownloadStatus.CANCELLED)
+    panel.refresh_downloads()
+    assert panel.send_blocker() is None and panel.btn_send.isEnabled()
+
+    # Case 2: sent to qBittorrent, then cancelled
+    backend.return_status = DownloadStatus.SENT
+    sent(qapp, panel)
+    assert panel.send_blocker() == "This release was already sent."
+    host_records[-1] = dataclasses.replace(host_records[-1], status=DownloadStatus.CANCELLED)
+    panel.refresh_downloads()
+    assert panel.send_blocker() is None and panel.btn_send.isEnabled()

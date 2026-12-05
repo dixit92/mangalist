@@ -74,6 +74,18 @@ def test_a_whole_file_holding_the_previous_chapters_pages_is_the_wrong_chapter()
     assert d.evidence == "28 of 28 pages of the file ch 14 are chapter 13's pages"
 
 
+def test_one_or_two_page_file_matching_control_is_undecided_not_wrong_chapter():
+    credit = H(999)
+    neighbour = pages([H(s) for s in range(300, 315)] + [credit, H(998)])
+    # A 1-page file whose lone page matches a neighbouring chapter's credit page must stay undecided (no Discard).
+    d1 = decide("14", pages([credit]), [("14.1", pages(H(s) for s in range(400, 410)))], controls=[("13", neighbour)])
+    assert d1.kind == VERDICT_UNDECIDED and d1.wrong_as is None
+    # A 2-page file (< MIN_PAGES) likewise stays undecided.
+    d2 = decide("14", pages([credit, H(998)]), [("14.1", pages(H(s) for s in range(400, 410)))],
+                controls=[("13", neighbour)])
+    assert d2.kind == VERDICT_UNDECIDED and d2.wrong_as is None
+
+
 def test_credit_pages_a_group_repeats_in_every_chapter_are_left_out():
     credits = [H(s) for s in (900, 901, 902)]
     whole = pages([H(s) for s in range(1, 6)] + credits)

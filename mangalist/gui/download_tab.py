@@ -82,10 +82,9 @@ from .chapter_queue import ChapterQueueBar
 from .chapter_words import label_of, reword
 from .chapters_panel import ChaptersPanel
 from .automation_rules import bulk_find_label, by_series, has_automation, needs_source, report_text, series_line
-from ..alias_search import SEARCH_PLACEHOLDER, SEARCH_TIP, CreatorIndex, hint_text
+from ..alias_search import SEARCH_PLACEHOLDER, SEARCH_TIP, CreatorIndex, TextFilter, hint_text
 from .download_rules import (
     CHAPTER_CHIPS,
-    filter_why,
     GROUP_TITLES,
     NOT_NYAA_REASONS,
     SEARCH_FAILED,
@@ -93,10 +92,11 @@ from .download_rules import (
     SEARCH_QUEUED,
     SEARCH_READY,
     SEARCH_RUNNING,
+    SORT_FEWEST,
+    SORT_MOST,
     SORT_TITLE,
     SORTS,
     count_text,
-    grouped,
     merge_entries,
     chapters_reason,
     chips_text,
@@ -126,7 +126,7 @@ from .series_actions import (
 )
 from .replaced_chapters import ConfirmDeleteFn, ReplacedBar, ReplacedDialog
 from .extension_notice import SECTION_EXTENSIONS, ExtensionUpdatesBar
-from .shell import GROUP_CHAPTERS, GROUP_UPGRADES, GROUP_VOLUMES, SECTION_SERVICES, WantedSeries
+from .shell import GROUP_CHAPTERS, GROUP_UPGRADES, GROUP_VOLUMES, GROUPS, SECTION_SERVICES, WantedSeries
 from .volumes_target import VolumeTarget
 
 ROLE_FOLDER = Qt.ItemDataRole.UserRole + 10
@@ -143,6 +143,7 @@ _log = logging.getLogger(__name__)
 REFRESH_MS = 60_000
 LAYOUT_SAVE_MS = 400           # a splitter drag is saved this long after its last step
 SEARCH_DELAY_MS = 350          # a pause after selecting a series, before it is searched
+FILTER_DELAY_MS = 150          # a pause after typing in the filter box, before rebuilding the list
 def upgrade_note_style() -> str:
     return f"\nQLabel#upgradeNote {{ background: {current().accent_tint}; border-radius: 6px; padding: 8px 12px; }}\n"
 
@@ -228,7 +229,8 @@ class DownloadTab(QWidget):
                  autostart: bool = True, refresh_ms: int = REFRESH_MS, search_delay_ms: int = SEARCH_DELAY_MS,
                  replaced=None, confirm_delete: Optional[ConfirmDeleteFn] = None,
                  confirm_send_all: Optional[Callable[[str, str], bool]] = None,
-                 confirm_skip_all: Optional[Callable[[str, str], bool]] = None):
+                 confirm_skip_all: Optional[Callable[[str, str], bool]] = None,
+                 filter_delay_ms: Optional[int] = None):
         super().__init__(parent)
         self.setObjectName("downloadTab")
         self._backend = backend
@@ -287,6 +289,11 @@ class DownloadTab(QWidget):
         self._delay.setSingleShot(True)
         self._delay.setInterval(search_delay_ms)
         self._delay.timeout.connect(self._search_selected)
+        delay_filter = (FILTER_DELAY_MS if search_delay_ms > 0 else 0) if filter_delay_ms is None else max(0, int(filter_delay_ms))
+        self._filter_timer = QTimer(self)
+        self._filter_timer.setSingleShot(True)
+        self._filter_timer.setInterval(delay_filter)
+        self._filter_timer.timeout.connect(self._rebuild)
         self._refresh_timer: Optional[QTimer] = None
         if refresh_ms > 0:
             self._refresh_timer = QTimer(self)
@@ -335,7 +342,7 @@ class DownloadTab(QWidget):
         self.filter_edit.setToolTip(SEARCH_TIP)
         self.filter_edit.setClearButtonEnabled(True)
         self.filter_edit.setAccessibleName("Filter series to get")
-        self.filter_edit.textChanged.connect(self._rebuild)
+        self.filter_edit.textChanged.connect(self._on_filter_text)
         # owner, 2026-10-11: "Can I sort this? For example by highest number of missing volumes"
         self.sort_combo = QComboBox()
         self.sort_combo.setAccessibleName("Sort series to get")
@@ -522,13 +529,23 @@ class DownloadTab(QWidget):
         self._by_folder = {folder: merge_entries(items) for folder, items in self._entries.items()}
         self._series_ids = {s.folder: s.series_id if s.series_id is not None else self._backend.series_id_for(s.folder)
                             for s in self._wanted}
-        for folder in list(self._results):
-            if folder not in self._by_folder or self._signatures.get(folder) != self._signature(self._by_folder[folder]):
+        for folder in list(set(self._results) | set(self._states)):
+            if folder not in self._by_folder:
                 self._results.pop(folder, None)
                 self._states.pop(folder, None)
-        for folder in list(self._chapter_lookups):          # a lookup stands while the missing chapters do not change
+                self._signatures.pop(folder, None)
+            elif folder in self._results and self._signatures.get(folder) != self._signature(self._by_folder[folder]):
+                self._results.pop(folder, None)
+                self._states.pop(folder, None)
+                self._signatures.pop(folder, None)
+            elif (folder != self._running and folder not in self._queue
+                  and self._states.get(folder) in (SEARCH_QUEUED, SEARCH_RUNNING)):
+                self._states.pop(folder, None)
+        for folder in list(set(self._chapter_lookups) | set(self._chapter_states)):
+            # a lookup stands while the missing chapters do not change
             entry = self._chapters_entry(folder)
-            if entry is None or tuple(self._chapter_lookups[folder].missing) != tuple(entry.missing):
+            lookup = self._chapter_lookups.get(folder)
+            if entry is None or (lookup is not None and tuple(lookup.missing) != tuple(entry.missing)):
                 self._chapter_lookups.pop(folder, None)
                 self._chapter_states.pop(folder, None)
         self._checked &= set(self._by_folder)
@@ -561,54 +578,96 @@ class DownloadTab(QWidget):
 
     # --- the list ---------------------------------------------------------------------------------------
 
+    def _on_filter_text(self, text: str) -> None:
+        if not text.strip() or self._filter_timer.interval() <= 0:
+            self._filter_timer.stop()
+            self._rebuild()
+        else:
+            self._filter_timer.start()
+
+    def _group_wanted(self, text: str) -> List[tuple]:
+        """Group, filter, and sort ``self._wanted`` in one pass, parsing ``TextFilter`` once and keeping each item's
+        filter hint so ``_rebuild`` does not run ``filter_why`` twice per row."""
+        flt = TextFilter.of(text)
+        buckets: Dict[str, List[tuple]] = {g: [] for g in GROUPS}
+        creators = self._creators
+        for item in self._wanted:
+            if item.group not in buckets:
+                continue
+            if flt.empty:
+                why: tuple = ()
+            else:
+                own = "\n".join((item.title, *item.titles)).casefold()
+                matched = flt.match(
+                    own, item.alt_titles,
+                    creators=lambda it=item: (it.creators if it.creators is not None else creators.creators_of(it.mu_id)),
+                )
+                if matched is None:
+                    continue
+                why = matched
+            buckets[item.group].append((item, why))
+        sign = {SORT_MOST: -1, SORT_FEWEST: 1}.get(self.sort_key(), 0)
+        for pairs in buckets.values():
+            pairs.sort(key=lambda pair: (sign * len(pair[0].missing), pair[0].title.casefold(), pair[0].folder))
+        return [(g, buckets[g]) for g in GROUPS]
+
     def _rebuild(self, *_args) -> None:
+        self._filter_timer.stop()
         current = self._current
         self._rebuilding = True
+        self.tree.setUpdatesEnabled(False)
         self.tree.blockSignals(True)
-        self.tree.clear()
-        self._items.clear()
-        self._rows.clear()
-        self._header_items.clear()
-        text = self.filter_edit.text()
-        groups = grouped(self._wanted, text, self.sort_key(), self._creators)
-        counts = {g: len(items) for g, items in groups}
-        found = self._found_by_series()
-        counts[GROUP_FOUND] = len(self._findings)
-        if not counts.get(self._group) and not self._group_chosen:     # nothing in the remembered group: the first with any
-            self._group = next((g for g in TAB_GROUPS if counts.get(g)), self._group)   # (Found only when asked for)
-        for g, chip in self.group_chips.items():
-            chip.set_count(counts.get(g, 0))
-            chip.setChecked(g == self._group)
-        self.footer.setVisible(self._group != GROUP_FOUND)
-        if self._group == GROUP_FOUND:
-            self._add_found_rows(found)
-        for group, items in groups:
-            if group != self._group:
-                continue
-            header = QTreeWidgetItem(self.tree)
-            header.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            note, tone = self._group_note(group)
-            header.setData(0, ROLE_HEADER, f"{GROUP_TITLES[group].upper()} · {len(items)}")
-            header.setData(0, ROLE_ASIDE, note)
-            header.setData(0, ROLE_NOTE_TONE, tone)
-            header.setSizeHint(0, QSize(100, 36))
-            self._header_items[group] = header
-            for series in items:
-                row = QTreeWidgetItem(self.tree)
-                row.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsUserCheckable)
-                row.setText(0, series.title)
-                why = filter_why(series, text, self._creators) if text.strip() else ()
-                row.setData(0, ROLE_SUB, f"{series.gaps}  ·  {hint_text(why)}" if why else series.gaps)
-                row.setData(0, ROLE_FOLDER, series.folder)
-                row.setData(0, ROLE_GROUP, group)
-                row.setCheckState(0, Qt.CheckState.Checked if series.folder in self._checked else Qt.CheckState.Unchecked)
-                row.setToolTip(0, f"{series.title}\n{series.folder}")
-                self._items.setdefault(series.folder, row)
-                self._rows.setdefault(series.folder, []).append(row)
-        self.tree.blockSignals(False)
-        self._rebuilding = False
-        self._refresh_statuses()
-        matching = {item.folder for _g, items in groups for item in items}       # every group, the filter applied
+        try:
+            self.tree.clear()
+            self._items.clear()
+            self._rows.clear()
+            self._header_items.clear()
+            text = self.filter_edit.text()
+            groups = self._group_wanted(text)
+            counts = {g: len(pairs) for g, pairs in groups}
+            counts[GROUP_FOUND] = len(self._findings)
+            if not counts.get(self._group) and not self._group_chosen:     # nothing in the remembered group: the first with any
+                self._group = next((g for g in TAB_GROUPS if counts.get(g)), self._group)   # (Found only when asked for)
+            for g, chip in self.group_chips.items():
+                chip.set_count(counts.get(g, 0))
+                chip.setChecked(g == self._group)
+            self.footer.setVisible(self._group != GROUP_FOUND)
+            top_items: List[QTreeWidgetItem] = []
+            if self._group == GROUP_FOUND:
+                found, names = self._found_by_series_with_names()
+                top_items.extend(self._build_found_rows(found, names))
+            for group, pairs in groups:
+                if group != self._group:
+                    continue
+                header = QTreeWidgetItem()
+                header.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                note, tone = self._group_note(group)
+                header.setData(0, ROLE_HEADER, f"{GROUP_TITLES[group].upper()} · {len(pairs)}")
+                header.setData(0, ROLE_ASIDE, note)
+                header.setData(0, ROLE_NOTE_TONE, tone)
+                header.setSizeHint(0, QSize(100, 36))
+                self._header_items[group] = header
+                top_items.append(header)
+                for series, why in pairs:
+                    row = QTreeWidgetItem()
+                    row.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsUserCheckable)
+                    row.setText(0, series.title)
+                    row.setData(0, ROLE_SUB, f"{series.gaps}  ·  {hint_text(why)}" if why else series.gaps)
+                    row.setData(0, ROLE_FOLDER, series.folder)
+                    row.setData(0, ROLE_GROUP, group)
+                    row.setCheckState(0, Qt.CheckState.Checked if series.folder in self._checked else Qt.CheckState.Unchecked)
+                    row.setToolTip(0, f"{series.title}\n{series.folder}")
+                    self._items.setdefault(series.folder, row)
+                    self._rows.setdefault(series.folder, []).append(row)
+                    top_items.append(row)
+            if top_items:
+                self.tree.addTopLevelItems(top_items)
+            self._refresh_statuses()
+        finally:
+            self.tree.blockSignals(False)
+            self.tree.setUpdatesEnabled(True)
+            self._rebuilding = False
+        matching = {item.folder for _g, pairs in groups for item, _why in pairs}       # every group, the filter applied
         self.count_label.setText(count_text(len(matching), len(self._by_folder)))
         self._update_selected()
         if self._group == GROUP_FOUND:
@@ -625,32 +684,43 @@ class DownloadTab(QWidget):
                 self.releases.show_message("", "Select a series to see its releases.")
         self._sync_series_buttons()
 
-    def _found_by_series(self) -> Dict[int, list]:
-        """The waiting findings by series, the filter applied to the series' names."""
+    def _found_by_series_with_names(self):
+        """The waiting findings by series (the filter applied to the series' names) and their name map."""
         needle = self.filter_edit.text().strip().casefold()
         names = self.found_names()
-        return {sid: items for sid, items in by_series(self._findings).items()
-                if not needle or needle in names.get(sid, "").casefold()}
+        found = {sid: items for sid, items in by_series(self._findings).items()
+                 if not needle or needle in names.get(sid, "").casefold()}
+        return found, names
 
-    def _add_found_rows(self, found: Dict[int, list]) -> None:
+    def _found_by_series(self) -> Dict[int, list]:
+        """The waiting findings by series, the filter applied to the series' names."""
+        return self._found_by_series_with_names()[0]
+
+    def _build_found_rows(self, found: Dict[int, list], names: Dict[int, str]) -> List[QTreeWidgetItem]:
         """The Found chip's list: one row per series with findings waiting (what they would get, their size)."""
-        names = self.found_names()
-        header = QTreeWidgetItem(self.tree)
+        out: List[QTreeWidgetItem] = []
+        header = QTreeWidgetItem()
         header.setFlags(Qt.ItemFlag.ItemIsEnabled)
         n = sum(len(items) for items in found.values())
         header.setData(0, ROLE_HEADER, f"{FOUND_TITLE.upper()} · {len(found)} SERIES")
         header.setData(0, ROLE_ASIDE, f"{n} waiting")
         header.setData(0, ROLE_NOTE_TONE, "muted")
         header.setSizeHint(0, QSize(100, 36))
+        out.append(header)
         for sid in sorted(found, key=lambda i: (names.get(i, f"Series #{i}").casefold(), i)):
             items = found[sid]
-            row = QTreeWidgetItem(self.tree)
+            row = QTreeWidgetItem()
             row.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
             row.setText(0, names.get(sid, f"Series #{sid}"))
             row.setData(0, ROLE_SUB, series_line(items))
             row.setData(0, ROLE_FOUND, sid)
             row.setData(0, ROLE_CHIPS, [(f"{len(items)} waiting", "ready")])
             row.setToolTip(0, row.text(0))
+            out.append(row)
+        return out
+
+    def _add_found_rows(self, found: Dict[int, list]) -> None:
+        self.tree.addTopLevelItems(self._build_found_rows(found, self.found_names()))
 
     def _select_found_row(self) -> None:
         """Keep the series the Found view shows selected in the list (none: every series)."""
@@ -680,10 +750,12 @@ class DownloadTab(QWidget):
 
     def visible_folders(self) -> List[str]:
         """The folders in the list, top to bottom (after the filter)."""
-        out = []
+        out: List[str] = []
+        seen: set = set()
         for i in range(self.tree.topLevelItemCount()):
             folder = self.tree.topLevelItem(i).data(0, ROLE_FOLDER)
-            if folder and folder not in out:
+            if folder and folder not in seen:
+                seen.add(folder)
                 out.append(folder)
         return out
 
@@ -692,8 +764,11 @@ class DownloadTab(QWidget):
         return (item.data(0, ROLE_ASIDE) or "") if item is not None else ""
 
     def checked_folders(self) -> List[str]:
-        return [f for f in self.visible_folders() if f in self._checked] + \
-               [f for f in self._checked if f not in self.visible_folders()]
+        if not self._checked:
+            return []
+        visible = self.visible_folders()
+        visible_set = set(visible)
+        return [f for f in visible if f in self._checked] + [f for f in self._checked if f not in visible_set]
 
     def set_checked(self, folder: str, checked: bool = True) -> None:
         """Tick (or untick) a series - also one in a group not shown now (the selection spans the groups)."""
@@ -1403,17 +1478,30 @@ class DownloadTab(QWidget):
             self.releases.show_searching(target)
         backend = self._backend
         made: list = []
-        call = start_call(lambda: run_lookup(backend, target), lambda outcome, f=folder: self._on_outcome(f, outcome),
-                          lambda message, f=folder, t=target: self._on_outcome(
-                              f, SearchOutcome(t, candidates=None, error=message)),
-                          lambda: self._lookup_finished(made[0] if made else None))
+        stale: list = []
+
+        def deliver(outcome, f=folder) -> None:
+            if not self._on_outcome(f, outcome):
+                stale.append(f)
+
+        call = start_call(
+            lambda: run_lookup(backend, target),
+            deliver,
+            lambda message, f=folder, t=target: deliver(SearchOutcome(t, candidates=None, error=message), f),
+            lambda: self._lookup_finished(made[0] if made else None, stale),
+        )
         made.append(call)
         self._calls.append(call)
 
-    def _on_outcome(self, folder: str, outcome: SearchOutcome) -> None:
+    def _on_outcome(self, folder: str, outcome: SearchOutcome) -> bool:
         series = self._by_folder.get(folder)
         if series is None or self._signatures.get(folder) != self._signature(series):
-            return                                           # the series changed meanwhile: the result is stale
+            if self._states.get(folder) == SEARCH_RUNNING:
+                self._states.pop(folder, None)
+            if series is None:
+                self._signatures.pop(folder, None)
+            self._refresh_statuses()
+            return False                                     # the series changed meanwhile: the result is stale
         self._results[folder] = outcome
         if outcome.candidates is None:
             self._states[folder] = SEARCH_FAILED
@@ -1424,11 +1512,16 @@ class DownloadTab(QWidget):
         self._refresh_statuses()
         if folder == self._current:
             self.releases.show_outcome(outcome)
+        return True
 
-    def _lookup_finished(self, call) -> None:
+    def _lookup_finished(self, call, stale_folders: Sequence[str] = ()) -> None:
         if call in self._calls:
             self._calls.remove(call)
         self._running = None
+        if not self._stopped:
+            for folder in stale_folders:
+                if folder == self._current and folder in self._by_folder and self._group != GROUP_FOUND:
+                    self._show_series(folder, now=True)
         self._pump()
 
     # --- bulk ---------------------------------------------------------------------------------------------
@@ -1569,7 +1662,7 @@ class DownloadTab(QWidget):
         """The series a bulk find covers: the checked ones, else every series of the group shown (the filter applied)."""
         if self._group == GROUP_FOUND:
             return []
-        folders = self.checked_folders() or self.visible_folders()
+        folders = self.checked_folders() if self._checked else self.visible_folders()
         return sorted({sid for sid in (self._series_ids.get(f) for f in folders) if sid is not None})
 
     def bulk_find(self) -> bool:
@@ -1778,6 +1871,7 @@ class DownloadTab(QWidget):
         if self._layout_timer.isActive():           # a drag just before closing is kept
             self.save_layout()
         self._delay.stop()
+        self._filter_timer.stop()
         if self._refresh_timer is not None:
             self._refresh_timer.stop()
         self._queue.clear()

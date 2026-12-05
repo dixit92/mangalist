@@ -11,8 +11,8 @@ from typing import List, Optional, Tuple, Union
 from ..classifier import detect_tokens
 from ..models import _RE_CH_NUM, _RE_VOL_NUM
 from ._common import (
-    CHAPTER_LABELS, EXTRA_WORDS, NOT_CHAPTER_LABELS, UNIT, clean_title, encloses_whole, split_extension,
-    trailing_bracket,
+    CHAPTER_LABELS, ENDS_IN_UNIT_WORD, EXTRA_WORDS, NOT_CHAPTER_LABELS, UNIT, clean_title, encloses_whole,
+    split_extension, trailing_bracket,
 )
 from .heads import SeriesHead, name_key, unit_number
 from .model import Kind, Layer, ParsedName, UnitRange
@@ -218,6 +218,15 @@ _RELEASE_VOLUME_LAST = re.compile(
     (?P<tags>(?:\s*(?:\([^()]*\)|\[[^\[\]]*\]))*)
     \s*$""",
     re.IGNORECASE | re.VERBOSE)
+# The same shape for a chapter token after a series qualifier ("<Series> Season 2 - Ch. 001",
+# "<Series> - Part 2 - Ch. 001"): otherwise _RELEASE grabs the qualifier's number as bare n and misses the chapter.
+_RELEASE_CHAPTER_LAST = re.compile(
+    rf"""^(?P<series>.+)\s+
+    (?P<cp>{_CP})(?P<c>{UNIT})(?:-{_CP}?(?P<c2>{UNIT}))?
+    (?:\s+-\s+(?P<sub>[^()\[\]]*?[^\s()\[\]]))?
+    (?P<tags>(?:\s*(?:\([^()]*\)|\[[^\[\]]*\]))*)
+    \s*$""",
+    re.IGNORECASE | re.VERBOSE)
 # A bare number right after a chapter label ("<Title> - Episode 35 (2023)") is the labelled layer's.
 _SERIES_ENDS_IN_LABEL = re.compile(rf"(?<![A-Za-z]){CHAPTER_LABELS}\.?\s*[#-]?$", re.IGNORECASE)
 
@@ -280,36 +289,41 @@ def parse_release(name: str, series_title: Optional[str] = None,
         last = _RELEASE_VOLUME_LAST.match(stem)
         if last is not None and not _SERIES_ENDS_IN_UNIT.search(last.group("series").rstrip(" -_")):
             m = last
-        elif _SERIES_ENDS_IN_LABEL.search(m.group("series")):
-            return None
-    series = m.group("series").rstrip(" -_")
+        else:
+            last_ch = _RELEASE_CHAPTER_LAST.match(stem)
+            if last_ch is not None and not _SERIES_ENDS_IN_UNIT.search(last_ch.group("series").rstrip(" -_")):
+                m = last_ch
+            elif _SERIES_ENDS_IN_LABEL.search(m.group("series")):
+                return None
+    g = m.groupdict()
+    series = g["series"].rstrip(" -_")
     if not series or _SERIES_ENDS_IN_UNIT.search(series):
         return None
-    ends = _SERIES_ENDS_IN_CHAPTER.search(series) if m.group("vp") is not None else None
+    ends = _SERIES_ENDS_IN_CHAPTER.search(series) if g.get("vp") is not None else None
     if ends is not None and not title_owns_number(stem, ends.start("cn"), ends.end("cn"), series_title, series_head):
         return None                                     # "<Series> 001 Vol 01": chapter 1 of volume 1 (layer 3b)
-    group, year, edition, fix, tag_volume, tags = _read_tags(m.group("tags"))
+    group, year, edition, fix, tag_volume, tags = _read_tags(g["tags"])
 
     volume = chapter = number = None
-    plus = UnitRange.maybe(m.group("p"), m.group("p2"))
-    if m.group("vp") is not None:
-        volume = UnitRange.maybe(m.group("v"), m.group("v2"))
+    plus = UnitRange.maybe(g.get("p"), g.get("p2"))
+    if g.get("vp") is not None:
+        volume = UnitRange.maybe(g["v"], g["v2"])
         chapter = plus
         kind = Kind.BOTH if plus is not None else Kind.VOLUME
-    elif m.group("cp") is not None:
+    elif g.get("cp") is not None:
         if plus is not None:
             return None
-        chapter = UnitRange.maybe(m.group("c"), m.group("c2"))
+        chapter = UnitRange.maybe(g["c"], g["c2"])
         volume = tag_volume
         kind = Kind.CHAPTER
     else:
-        if plus is not None or (year is None and edition is None):
+        if plus is not None or (year is None and edition is None) or ENDS_IN_UNIT_WORD.search(series):
             return None
-        number = UnitRange.maybe(m.group("n"), m.group("n2"))
+        number = UnitRange.maybe(g["n"], g["n2"])
         kind = Kind.UNKNOWN
     return ParsedName(
         name=name, kind=kind, layer=Layer.RELEASE, volume=volume, chapter=chapter, number=number,
-        title=m.group("sub"), group=group, series=series.rstrip(" .") or series, year=year, edition=edition, fix=fix,
+        title=g["sub"], group=group, series=series.rstrip(" .") or series, year=year, edition=edition, fix=fix,
         tags=tuple(tags), notes=("release name",))
 
 

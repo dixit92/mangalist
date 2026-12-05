@@ -203,3 +203,25 @@ def test_new_tokens_leave_the_old_ones_alone():
     t = compile_template(FMD2_CHAPTER_SCHEME)
     assert t.render({"index": 1, "chapter": "12.5", "title": "CT"}) == "0001 [Ch. 0012.5 - CT]"
     assert compile_template("%C%CF").render({"chapter": "3.10"}) == "3.10"
+
+
+def test_parenthesised_title_token_never_spans_two_tags():
+    from mangalist.naming import target_name
+    from mangalist.parsing import MANGALIST_CHAPTER_SCHEME
+
+    tpl = compile_template(MANGALIST_CHAPTER_SCHEME)
+    # Two separate parenthesised tags must NOT match a single (%CT) group as "The End) (Digital".
+    assert tpl.parse("Ch. 0012.00 (The End) (Digital)") is None
+    assert tpl.parse("Ch. 0012.00 (The End) (Digital) [Grp]") is None
+    # Single title with balanced inner parens or brackets still parses cleanly.
+    assert tpl.parse("Ch. 0012.00 (The End) [Grp]") == {"chapter": "0012.00", "title": "The End", "group": "Grp"}
+    assert tpl.parse("Ch. 0012.00 (The End [1]) [Grp]") == {
+        "chapter": "0012.00", "title": "The End [1]", "group": "Grp"}
+    assert tpl.parse("Ch. 0012.00 (The End (1)) [Grp]") == {
+        "chapter": "0012.00", "title": "The End (1)", "group": "Grp"}
+    # End-to-end: Ch. 0012.00 (The End) (Digital).cbz is still recognised as chapter 12 and never mangled to (The End] [Digital).
+    p = parse_name("Ch. 0012.00 (The End) (Digital).cbz")
+    assert p.chapter is not None and p.chapter.start == Decimal("12")
+    renamed = target_name(p, ext=".cbz", series_title="Some Series")
+    assert renamed != "Ch. 0012.00 (The End] [Digital).cbz"
+    assert "] [" not in (renamed or "")

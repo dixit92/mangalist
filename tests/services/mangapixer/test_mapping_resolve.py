@@ -211,3 +211,65 @@ def test_pairing_after_a_scan_needs_a_synced_mangapixer_and_keeps_manual_choices
     mp_map.set_manual_mapping(cache, root.id, None)                                      # "do not use MangaPixer"
     assert refresh_mangapixer_pairing(db) is True
     assert cache.mapping(root.id).library_id is None and cache.mapping(root.id).manual
+
+
+def test_resolve_uses_trail_indexes_without_loading_whole_library(cache, db, tmp_path, monkeypatch):
+    """Single-series resolve() and small Resolver lookups query trail indexes and never load all items."""
+    import importlib
+
+    resolve_mod = importlib.import_module("mangalist.services.mangapixer.resolve")
+
+    items = [folder(f"n{i:04d}", ["Shonen", f"Series {i:04d}"]) for i in range(400)]
+    items.append(folder("parent", ["Shonen", "Parent"]))
+    items.append(folder("child", ["Shonen", "Parent", "Mixed Case Child"], state="Auto"))
+    _seed(cache, {"manga": ("manga", items)})
+    root = add_root_with_series(db, tmp_path, "Shonen", [])
+    cache.save_mapping(Mapping(root.id, "manga", ["Shonen"]))
+
+    monkeypatch.setattr(cache, "items", lambda *a, **k: (_ for _ in ()).throw(AssertionError("full items() scan")))
+    # Verify EXPLAIN QUERY PLAN uses both trail indexes.
+    with cache.connect() as con:
+        plan_exact = " ".join(str(r[3]) for r in con.execute(
+            "EXPLAIN QUERY PLAN SELECT node_id FROM mangapixer_items WHERE library_id = ? AND trail_key IN (?, ?)",
+            ("manga", "Shonen/Series 0001", "Shonen"),
+        ))
+        plan_fold = " ".join(str(r[3]) for r in con.execute(
+            "EXPLAIN QUERY PLAN SELECT node_id FROM mangapixer_items WHERE library_id = ? AND trail_fold IN (?, ?)",
+            ("manga", "shonen/series 0001", "shonen"),
+        ))
+    assert "mangapixer_items_by_trail" in plan_exact
+    assert "mangapixer_items_by_fold" in plan_fold
+
+    # Track json.loads calls during a single resolve(): at most 3 (prefix + 1 trail + 1 item).
+    loads_count = 0
+    real_loads = resolve_mod.json.loads
+
+    def spy_loads(s, *a, **kw):
+        nonlocal loads_count
+        loads_count += 1
+        return real_loads(s, *a, **kw)
+
+    monkeypatch.setattr(resolve_mod.json, "loads", spy_loads)
+    hit = resolve(cache, root.id, "Series 0250")
+    assert hit is not None and hit.node_id == "n0250" and hit.match == "exact" and not hit.inherited
+    assert loads_count <= 3
+
+    # Deeper casefold match beats shallower exact ancestor (matching LibraryIndex semantics).
+    loads_count = 0
+    deeper_fold = resolve(cache, root.id, "Parent/mixed case child")
+    assert deeper_fold is not None and deeper_fold.node_id == "child"
+    assert deeper_fold.match == "casefold" and not deeper_fold.inherited
+    assert loads_count <= 3
+
+    # Resolver caches repeated lookups and switches to lazy LibraryIndex for batches without decoding unrelated items.
+    resolver = Resolver(cache)
+    loads_count = 0
+    assert resolver.resolve(root.id, "Series 0010").node_id == "n0010"
+    assert resolver.resolve(root.id, "Series 0010").node_id == "n0010"
+    assert loads_count <= 2                                              # second call served from in-memory cache
+    batch = [f"Series {i:04d}" for i in range(30)]
+    loads_count = 0
+    many = resolver.resolve_many(root.id, batch)
+    assert len(many) == 30 and many["Series 0029"].node_id == "n0029"
+    # Only the 29 newly matched items (not all 402 items in the library) were JSON-decoded.
+    assert loads_count <= 60

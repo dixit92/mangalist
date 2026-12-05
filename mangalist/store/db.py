@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator, Optional
 
-from .schema import MIGRATIONS, SCHEMA_VERSION
+from .schema import ENSURE_INDEXES, MIGRATIONS, SCHEMA_VERSION
 
 _log = logging.getLogger(__name__)
 
@@ -161,7 +161,20 @@ class StoreBase:
         try:
             con = self._raw_connect()
             try:
-                return int(con.execute("PRAGMA user_version").fetchone()[0]) >= SCHEMA_VERSION
+                version = int(con.execute("PRAGMA user_version").fetchone()[0])
+                if version < SCHEMA_VERSION:
+                    return False
+                if version > SCHEMA_VERSION:
+                    return True
+                if ENSURE_INDEXES:
+                    wanted = {name for name, _sql in ENSURE_INDEXES}
+                    found = {r[0] for r in con.execute(
+                        f"SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ({','.join('?' * len(wanted))})",
+                        sorted(wanted),
+                    )}
+                    if not wanted <= found:
+                        return False
+                return True
             finally:
                 con.close()
         except sqlite3.Error:
@@ -242,6 +255,9 @@ class StoreBase:
             _log.info("Library database: applying schema %d", version)
             # executescript commits first; wrap the script and the version bump in one transaction.
             con.executescript(f"BEGIN;\n{script}\nPRAGMA user_version={int(version)};\nCOMMIT;")
+        if ENSURE_INDEXES:
+            ddl = "\n".join(sql for _name, sql in ENSURE_INDEXES)
+            con.executescript(f"BEGIN;\n{ddl}\nCOMMIT;")
 
     def schema_version(self) -> int:
         with self.connect() as con:
