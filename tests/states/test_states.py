@@ -551,3 +551,44 @@ def test_the_original_list_fallback_skips_omnibus_editions_and_specials_and_find
     s = state(inv(held_volumes=["1"]), own(licensed_en=True, latest_chapter="9", english_publishers=omnibus,
                                            volumes=jp))
     assert s.state == State.CANT_TELL                       # an omnibus edition numbers its volumes its own way
+
+
+# --- internal chapter gaps past a lagging or missing target ---------------------------------------------------------
+
+
+def test_internal_chapter_gap_detected_when_target_lags_behind_held_chapters():
+    # Mixed folder holding volumes 1-2 (ch 1-14) + chapters 15-19, 19.5, 20-36, 38-39 (missing 37) with target=35.
+    vols = (VolumeInfo("1", "1", "7", "2025-01-01"), VolumeInfo("2", "8", "14", "2025-06-01"))
+    k = own(licensed_en=True, latest_chapter="35", english_publishers=(EnglishPublisher("Example Press", volumes=2),),
+            volumes=vols)
+    held_ch = [str(n) for n in range(15, 20)] + ["19.5"] + [str(n) for n in range(20, 37)] + ["38", "39"]
+    for unbundled in (True, False):
+        s = state(inv(held_volumes=["1", "2"], held_chapters=held_ch), k, unbundled=unbundled)
+        assert s.state == State.MISSING_CHAPTERS
+        assert s.missing_chapters == (("37", None),)
+        assert "Latest chapter 35" in s.reasons
+    # Filling chapter 37 returns to Up to date even though max held chapter exceeds target.
+    full = state(inv(held_volumes=["1", "2"], held_chapters=held_ch + ["37"]), k, unbundled=True)
+    assert full.state == State.UP_TO_DATE and not full.gaps
+
+
+def test_internal_chapter_gap_and_split_missing_past_target_and_without_target():
+    # Split-chapter missing part (37.2) above target=35 and below max held chapter 39.
+    k = own(licensed_en=False, latest_chapter="35")
+    held_ch = [str(n) for n in range(1, 37)] + ["37.1", "37.3", "38", "39"]
+    s = state(inv(held_chapters=held_ch), k)
+    assert s.state == State.MISSING_CHAPTERS and s.missing_chapters == (("37.2", None),)
+
+    # No external chapter target at all (target=None): non-contiguous held chapters still flag internal holes.
+    no_target = own(licensed_en=False, latest_chapter=None)
+    s_gap = state(inv(held_chapters=["1", "2", "3", "5"]), no_target)
+    assert s_gap.state == State.MISSING_CHAPTERS and s_gap.missing_chapters == (("4", None),)
+    s_split = state(inv(held_chapters=["1", "2", "3.1", "3.3"]), no_target)
+    assert s_split.state == State.MISSING_CHAPTERS and s_split.missing_chapters == (("3.2", None),)
+    # Contiguous held chapters without a target remain Can't tell.
+    s_ok = state(inv(held_chapters=["1", "2", "3"]), no_target)
+    assert s_ok.state == State.CANT_TELL and not s_ok.gaps
+
+    # Restarting chapter numbers are still not compared.
+    s_restart = state(inv(held_chapters=["1", "2", "4"]), k, restarts=("chapter",))
+    assert s_restart.state == State.CANT_TELL and not s_restart.gaps

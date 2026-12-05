@@ -186,3 +186,21 @@ def test_last_volume_chapter_is_check_for_new_chapters_rule():
     assert last_volume_chapter(vols, Decimal(3)) == Decimal("24.5")
     assert last_volume_chapter(vols, Decimal(2)) == Decimal(8)     # volume 2 unmapped: the newest mapped one below
     assert last_volume_chapter(vols, None) is None and last_volume_chapter([], Decimal(1)) is None
+
+
+def test_unbundled_mixed_series_detects_internal_gap_past_lagging_target():
+    # Real-world case: Vols 1-2 (1-7, 8-14) + Chs 15-19, 19.5, 20-36, 38-39 (missing 37), external target=35.
+    vols = released_list(vol("1", "1", "7", "2025-01-01", "released"), vol("2", "8", "14", "2025-05-01", "released"))
+    knowledge = k(volumes=vols, record__latestChapter="35", record__englishPublishers=[
+        {"name": "Example Press", "volumes": 2, "chapters": 35, "status": "Ongoing", "omnibus": False}])
+    held_ch = chapters(15, 19) + ["19.5"] + chapters(20, 36) + ["38", "39"]
+    st = state(knowledge, unbundled=True, held_volumes=["1", "2"], held_chapters=held_ch)
+    assert st.state == State.MISSING_CHAPTERS
+    assert gaps(st, GAP_CHAPTER) == [("37", None)]
+    assert "Unbundled chapters after chapter 14 (the end of volume 2)" in st.reasons
+    assert "Latest chapter 35" in st.reasons
+    # Same folder with no chapter target at all still detects missing Ch. 37.
+    no_target = k(volumes=vols, record__latestChapter=None, record__totalChapters=None, record__englishPublishers=[
+        {"name": "Example Press", "volumes": 2, "chapters": None, "status": "Ongoing", "omnibus": False}])
+    st_no_target = state(no_target, unbundled=True, held_volumes=["1", "2"], held_chapters=held_ch)
+    assert st_no_target.state == State.MISSING_CHAPTERS and gaps(st_no_target, GAP_CHAPTER) == [("37", None)]
