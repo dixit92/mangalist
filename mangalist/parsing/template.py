@@ -170,6 +170,14 @@ def _text_renderer(key: str) -> Callable[[Values, Optional[int]], str]:
 
 
 _TEXT = r"\S(?:.*?\S)??"                                 # no leading / trailing space
+# Balanced () / [] one level deep (no leading / trailing space): a text token directly enclosed in (...) or [...]
+# cannot swallow a closing delimiter and a following tag (e.g. "(The End) (Digital)" into "The End) (Digital").
+_PAREN_NONWS = r"(?:[^\s()]|\([^()]*\))"
+_PAREN_ANY = r"(?:[^()]|\([^()]*\))"
+_PAREN_TEXT = rf"{_PAREN_NONWS}(?:{_PAREN_ANY}*?{_PAREN_NONWS})??"
+_BRACKET_NONWS = r"(?:[^\s\[\]]|\[[^\[\]]*\])"
+_BRACKET_ANY = r"(?:[^\[\]]|\[[^\[\]]*\])"
+_BRACKET_TEXT = rf"{_BRACKET_NONWS}(?:{_BRACKET_ANY}*?{_BRACKET_NONWS})??"
 #: The extras markers the volume scheme writes (title case; :func:`mangalist.naming.extras_marker`).
 EXTRAS_MARKER = r"(?:Extras?|Omake|Specials?|Side Stor(?:y|ies)|Bonus|Afterword)"
 _GROUP_TEXT = r"(?:[^\[\]]|\[[^\[\]]*\])+?"              # balanced brackets, one level deep
@@ -274,6 +282,13 @@ def _lex(source: str) -> Tuple[Any, ...]:
     return tuple(parse_seq(0))
 
 
+def _between(nodes: Tuple[Any, ...], idx: int, left: str, right: str) -> bool:
+    """Whether ``nodes[idx]`` sits immediately between literal ``left`` and ``right`` delimiters."""
+    return (idx > 0 and idx + 1 < len(nodes)
+            and isinstance(nodes[idx - 1], _Lit) and nodes[idx - 1].text.endswith(left)
+            and isinstance(nodes[idx + 1], _Lit) and nodes[idx + 1].text.startswith(right))
+
+
 class Template:
     """A compiled naming template: :meth:`render` builds a name, :meth:`parse` reads one back exactly."""
 
@@ -300,11 +315,17 @@ class Template:
 
     def _to_regex(self, nodes: Tuple[Any, ...]) -> str:
         parts: List[str] = []
-        for node in nodes:
+        for idx, node in enumerate(nodes):
             if isinstance(node, _Lit):
                 parts.append(re.escape(node.text))
             elif isinstance(node, _Tok):
-                parts.append(f"(?P<t{len(self._groups)}>{node.spec.pattern(node.width)})")
+                pat = node.spec.pattern(node.width)
+                if pat == _TEXT:
+                    if _between(nodes, idx, "(", ")"):
+                        pat = _PAREN_TEXT
+                    elif _between(nodes, idx, "[", "]"):
+                        pat = _BRACKET_TEXT
+                parts.append(f"(?P<t{len(self._groups)}>{pat})")
                 self._groups.append(node.spec)
             else:
                 parts.append(f"(?:{self._to_regex(node.children)})?")
@@ -390,7 +411,7 @@ def compile_template(template: Union[str, Template]) -> Template:
 # already encodes the romaji and alternate title and it is the closest to the chapter scheme"): "Vol. 001 [<group>]",
 # no series title; a range "Vol. 001-003", a season / part of the series "Season 2 - Vol. 001", extras the volume holds
 # "Vol. 001 + Extras [<group>]". mangalist.naming renders them (sanitising, length rule).
-MANGALIST_CHAPTER_SCHEME = "Ch. %CN4{-%CE4}{ Vol. %V3}{ (%CT)}{ [%G]}"
+MANGALIST_CHAPTER_SCHEME = "{%SQ - }Ch. %CN4{-%CE4}{ Vol. %V3}{ (%CT)}{ [%G]}"
 MANGALIST_VOLUME_SCHEME = "{%SQ - }Vol. %V3{-%VE3}{ + %EX}{ [%G]}"
 # The volume scheme until 2026-10-16: "<Series title> - Vol. 001 [<group>]" ("<Series title> Season 2 - Vol. 001").
 # Still read back exactly in every root (most of the library carries it until the owner's Rename); never written.

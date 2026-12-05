@@ -139,8 +139,18 @@ def test_a_bad_qualifier_raises(bad):
         volume_file_name(1, qualifier=bad)
 
 
-def test_chapters_carry_no_qualifier():
-    assert _t("Some Series Season 2 - Episode 3.cbz") == "Ch. 0003.00.cbz"
+def test_chapters_keep_qualifier_unless_folder_already_states_it():
+    assert _t("Some Series Season 2 - Episode 3.cbz") == "Season 2 - Ch. 0003.00.cbz"
+    assert _t("Some Series Season 2 - Ch. 001.cbz") == "Season 2 - Ch. 0001.00.cbz"
+    assert _t("Some Series - Part 2 - Ch. 001.cbz") == "Part 2 - Ch. 0001.00.cbz"
+    assert _t("Some Series Part 2 Ch 5 (Grp).cbz") == "Part 2 - Ch. 0005.00 [Grp].cbz"
+    assert _t("Some Series Season 2 - 0001 [Ch. 1 - Start [Grp]].cbz") == "Season 2 - Ch. 0001.00 (Start) [Grp].cbz"
+    # Folder title already says Season 2: left out (same rule as volumes).
+    assert _t("Some Series Season 2 - Episode 3.cbz", series="Some Series Season 2") == "Ch. 0003.00.cbz"
+    # Round-trips through Layer.SCHEME without changing again.
+    r = parse_name("Season 2 - Ch. 0003.00.cbz")
+    assert (r.layer, r.kind, r.qualifier, str(r.chapter)) == (Layer.SCHEME, Kind.CHAPTER, "Season 2", "3")
+    assert target_name(r, ext=".cbz", series_title="Some Series") == "Season 2 - Ch. 0003.00.cbz"
 
 
 # --- 3. a name cut off after a chapter word is left alone --------------------------------------------------------

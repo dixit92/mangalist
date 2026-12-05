@@ -73,7 +73,7 @@ from .parsing.template import (
 _log = logging.getLogger(__name__)
 
 CHAPTER_SCHEME = MANGALIST_CHAPTER_SCHEME
-"""``Ch. %CN4{-%CE4}{ Vol. %V3}{ (%CT)}{ [%G]}`` - the chapter scheme as a :mod:`mangalist.parsing.template`."""
+"""``{%SQ - }Ch. %CN4{-%CE4}{ Vol. %V3}{ (%CT)}{ [%G]}`` - the chapter scheme as a :mod:`mangalist.parsing.template`."""
 VOLUME_SCHEME = MANGALIST_VOLUME_SCHEME
 """``{%SQ - }Vol. %V3{-%VE3}{ + %EX}{ [%G]}`` - the volume scheme (no series title)."""
 TITLED_VOLUME_SCHEME = MANGALIST_TITLED_VOLUME_SCHEME
@@ -334,14 +334,19 @@ def _capped_group(group: Optional[str], limits: NameLimits) -> Tuple[Optional[st
 
 def chapter_name(chapter: Number, *, chapter_end: Optional[Number] = None, volume: Optional[Number] = None,
                  title: Optional[str] = None, group: Optional[str] = None, ext: str = ".cbz",
-                 folder: Optional[str] = None, limits: NameLimits = _DEFAULT_LIMITS) -> NameResult:
+                 folder: Optional[str] = None, limits: NameLimits = _DEFAULT_LIMITS,
+                 qualifier: Optional[str] = None, series_title: Optional[str] = None) -> NameResult:
     """:func:`chapter_file_name` with how it was made (what was shortened, whether it fits)."""
     start = _number(chapter, "chapter")
     end = _end(start, chapter_end, "chapter")
     vol = _number(volume, "volume") if volume is not None and str(volume).strip() != "" else None
+    qual = sanitize_qualifier(qualifier)
+    series = sanitize_series(series_title)
+    if qual is not None and series and _states(series, qual):
+        qual = None
     tpl = compile_template(CHAPTER_SCHEME)
     suffix = _ext(ext)
-    base = {"chapter": start, "chapter_end": end, "volume": vol}
+    base = {"qualifier": qual, "chapter": start, "chapter_end": end, "volume": vol}
     if restates_number(title, start, end):
         title = None
 
@@ -355,13 +360,15 @@ def chapter_name(chapter: Number, *, chapter_end: Optional[Number] = None, volum
 
 def chapter_file_name(chapter: Number, *, chapter_end: Optional[Number] = None, volume: Optional[Number] = None,
                       title: Optional[str] = None, group: Optional[str] = None, ext: str = ".cbz",
-                      folder: Optional[str] = None, limits: NameLimits = _DEFAULT_LIMITS) -> str:
+                      folder: Optional[str] = None, limits: NameLimits = _DEFAULT_LIMITS,
+                      qualifier: Optional[str] = None, series_title: Optional[str] = None) -> str:
     """The scheme name of a chapter archive: ``Ch. 0102.00 Vol. 012 (<title>) [<group>].cbz`` (each part after the
-    number only when given). ``chapter`` / ``chapter_end`` / ``volume``: Decimal, str or int (``"10.5"``); ``folder``:
-    the target folder's container path (``/data/<share>/...``), used for the Windows path length. Raises ValueError for
-    a missing or negative number or a range that ends before it starts."""
+    number only when given), with an optional leading season / part qualifier (``Season 2 - Ch. 0003.00.cbz``) unless
+    ``series_title`` already states it. ``chapter`` / ``chapter_end`` / ``volume``: Decimal, str or int (``"10.5"``);
+    ``folder``: the target folder's container path (``/data/<share>/...``), used for the Windows path length. Raises
+    ValueError for a missing or negative number, a range that ends before it starts, or an invalid qualifier."""
     return chapter_name(chapter, chapter_end=chapter_end, volume=volume, title=title, group=group, ext=ext,
-                        folder=folder, limits=limits).name
+                        folder=folder, limits=limits, qualifier=qualifier, series_title=series_title).name
 
 
 def _volume_parts(volume: Number, volume_end: Optional[Number], qualifier: Optional[str],
@@ -605,7 +612,7 @@ def target_name(parsed: Optional[ParsedName], *, ext: str, series_title: Optiona
                 return None
             if kept.group != parsed.group and parsed.layer is Layer.GENERIC:
                 parsed = _with_group(parsed, kept.group)
-            return _chapter_target(parsed, ext, volume_of, folder, limits)
+            return _chapter_target(parsed, ext, series_title, volume_of, folder, limits)
         if parsed.kind is Kind.VOLUME:
             if parsed.volume is None:
                 return None
@@ -631,7 +638,7 @@ def _with_group(parsed: ParsedName, group: Optional[str]) -> ParsedName:
     return replace(parsed, group=group)
 
 
-def _chapter_target(parsed: ParsedName, ext: str, volume_of, folder, limits) -> Optional[str]:
+def _chapter_target(parsed: ParsedName, ext: str, series_title: Optional[str], volume_of, folder, limits) -> Optional[str]:
     ch = parsed.chapter
     if ch is None or parsed.is_extra:
         return None
@@ -645,7 +652,8 @@ def _chapter_target(parsed: ParsedName, ext: str, volume_of, folder, limits) -> 
         if volume is not None and ch.is_range and _volume_of(volume_of, ch.end) != volume:
             volume = None
     return chapter_file_name(ch.start, chapter_end=ch.end if ch.is_range else None, volume=volume,
-                             title=parsed.title, group=parsed.group, ext=ext, folder=folder, limits=limits)
+                             title=parsed.title, group=parsed.group, ext=ext, folder=folder, limits=limits,
+                             qualifier=parsed.qualifier, series_title=series_title)
 
 
 def _volume_of(volume_of: Callable[[Decimal], Optional[Decimal]], chapter: Decimal) -> Optional[Decimal]:
