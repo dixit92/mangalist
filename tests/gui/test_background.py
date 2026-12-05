@@ -45,27 +45,10 @@ def test_errors_are_described_without_leaking_unexpected_messages(qapp):
 def test_an_abandoned_call_delivers_nothing_and_cleans_up(qapp):
     release = threading.Event()
     got = []
-    call = start_call(lambda: release.wait(10) or "late", got.append, got.append, lambda: got.append("finished"))
+    call = start_call(lambda: release.wait(10) or "late", got.append, got.append)
     call.abandon()
     release.set()
     wait_until(qapp, lambda: call not in _ACTIVE)
-    qapp.processEvents()
-    assert got == [] and call.abandoned
-
-
-def test_an_abandoned_process_call_does_not_run_on_finished(qapp):
-    from concurrent.futures import Future
-
-    from mangalist.gui.background import ProcessCall
-
-    fut = Future()
-    assert fut.set_running_or_notify_cancel()
-    got = []
-    call = ProcessCall(fut, got.append, got.append, lambda: got.append("finished"))
-    call.abandon()
-    fut.set_result("late")
-    wait_until(qapp, lambda: call not in _ACTIVE)
-    qapp.processEvents()
     assert got == [] and call.abandoned
 
 

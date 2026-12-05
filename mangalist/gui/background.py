@@ -62,7 +62,6 @@ class BackgroundCall(QThread):
         super().__init__()
         self._fn = fn
         self.abandoned = False
-        self._caller_finished: Optional[Callable[[], None]] = None
         _ACTIVE.add(self)
         self.finished.connect(self._cleanup)
 
@@ -77,15 +76,9 @@ class BackgroundCall(QThread):
         self.succeeded.emit(result)
 
     def abandon(self) -> None:
-        """Drop the result and any caller finish slot; internal cleanup still runs when the thread ends."""
+        """Drop the result: whoever started the call no longer listens."""
         self.abandoned = True
         _disconnect_all(self, (self.succeeded, self.failed))
-        caller_finished, self._caller_finished = self._caller_finished, None
-        if caller_finished is not None:
-            try:
-                self.finished.disconnect(caller_finished)
-            except (RuntimeError, TypeError):
-                pass
 
     def _cleanup(self) -> None:
         _ACTIVE.discard(self)
@@ -104,7 +97,6 @@ def start_call(fn: Callable[[], Any], on_done: Optional[Callable[[Any], None]] =
     if on_error is not None:
         call.failed.connect(on_error)
     if on_finished is not None:
-        call._caller_finished = on_finished
         call.finished.connect(on_finished)
     call.start()
     return call
@@ -154,7 +146,7 @@ class ProcessCall(QObject):
     def abandon(self) -> None:
         """Drop the result (the subprocess finishes its job; :func:`mangalist.process_pool.shutdown` stops it)."""
         self.abandoned = True
-        _disconnect_all(self, (self.succeeded, self.failed, self.finished))
+        _disconnect_all(self, (self.succeeded, self.failed))
         self._future.cancel()
 
     def wait(self, _msecs: int = 0) -> bool:
