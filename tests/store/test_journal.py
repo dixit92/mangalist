@@ -328,3 +328,113 @@ def test_nothing_is_ever_deleted(journal, lib):
     after = _tree(lib)
     assert {k: v for k, v in after.items() if k != "x/y.cbz"} == before
     assert after["x/y.cbz"] == b"someone else's"
+
+
+def test_list_plans_uses_one_connection_and_supports_bounded_queries(db, journal):
+    """Reading many plans uses a single connection, and recent/filtered queries bound SQL with LIMIT / ORDER BY."""
+    now = "2026-12-04T00:00:00+00:00"
+    with db.connect() as con:
+        for i in range(1, 51):
+            reason = "renamer" if i % 2 == 0 else "arrivals"
+            status = "applied" if i % 5 != 0 else "undone"
+            cur = con.execute(
+                "INSERT INTO journal_plans (created_at, updated_at, reason, root_path, status, note, host, pid) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (f"2026-12-04T00:00:{i:02d}+00:00", now, reason, None, status, f"note {i}", "h", 1),
+            )
+            pid = int(cur.lastrowid)
+            con.execute(
+                "INSERT INTO journal_steps (plan_id, seq, op, src, dst, is_dir, state, updated_at) "
+                "VALUES (?, 0, 'move', ?, ?, 0, 'done', ?)",
+                (pid, f"/lib/a{i}.cbz", f"/lib/b{i}.cbz", now),
+            )
+
+    connects = 0
+    real_connect = db.connect
+
+    def counting_connect(*a, **kw):
+        nonlocal connects
+        connects += 1
+        return real_connect(*a, **kw)
+
+    db.connect = counting_connect
+    try:
+        all_plans = journal.list_plans()
+        assert len(all_plans) == 50
+        assert connects == 1
+        assert all(len(p.steps) == 1 for p in all_plans)
+
+        connects = 0
+        recent = journal.recent_plans(reason="renamer", limit=5)
+        assert connects == 1
+        assert len(recent) == 5
+        assert [p.id for p in recent] == [50, 48, 46, 44, 42]
+        assert all(p.reason == "renamer" and len(p.steps) == 1 for p in recent)
+
+        connects = 0
+        undone = journal.list_plans(status=["undone"], limit=3, newest_first=True)
+        assert connects == 1
+        assert [p.id for p in undone] == [50, 45, 40]
+        assert journal.list_plans(limit=0) == []
+    finally:
+        db.connect = real_connect
+
+
+def test_move_follower_reads_only_done_moves_in_bounded_sql(db, journal, monkeypatch):
+    """MoveFollower avoids full list_plans() hydration and seeks by plan_id for recent lookups."""
+    now = "2026-12-04T00:00:00+00:00"
+    with db.connect() as con:
+        for i in range(1, 21):
+            cur = con.execute(
+                "INSERT INTO journal_plans (created_at, updated_at, reason, status) VALUES (?,?,?, 'applied')",
+                (f"2026-12-04T00:00:{i:02d}+00:00", now, "arrivals" if i < 18 else "renamer"),
+            )
+            pid = int(cur.lastrowid)
+            if i == 5:
+                con.execute("INSERT INTO journal_steps (plan_id, seq, op, src, dst, is_dir, state, updated_at) "
+                            "VALUES (?, 0, 'move', '/lib/S/old.cbz', '/lib/S/mid.cbz', 0, 'done', ?)", (pid, now))
+            elif i == 19:
+                con.execute("INSERT INTO journal_steps (plan_id, seq, op, src, dst, is_dir, state, updated_at) "
+                            "VALUES (?, 0, 'move', '/lib/S/mid.cbz', '/lib/S/new.cbz', 0, 'done', ?)", (pid, now))
+            elif i == 20:
+                con.execute("INSERT INTO journal_steps (plan_id, seq, op, src, dst, is_dir, state, updated_at) "
+                            "VALUES (?, 0, 'hold', '/lib/S/new.cbz', '/hold/S/new.cbz', 0, 'done', ?)", (pid, now))
+            else:
+                con.execute("INSERT INTO journal_steps (plan_id, seq, op, src, dst, is_dir, state, updated_at) "
+                            "VALUES (?, 0, 'link', ?, ?, 0, 'done', ?)", (pid, f"/dl/{i}.cbz", f"/lib/{i}.cbz", now))
+
+    monkeypatch.setattr(journal, "list_plans", lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not call list_plans")))
+    follower = journal_mod.MoveFollower(journal)
+    assert follower.current_path("/lib/S/mid.cbz", after_plan=18) == "/lib/S/new.cbz"
+    assert follower.held("/lib/S/mid.cbz", after_plan=18) is True
+    # Stepping backwards to an earlier after_plan still loads earlier moves cleanly without duplicates.
+    assert follower.current_path("/lib/S/old.cbz", after_plan=1) == "/lib/S/new.cbz"
+    assert follower.last_plan_before("2026-12-04T00:00:10+00:00") == 9
+
+
+def test_apply_caches_roots_and_series_across_many_file_moves(db, journal, library, monkeypatch):
+    """Applying a multi-file plan reads roots once instead of twice per step."""
+    from mangalist.scanner import record_library_scan, scan_library
+
+    for i in range(1, 11):
+        make_archive(library / "Series A" / f"ch{i:02d}.cbz", 10 + i)
+    root = db.add_root(str(library))
+    record_library_scan(db, scan_library(db.list_roots()))
+
+    moves = [(library / "Series A" / f"ch{i:02d}.cbz", library / "Series A" / f"Series A c{i:03d}.cbz")
+             for i in range(1, 11)]
+    plan = journal.plan("enforcement", moves, root_path=library)
+
+    root_reads = 0
+    real_list_roots = db.list_roots
+
+    def spy_list_roots():
+        nonlocal root_reads
+        root_reads += 1
+        return real_list_roots()
+
+    monkeypatch.setattr(db, "list_roots", spy_list_roots)
+    assert journal.apply(plan.id).status == "applied"
+    assert root_reads == 1
+    assert len(db.list_archives(root.id, status="present")) == 10
+    assert db.archive_at(root.id, "Series A/Series A c010.cbz") is not None
