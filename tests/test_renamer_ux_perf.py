@@ -53,19 +53,21 @@ def library(tmp_path):
 
 def test_title_cut_is_false_when_title_is_only_sanitised(tmp_path):
     # Forbidden Windows/SMB chars are replaced/dropped by sanitize_title; the title was NOT shortened for length.
+    # Use virtual paths (plan_files hooks) so the test also runs on Windows, where ':', '*', '?', '"' are illegal.
     cases = [
         "0001 [Ch. 0001 - Part 1: Start? [Group A]].cbz",
         "0002 [Ch. 0002 - What* \"Now\" (Again) [Group A]].cbz",
         "0003 [Ch. 0003 - Chapter 3 [Group A]].cbz",                # restates chapter number -> dropped, not cut
         "0004 [Ch. 0004 - A   B [Team: One]].cbz",                  # whitespace collapsed + sanitised group
     ]
-    files = []
-    for name in cases:
-        p = tmp_path / name
-        p.write_bytes(b"x" * 10)
-        files.append((str(p), parse_name(name)))
+    files = [(str(tmp_path / name), parse_name(name)) for name in cases]
     namer = DefaultNamer()
-    plans = {p.name: p for p in plan_files(files, namer=namer, series_title="Series X", limits=namer.limits(None))}
+    plans = {
+        p.name: p for p in plan_files(
+            files, namer=namer, series_title="Series X", limits=namer.limits(None),
+            exists=lambda _p: True, islink=lambda _p: False, listdir=lambda _d: list(cases),
+        )
+    }
 
     assert plans[cases[0]].status == RENAME
     assert plans[cases[0]].target == "Ch. 0001.00 (Part 1 - Start) [Group A].cbz"
@@ -91,12 +93,16 @@ def test_title_cut_and_group_cut_still_fire_when_actually_truncated(tmp_path):
     long_group = "Team: " + ("ExtremelyLongGroupName" * 3)
     f1 = fmd2(1, "0001", long_title, "G")
     f2 = fmd2(2, "0002", "Short", long_group)
-    for n in (f1, f2):
-        (tmp_path / n).write_bytes(b"x" * 10)
-    files = [(str(tmp_path / n), parse_name(n)) for n in (f1, f2)]
+    names = [f1, f2]
+    files = [(str(tmp_path / n), parse_name(n)) for n in names]
     namer = DefaultNamer()
     limits = NameLimits(max_name_bytes=100, group_cap=20)
-    plans = {p.name: p for p in plan_files(files, namer=namer, series_title="Series X", limits=limits)}
+    plans = {
+        p.name: p for p in plan_files(
+            files, namer=namer, series_title="Series X", limits=limits,
+            exists=lambda _p: True, islink=lambda _p: False, listdir=lambda _d: list(names),
+        )
+    }
 
     assert plans[f1].status == RENAME and plans[f1].title_cut and not plans[f1].group_cut
     assert plans[f2].status == RENAME and plans[f2].group_cut and not plans[f2].title_cut
