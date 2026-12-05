@@ -64,6 +64,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import stat
 import time
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
@@ -570,6 +571,53 @@ _TITLE_SWAP = {"(": "[", ")": "]"}
 _GROUP_SWAP = {"[": "(", "]": ")"}
 
 
+def _cut_title(parsed: Any, target: str) -> bool:
+    """True only when the chapter title was actually shortened/dropped for length, not merely sanitised
+    (e.g. ``:`` -> ``-``, ``?`` removed, whitespace collapsed) or dropped because it restates the chapter number."""
+    if _is_volume(parsed):
+        return False
+    title = getattr(parsed, "title", None)
+    if not title or not str(title).strip():
+        return False
+    raw = str(title).strip()
+    swapped = "".join(_TITLE_SWAP.get(c, c) for c in raw)
+    if raw in target or swapped in target:
+        return False
+    try:
+        from .naming import restates_number, sanitize_title
+    except ImportError:
+        return True
+    ch = getattr(parsed, "chapter", None)
+    if ch is not None:
+        start = getattr(ch, "start", None)
+        end = getattr(ch, "end", None) if getattr(ch, "is_range", False) else None
+        if start is not None and restates_number(raw, start, end):
+            return False
+    cleaned = sanitize_title(raw)
+    if cleaned is None:
+        return False
+    return cleaned not in target
+
+
+def _cut_group(parsed: Any, target: str) -> bool:
+    """True only when the group name was shortened/dropped for length, not merely sanitised or dropped as a placeholder."""
+    group = getattr(parsed, "group", None)
+    if not group or not str(group).strip():
+        return False
+    raw = str(group).strip()
+    swapped = "".join(_GROUP_SWAP.get(c, c) for c in raw)
+    if raw in target or swapped in target:
+        return False
+    try:
+        from .naming import sanitize_group
+    except ImportError:
+        return True
+    cleaned = sanitize_group(raw)
+    if cleaned is None:
+        return False
+    return cleaned not in target
+
+
 def _unkept_reason(namer: Namer, parsed: Any) -> Optional[str]:
     """Why the namer left *parsed* alone because its scheme name would lose part of its name (a group, an extras
     marker, an edition ...; :func:`mangalist.naming.unkept_reason`), or None (optional on a namer)."""
@@ -629,7 +677,8 @@ def plan_files(files: Sequence[Tuple[str, Any]], *, namer: Namer, series_title: 
                volume_of: Optional[Callable[[Decimal], Optional[Decimal]]] = None, limits: Any = None,
                listdir: Callable[[str], Iterable[str]] = os.listdir,
                exists: Callable[[str], bool] = os.path.lexists, legacy_title: Optional[str] = None,
-               skip_prefixes: Sequence[str] = ()) -> List[FilePlan]:
+               skip_prefixes: Sequence[str] = (),
+               islink: Optional[Callable[[str], bool]] = None) -> List[FilePlan]:
     """What the scheme makes of each ``(absolute path, ParsedName)``: see the module docstring. Collisions are found per
     folder, comparing names case-insensitively, against the other files of the series AND everything else in the
     folder (a file that is not part of the series is never displaced).
@@ -640,17 +689,60 @@ def plan_files(files: Sequence[Tuple[str, Any]], *, namer: Namer, series_title: 
     title changed waited before (lane A, 2026-10-15) and still waits. Any other rename whose target differs from the
     target that title gives is marked :attr:`FilePlan.title_held` (no file name but a volume's uses the title today,
     so this is a guard for namers that do)."""
+    use_scandir = exists is os.path.lexists and listdir is os.listdir and islink is None
+    folder_entries: Dict[str, Optional[Dict[str, Any]]] = {}
+    folder_names_cache: Dict[str, List[str]] = {}
+    if use_scandir and files:
+        for raw_path, _parsed in files:
+            folder = os.path.dirname(os.path.normpath(str(raw_path)))
+            fkey = os.path.normcase(folder)
+            if fkey in folder_entries:
+                continue
+            try:
+                with os.scandir(folder) as it:
+                    entries = {e.name: e for e in it}
+                folder_entries[fkey] = entries
+                folder_names_cache[fkey] = list(entries)
+            except OSError:
+                folder_entries[fkey] = None
+                folder_names_cache[fkey] = []
+    check_islink = islink if islink is not None else os.path.islink
+
     first: List[FilePlan] = []
     for path, parsed in files:
         path = os.path.normpath(str(path))
         name = os.path.basename(path)
         layer = _layer(parsed)
-        if not exists(path):
-            first.append(FilePlan(path, None, LEFT_ALONE, layer, "the file is gone since the last scan"))
-            continue
-        if os.path.islink(path):
-            first.append(FilePlan(path, None, LEFT_ALONE, layer, "a link to another file (left as it is)"))
-            continue
+        if use_scandir:
+            dir_map = folder_entries.get(os.path.normcase(os.path.dirname(path)))
+            if dir_map is None:
+                first.append(FilePlan(path, None, LEFT_ALONE, layer, "the file is gone since the last scan"))
+                continue
+            entry = dir_map.get(name)
+            if entry is not None:
+                try:
+                    sym = entry.is_symlink()
+                except OSError:
+                    sym = False
+                if sym:
+                    first.append(FilePlan(path, None, LEFT_ALONE, layer, "a link to another file (left as it is)"))
+                    continue
+            else:
+                try:
+                    st = os.lstat(path)
+                except OSError:
+                    first.append(FilePlan(path, None, LEFT_ALONE, layer, "the file is gone since the last scan"))
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    first.append(FilePlan(path, None, LEFT_ALONE, layer, "a link to another file (left as it is)"))
+                    continue
+        else:
+            if not exists(path):
+                first.append(FilePlan(path, None, LEFT_ALONE, layer, "the file is gone since the last scan"))
+                continue
+            if check_islink(path):
+                first.append(FilePlan(path, None, LEFT_ALONE, layer, "a link to another file (left as it is)"))
+                continue
         matched_prefix = matching_skip_prefix(name, skip_prefixes)
         if matched_prefix is not None:
             first.append(FilePlan(path, None, EXCLUDED, layer, f"starts with {matched_prefix!r}"))
@@ -688,8 +780,7 @@ def plan_files(files: Sequence[Tuple[str, Any]], *, namer: Namer, series_title: 
             first.append(FilePlan(path, None, LEFT_ALONE, layer, f"{problem} ({target!r})"))
             continue
         title = getattr(parsed, "title", None)
-        flags = dict(title_cut=_cut(title, target, _TITLE_SWAP), group_cut=_cut(getattr(parsed, "group", None),
-                                                                                target, _GROUP_SWAP),
+        flags = dict(title_cut=_cut_title(parsed, target), group_cut=_cut_group(parsed, target),
                      unit_words=bool(title and _UNIT_WORDS.search(title)))
         status = UNCHANGED if target == name else RENAME
         if status == RENAME and _is_volume(parsed):
@@ -704,7 +795,8 @@ def plan_files(files: Sequence[Tuple[str, Any]], *, namer: Namer, series_title: 
                 before = None
             flags["title_held"] = before != target and (before == name or not _has_new_title(name, series_title))
         first.append(FilePlan(path, target, status, layer, "", **flags))
-    return _collisions(first, listdir)
+    effective_listdir = (lambda folder: folder_names_cache.get(os.path.normcase(folder), ())) if use_scandir else listdir
+    return _collisions(first, effective_listdir)
 
 
 def _collisions(plans: List[FilePlan], listdir: Callable[[str], Iterable[str]]) -> List[FilePlan]:
@@ -1159,6 +1251,7 @@ class Renamer:
         self._request_scans = request_scans
         self.batch_size = max(1, int(batch_size))
         self._manual: Dict[str, FileUnits] = {}         # path -> what the owner says it holds (this session)
+        self._deleted: Set[str] = set()                 # paths deleted from the window before the rescan removes their units
         self._english: Optional[Dict[str, Any]] = None  # the official English titles cache (read once per dry run)
 
     def set_file_units(self, path: str, units: Optional[FileUnits]) -> None:
@@ -1172,6 +1265,12 @@ class Renamer:
 
     def file_units(self, path: str) -> Optional[FileUnits]:
         return self._manual.get(os.path.normpath(str(path)))
+
+    def note_deleted(self, path: str) -> None:
+        """Record that *path* was deleted during this session so incremental previews omit it before the rescan."""
+        key = os.path.normpath(str(path))
+        self._deleted.add(key)
+        self._manual.pop(key, None)
 
     # --- small helpers --------------------------------------------------------------------------------------------
 
@@ -1251,7 +1350,7 @@ class Renamer:
         title, _alts, ids = self._record(root, series)
         return SeriesRef.of(title, ids) if title else None
 
-    def series_titles(self, root, series):
+    def series_titles(self, root, series, *, _record: Optional[Tuple[Optional[str], Tuple[str, ...], Dict[str, Any]]] = None):
         """The :class:`~mangalist.folder_scheme.SeriesTitles` of a series (its romaji and English titles), or None
         when it has no record title yet. The English title is the cached official one (AniList's, owner answer 76),
         else the folder's, else MangaDex's only English title (:func:`mangalist.folder_scheme.titles_for`)."""
@@ -1259,7 +1358,7 @@ class Renamer:
         from .folder_scheme import titles_for
 
         rel = series.rel_path or ""
-        romaji, alts, ids = self._record(root, series)
+        romaji, alts, ids = self._record(root, series) if _record is None else _record
         if romaji is None:
             return None
         ref = SeriesRef.of(romaji, ids)
@@ -1267,10 +1366,12 @@ class Renamer:
         return titles_for(rel.rsplit("/", 1)[-1], romaji, alts, top_level="/" not in rel,
                           official=getattr(entry, "english", None), english=getattr(entry, "mangadex_english", None))
 
-    def scheme_folder_name(self, root, series, fits=None, max_chars: Optional[int] = None) -> Optional[str]:
+    def scheme_folder_name(self, root, series, fits=None, max_chars: Optional[int] = None, *,
+                           _record: Optional[Tuple[Optional[str], Tuple[str, ...], Dict[str, Any]]] = None
+                           ) -> Optional[str]:
         """The scheme's name ``<romaji> [<English>]`` for the series' folder (None: no record title); *max_chars*: the
         room the path limit leaves for the name (:func:`mangalist.folder_scheme.name_room`, answer 85)."""
-        titles = self.series_titles(root, series)
+        titles = self.series_titles(root, series, _record=_record)
         return titles.name(fits, max_chars) if titles is not None else None
 
     def english_refs(self, root_ids: Optional[Sequence[int]] = None, series_ids: Optional[Sequence[int]] = None
@@ -1306,26 +1407,29 @@ class Renamer:
         self._english = None
         return report
 
-    def series_title(self, root, series) -> str:
+    def series_title(self, root, series, *,
+                     _record: Optional[Tuple[Optional[str], Tuple[str, ...], Dict[str, Any]]] = None) -> str:
         """The series' title (owner, 2026-10-15, answer 12): the folder scheme's ``<romaji> [<English>]``, else - no
         record title - the folder's name. Volume names no longer carry it (2026-10-16); it keeps a season / part the
         title already says out of a volume's name, and it is what the old volume names are compared with."""
         folder = os.path.join(root.path, *series.rel_path.split("/")) if series.rel_path else root.path
         try:
-            name = self.scheme_folder_name(root, series)
+            name = self.scheme_folder_name(root, series, _record=_record)
         except Exception:  # noqa: BLE001 - the folder's name
             _log.debug("Renamer: no scheme title for %s", series.rel_path, exc_info=True)
             name = None
         return name or os.path.basename(folder)
 
-    def legacy_title(self, root, series) -> str:
+    def legacy_title(self, root, series, *,
+                     _record: Optional[Tuple[Optional[str], Tuple[str, ...], Dict[str, Any]]] = None) -> str:
         """The series title volume names used before the folder scheme (2026.10.35): the record's title, else the
         folder's name (see :func:`plan_files`: what the automatic pass would have renamed before)."""
         folder = os.path.join(root.path, *series.rel_path.split("/")) if series.rel_path else root.path
-        romaji, _alts = self._record_titles(root, series)
+        romaji = self._record_titles(root, series)[0] if _record is None else _record[0]
         return romaji or os.path.basename(folder)
 
-    def longest_file(self, root, series, plans: Sequence[FilePlan]) -> str:
+    def longest_file(self, root, series, plans: Sequence[FilePlan], *,
+                     subfiles: Optional[Sequence[str]] = None) -> str:
         """The longest path of a file below the series folder, relative to it, under the name the scheme gives it
         (*plans*: a planned rename's target, else the file's name) - with the files of its subseries folders under
         their names now (answer 85: the folder name's room, :func:`mangalist.folder_scheme.name_room`)."""
@@ -1337,18 +1441,24 @@ class Renamer:
             paths.append(name if sub in (".", "") else f"{sub.replace(os.sep, '/')}/{name}")
         rel = series.rel_path or ""
         if rel and "/" not in rel:
-            try:
-                with self.db.connect() as con:
-                    for r in con.execute("SELECT s.rel_path AS sub, u.rel_path AS file FROM units u JOIN series s"
-                                         " ON s.id = u.series_id WHERE s.root_id = ? AND substr(s.rel_path, 1, ?) = ?",
-                                         (root.id, len(rel) + 1, rel + "/")):
-                        paths.append(f"{r['sub'][len(rel) + 1:]}/{r['file']}")
-            except Exception:  # noqa: BLE001 - the series' own files only
-                _log.debug("Renamer: no subseries files for %s", rel, exc_info=True)
+            if subfiles is not None:
+                paths.extend(subfiles)
+            else:
+                try:
+                    with self.db.connect() as con:
+                        for r in con.execute("SELECT s.rel_path AS sub, u.rel_path AS file FROM units u JOIN series s"
+                                             " ON s.id = u.series_id WHERE s.root_id = ? AND substr(s.rel_path, 1, ?) = ?",
+                                             (root.id, len(rel) + 1, rel + "/")):
+                            paths.append(f"{r['sub'][len(rel) + 1:]}/{r['file']}")
+                except Exception:  # noqa: BLE001 - the series' own files only
+                    _log.debug("Renamer: no subseries files for %s", rel, exc_info=True)
         return max(paths, key=len, default="")
 
     def _plan_folder(self, root, series, preview: SeriesPreview, names_of: Callable[[str], Set[str]],
-                     server: Optional[str]) -> None:
+                     server: Optional[str], *, prefixes: Optional[Sequence[str]] = None,
+                     excluded: Optional[Callable[[str], bool]] = None,
+                     _record: Optional[Tuple[Optional[str], Tuple[str, ...], Dict[str, Any]]] = None,
+                     subfiles: Optional[Sequence[str]] = None) -> None:
         """The series folder's status in *preview* (top-level series only; after its files are planned: the folder's
         name has the room the path of its longest file leaves, answer 85)."""
         from .folder_scheme import name_room, windows_fits
@@ -1357,16 +1467,18 @@ class Renamer:
         if not rel or "/" in rel:
             return
         try:
-            room = name_room(root.path, self.longest_file(root, series, preview.files))
-            target = self.scheme_folder_name(root, series, windows_fits(root.path, server), room)
+            room = name_room(root.path, self.longest_file(root, series, preview.files, subfiles=subfiles))
+            target = self.scheme_folder_name(root, series, windows_fits(root.path, server), room, _record=_record)
         except Exception:  # noqa: BLE001 - one odd title must not stop the preview
             _log.warning("Renamer: naming the folder of %s failed; left alone", rel, exc_info=True)
             preview.folder_status, preview.folder_reason = LEFT_ALONE, "naming the folder failed"
             return
         preview.folder_target = target
-        preview.folder_status, preview.folder_reason = plan_folder(rel, target, names=names_of(root.path),
-                                                                   excluded=_root_excludes(root),
-                                                                   skip_prefixes=skip_prefixes(self.db))
+        preview.folder_status, preview.folder_reason = plan_folder(
+            rel, target, names=names_of(root.path),
+            excluded=_root_excludes(root) if excluded is None else excluded,
+            skip_prefixes=skip_prefixes(self.db) if prefixes is None else prefixes,
+        )
 
     def _volume_of(self, series_id: Optional[int]):
         if series_id is None:
@@ -1401,14 +1513,66 @@ class Renamer:
 
     # --- previews -------------------------------------------------------------------------------------------------
 
-    def files_of(self, root, series) -> List[Tuple[str, Any]]:
+    def _batch_units_and_subfiles(self, root_ids: Sequence[int]
+                                  ) -> Tuple[Optional[Dict[int, List[Tuple[str, Optional[int]]]]],
+                                             Optional[Dict[Tuple[int, str], List[str]]]]:
+        """Load every present archive unit and subseries file path for *root_ids* in one SQLite query."""
+        ids = sorted({int(r) for r in root_ids if r is not None})
+        if not ids:
+            return {}, {}
+        units_by_series: Dict[int, List[Tuple[str, Optional[int]]]] = defaultdict(list)
+        subfiles_by_parent: Dict[Tuple[int, str], List[str]] = defaultdict(list)
+        try:
+            placeholders = ",".join("?" * len(ids))
+            with self.db.connect() as con:
+                rows = con.execute(
+                    f"SELECT u.series_id, u.rel_path, u.file_size, s.root_id, s.rel_path AS series_rel"
+                    f" FROM units u JOIN series s ON s.id = u.series_id"
+                    f" WHERE s.root_id IN ({placeholders}) AND s.status = 'present'"
+                    f" ORDER BY u.series_id, u.rel_path, u.seq",
+                    ids,
+                )
+                for r in rows:
+                    sid = r["series_id"]
+                    u_rel = r["rel_path"]
+                    units_by_series[sid].append((u_rel, r["file_size"]))
+                    s_rel = r["series_rel"] or ""
+                    if "/" in s_rel:
+                        top, _, sub = s_rel.partition("/")
+                        subfiles_by_parent[(r["root_id"], top)].append(f"{sub}/{u_rel}")
+        except Exception:  # noqa: BLE001 - fall back to per-series DB reads
+            _log.debug("Renamer: batch unit load failed; falling back to per-series reads", exc_info=True)
+            return None, None
+        return units_by_series, subfiles_by_parent
+
+    def files_of(self, root, series, *, units: Optional[Sequence[Any]] = None) -> List[Tuple[str, Any]]:
         """``(absolute path, ParsedName)`` of the series' own archives as the last scan recorded them, parsed again
-        from their names (the root's scheme and the series' "volumes or chapters?" answer)."""
+        from their names (the root's scheme and the series' "volumes or chapters?" answer). Uses stored DB file sizes
+        instead of per-file ``os.path.getsize`` disk stats."""
         from .parsing import parse_name, with_series_head
 
         folder = os.path.join(root.path, *series.rel_path.split("/"))
         ctx = _parse_context(os.path.basename(folder), series.kind_hint, getattr(root, "naming_scheme", None))
-        rels = sorted({u.rel_path for u in self.db.list_units(series.id)}, key=lambda r: (r.casefold(), r))
+        unit_rows = self.db.list_units(series.id) if units is None else units
+        sizes: Dict[str, int] = {}
+        for u in unit_rows:
+            if isinstance(u, tuple):
+                rel, fs = u[0], u[1]
+            else:
+                rel, fs = u.rel_path, getattr(u, "file_size", None)
+            if rel not in sizes:
+                sizes[rel] = int(fs) if fs is not None and fs >= 0 else 0
+            elif sizes[rel] == 0 and fs is not None and fs > 0:
+                sizes[rel] = int(fs)
+        rels = sorted(sizes, key=lambda r: (r.casefold(), r))
+        if self._deleted:
+            kept: List[str] = []
+            for rel in rels:
+                path = os.path.join(folder, *rel.split("/"))
+                if os.path.normpath(path) in self._deleted and not os.path.lexists(path):
+                    continue
+                kept.append(rel)
+            rels = kept
         by_folder: Dict[str, List[str]] = defaultdict(list)     # the series head of each folder, as the scan reads it
         for rel in rels:
             by_folder[rel.rpartition("/")[0]].append(rel.rpartition("/")[2])
@@ -1416,21 +1580,23 @@ class Renamer:
         out = []
         for rel in rels:
             path = os.path.join(folder, *rel.split("/"))
-            try:
-                size = os.path.getsize(path)
-            except OSError:
-                size = 0
+            size = sizes[rel]
             parsed = parse_name(os.path.basename(path), heads[rel.rpartition("/")[0]], file_size=size)
-            units = self._manual.get(os.path.normpath(path))
-            if units is not None:
-                parsed = with_units(parsed, units, os.path.basename(path))
+            manual_units = self._manual.get(os.path.normpath(path))
+            if manual_units is not None:
+                parsed = with_units(parsed, manual_units, os.path.basename(path))
             out.append((path, parsed))
         return out
 
     def _preview(self, root, series, files: Sequence[Tuple[str, Any]], limits: Any,
-                 names_of: Optional[Callable[[str], Set[str]]] = None) -> SeriesPreview:
+                 names_of: Optional[Callable[[str], Set[str]]] = None, *,
+                 prefixes: Optional[Sequence[str]] = None,
+                 excluded: Optional[Callable[[str], bool]] = None,
+                 subfiles: Optional[Sequence[str]] = None,
+                 check_disk: bool = True) -> SeriesPreview:
         folder = os.path.join(root.path, *series.rel_path.split("/")) if series.rel_path else root.path
-        title = self.series_title(root, series)
+        record = self._record(root, series)
+        title = self.series_title(root, series, _record=record)
         preview = SeriesPreview(series_id=series.id, root_id=root.id, root_path=root.path, folder=folder,
                                 title=os.path.basename(folder), series_title=title)
         try:
@@ -1438,14 +1604,22 @@ class Renamer:
         except Exception:  # noqa: BLE001 - not known
             preview.analysed = None
         server = getattr(limits, "windows_server", None) if limits is not None else None
+        active_prefixes = skip_prefixes(self.db) if prefixes is None else tuple(prefixes)
         if not files:
-            self._plan_folder(root, series, preview, names_of or _listing_cache(), server)
+            self._plan_folder(root, series, preview, names_of or _listing_cache(), server,
+                              prefixes=active_prefixes, excluded=excluded, _record=record, subfiles=subfiles)
             preview.error = "no files recorded for this series (rescan first)"
             return preview
+        disk_kw: Dict[str, Any] = {} if check_disk else {
+            "exists": lambda _p: True,
+            "islink": lambda _p: False,
+            "listdir": lambda _d: (),
+        }
         preview.files = plan_files(files, namer=self.namer, series_title=title, volume_of=self._volume_of(series.id),
-                                   limits=limits, legacy_title=self.legacy_title(root, series),
-                                   skip_prefixes=skip_prefixes(self.db))
-        self._plan_folder(root, series, preview, names_of or _listing_cache(), server)
+                                   limits=limits, legacy_title=self.legacy_title(root, series, _record=record),
+                                   skip_prefixes=active_prefixes, **disk_kw)
+        self._plan_folder(root, series, preview, names_of or _listing_cache(), server,
+                          prefixes=active_prefixes, excluded=excluded, _record=record, subfiles=subfiles)
         if self._manual:
             preview.files = [replace(f, reason=f.reason or MANUAL_REASON)
                              if f.status in (RENAME, UNCHANGED) and os.path.normpath(f.path) in self._manual else f
@@ -1461,9 +1635,48 @@ class Renamer:
         if root is None:
             raise LookupError(f"the library of series {series_id} is no longer configured")
         self._english = None                            # official English titles found since the last look
-        preview = self._preview(root, series, self.files_of(root, series), self.limits())
+        preview = self._preview(root, series, self.files_of(root, series), self.limits(),
+                                prefixes=skip_prefixes(self.db))
         self._log_preview([preview], f"series {preview.title!r}")
         return preview
+
+    def repreview_series(self, series_id: int, *, root_id: Optional[int] = None) -> SeriesPreview:
+        """Incremental re-preview of ONE series (reuses cached official English titles; avoids a full-library dry run)."""
+        series = self.series_by_id(series_id)
+        if series is None:
+            raise LookupError(f"no series {series_id} in the library database")
+        rid = series.root_id if root_id is None else root_id
+        root = self.db.get_root(rid)
+        if root is None:
+            raise LookupError(f"the library of series {series_id} is no longer configured")
+        preview = self._preview(root, series, self.files_of(root, series), self.limits(),
+                                prefixes=skip_prefixes(self.db))
+        self._log_preview([preview], f"series {preview.title!r}")
+        return preview
+
+    def patch_dry_run(self, dry: DryRun, updated: SeriesPreview) -> bool:
+        """Replace one :class:`SeriesPreview` inside *dry* in-place, then recompute folder collisions and warnings."""
+        replaced = False
+        for rdr in dry.roots:
+            for idx, existing in enumerate(rdr.series):
+                same_id = (updated.series_id is not None and existing.series_id == updated.series_id)
+                same_folder = existing.folder == updated.folder
+                if same_id or same_folder:
+                    rdr.series[idx] = updated
+                    replaced = True
+                    break
+            if replaced:
+                break
+        if not replaced:
+            return False
+        for s in dry.series:
+            if s.folder_status == COLLISION and "series folders would be named" in (s.folder_reason or ""):
+                s.folder_status = RENAME
+                s.folder_reason = ""
+        mark_folder_collisions(dry.series)
+        stopped = [w for w in dry.warnings if w == "stopped before every series was looked at"]
+        dry.warnings = stopped + self._warnings(dry)
+        return True
 
     def dry_run(self, root_ids: Optional[Sequence[int]] = None, series_ids: Optional[Sequence[int]] = None,
                 should_stop: Optional[Callable[[], bool]] = None,
@@ -1471,6 +1684,7 @@ class Renamer:
         """The dry run over the given roots (None: every root) or series: nothing is changed. Roots set to Off are
         included only when named."""
         limits = self.limits()
+        prefixes = skip_prefixes(self.db)
         roots = self.db.list_roots()
         wanted_series = {int(s) for s in series_ids} if series_ids is not None else None
         if root_ids is not None:
@@ -1489,6 +1703,11 @@ class Renamer:
                 todo.append((root, series))
         per_root: Dict[int, RootDryRun] = {}
         names_of = _listing_cache()
+        excludes_by_root = {r.id: _root_excludes(r) for r in roots}
+        units_by_series: Optional[Dict[int, List[Tuple[str, Optional[int]]]]] = None
+        subfiles_by_parent: Optional[Dict[Tuple[int, str], List[str]]] = None
+        if len(todo) > 1:
+            units_by_series, subfiles_by_parent = self._batch_units_and_subfiles([r.id for r in roots])
         for n, (root, series) in enumerate(todo, start=1):
             if should_stop is not None and should_stop():
                 dry.warnings.append("stopped before every series was looked at")
@@ -1499,7 +1718,13 @@ class Renamer:
             if rdr is None:
                 rdr = per_root[root.id] = RootDryRun(root.id, root.name, root.path, root.enforce_naming)
                 dry.roots.append(rdr)
-            rdr.series.append(self._preview(root, series, self.files_of(root, series), limits, names_of))
+            series_units = units_by_series.get(series.id, ()) if units_by_series is not None else None
+            subfiles = (subfiles_by_parent.get((root.id, series.rel_path), ())
+                        if subfiles_by_parent is not None and "/" not in (series.rel_path or "") else None)
+            rdr.series.append(self._preview(
+                root, series, self.files_of(root, series, units=series_units), limits, names_of,
+                prefixes=prefixes, excluded=excludes_by_root.get(root.id), subfiles=subfiles,
+            ))
         mark_folder_collisions(dry.series)
         dry.warnings.extend(self._warnings(dry))
         self._log_preview(dry.series, "dry run of " + (", ".join(r.name for r in dry.roots) or "nothing"))
@@ -1537,19 +1762,48 @@ class Renamer:
     def pending_counts(self, entries: Iterable[Any]) -> Dict[str, int]:
         """Per series folder (``str(entry.folder)``): how many files the scheme would rename - from a scan's entries
         (their parsed names), for the List's "Rename pending". Roots set to Off, and entries outside a known root,
-        never count. Empty when the naming scheme is not in this build."""
+        never count. Empty when the naming scheme is not in this build. Does not stat files or walk folders on disk."""
         if not self.available():
             return {}
+        entry_list = list(entries)
+        if not entry_list:
+            return {}
         roots = {r.id: r for r in self.db.list_roots()}
+        active_roots = {rid: r for rid, r in roots.items() if r.enforce_naming != ENFORCE_OFF}
+        if not active_roots:
+            return {}
         limits = self.limits()
-        names_of = _listing_cache()
+        prefixes = skip_prefixes(self.db)
+        excludes_by_root = {rid: _root_excludes(r) for rid, r in active_roots.items()}
+        # Batch series lookup and top-level folder names from DB (no per-entry DB query or disk walk).
+        series_by_folder: Dict[str, Any] = {}
+        names_by_root_path: Dict[str, Set[str]] = {}
+        needed_root_ids = sorted({rid for e in entry_list if (rid := getattr(e, "root_id", None)) in active_roots})
+        for rid in needed_root_ids:
+            root = active_roots[rid]
+            top_names: Set[str] = set()
+            for s in self.db.list_series(rid):
+                if getattr(s, "status", "present") != "present":
+                    continue
+                rel = s.rel_path or ""
+                if rel and "/" not in rel:
+                    top_names.add(_name_key(rel))
+                full = os.path.join(root.path, *rel.split("/")) if rel else root.path
+                series_by_folder[os.path.normcase(os.path.normpath(full))] = s
+            names_by_root_path[root.path] = top_names
+        _units, subfiles_by_parent = (self._batch_units_and_subfiles(needed_root_ids)
+                                      if len(entry_list) > 1 else (None, None))
+        names_of = lambda root_path: names_by_root_path.get(root_path, set())  # noqa: E731
         out: Dict[str, int] = {}
         folders = 0
-        for entry in entries:
-            root = roots.get(getattr(entry, "root_id", None))
-            if root is None or root.enforce_naming == ENFORCE_OFF:
+        for entry in entry_list:
+            root = active_roots.get(getattr(entry, "root_id", None))
+            if root is None:
                 continue
-            series = self.db.series_for_folder(entry.folder)
+            key = os.path.normcase(os.path.normpath(str(entry.folder)))
+            series = series_by_folder.get(key)
+            if series is None:
+                series = self.db.series_for_folder(entry.folder)
             if series is None:
                 continue
             files = []
@@ -1558,8 +1812,14 @@ class Renamer:
                 if parsed is None:
                     continue
                 files.append((str(hit.path), parsed))
+            subfiles = (subfiles_by_parent.get((root.id, series.rel_path), ())
+                        if subfiles_by_parent is not None and "/" not in (series.rel_path or "") else None)
             try:
-                preview = self._preview(root, series, files, limits, names_of)
+                preview = self._preview(
+                    root, series, files, limits, names_of,
+                    prefixes=prefixes, excluded=excludes_by_root.get(root.id),
+                    subfiles=subfiles, check_disk=False,
+                )
             except NamingUnavailable:
                 return {}
             n = len(preview.renames) if files else 0
@@ -1599,6 +1859,8 @@ class Renamer:
         moves: List[Tuple[str, str]] = []
         folder_moves: List[Tuple[str, str]] = []
         names_of = _listing_cache()
+        prefixes = skip_prefixes(self.db)
+        excluded = _root_excludes(root)
         taken: Set[str] = set()                 # folder names this batch gives out
         for shown in batch.series:
             series = self.series_by_id(shown.series_id) if shown.series_id is not None else None
@@ -1609,7 +1871,8 @@ class Renamer:
                 if folder_wanted:
                     result.skipped.append((shown.title + "/", "the series is no longer in the library"))
                 continue
-            now = self._preview(root, series, self.files_of(root, series), limits, names_of)
+            now = self._preview(root, series, self.files_of(root, series), limits, names_of,
+                                prefixes=prefixes, excluded=excluded)
             if now.analysed is False:
                 result.skipped += [(f.name, "MangaPixer has not analysed this series' files yet - let it finish its "
                                             "scan first") for f in wanted]
