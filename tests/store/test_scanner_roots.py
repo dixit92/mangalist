@@ -117,3 +117,62 @@ def test_an_offline_root_keeps_its_series(db, library):
     library.rmdir()
     record_library_scan(db, scan_library(db.list_roots()))
     assert db.get_series(root.id, "Series A").status == "present"
+
+
+def test_scan_walks_each_folder_once_and_stats_each_archive_once(library, monkeypatch):
+    """Single-pass scanning opens each folder once with os.scandir and stats each archive at most once."""
+    from collections import Counter
+
+    make_archive(library / "Plain" / "Plain v01.cbz")
+    make_archive(library / "Plain" / "Season 1" / "Ch. 0001.cbz")
+    make_archive(library / "Plain" / "notes.txt")
+    make_archive(library / "Franchise" / "Franchise v01.cbz")
+    make_archive(library / "Franchise" / "Extras" / "omake.cbz")
+    make_archive(library / "Franchise" / "Other Work" / "Other Work v01.cbz")
+    make_archive(library / "Franchise" / "Other Work" / "Other Work v02.cbz")
+    make_archive(library / "@Oneshots" / "Excluded.cbz")
+
+    scanned_dirs: Counter = Counter()
+    archive_stats: Counter = Counter()
+    real_scandir = scanner.os.scandir
+
+    class _TrackedEntry:
+        def __init__(self, entry):
+            self._e = entry
+            self.name = entry.name
+            self.path = entry.path
+
+        def is_dir(self, *a, **kw):
+            return self._e.is_dir(*a, **kw)
+
+        def is_file(self, *a, **kw):
+            return self._e.is_file(*a, **kw)
+
+        def is_symlink(self):
+            return self._e.is_symlink()
+
+        def stat(self, *a, **kw):
+            if scanner._is_archive_name(self.name):
+                archive_stats[Path(self.path).resolve()] += 1
+            return self._e.stat(*a, **kw)
+
+    class _TrackedScandir:
+        def __init__(self, path):
+            scanned_dirs[Path(path).resolve()] += 1
+            self._cm = real_scandir(path)
+
+        def __enter__(self):
+            self._it = self._cm.__enter__()
+            return (_TrackedEntry(e) for e in self._it)
+
+        def __exit__(self, *exc):
+            return self._cm.__exit__(*exc)
+
+    monkeypatch.setattr(scanner.os, "scandir", _TrackedScandir)
+    entries = scan_root(library, exclusions=["@Oneshots/**"])
+
+    assert _names(entries) == ["Franchise", "Other Work", "Plain"]
+    assert (library / "@Oneshots").resolve() not in scanned_dirs
+    assert all(count == 1 for count in scanned_dirs.values()), dict(scanned_dirs)
+    assert len(archive_stats) == 6
+    assert all(count == 1 for count in archive_stats.values()), dict(archive_stats)

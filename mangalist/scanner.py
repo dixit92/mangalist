@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import os
+import stat
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -38,8 +39,13 @@ ARCHIVE_EXTS = {".cbz", ".zip", ".cbr", ".rar", ".7z", ".cb7"}
 MAX_DEPTH = 3  # 0 = manga folder itself; 3 = files three levels deep
 
 
+def _is_archive_name(name: str) -> bool:
+    _, ext = os.path.splitext(name)
+    return ext.lower() in ARCHIVE_EXTS
+
+
 def _is_archive(p: Path) -> bool:
-    return p.suffix.lower() in ARCHIVE_EXTS
+    return _is_archive_name(p.name)
 
 
 class _Excl:
@@ -77,47 +83,120 @@ def _name_order(name: str):
     return (name.casefold(), name)
 
 
+@dataclass
+class _ScannedFile:
+    path: Path
+    size: int
+    mtime_ns: Optional[int]
+
+
+@dataclass
+class _DirNode:
+    path: Path
+    name: str
+    mtime: Optional[float]
+    files: List[_ScannedFile]
+    subdirs: List["_DirNode"]
+    n_subfolders: int
+    has_any_archive: bool
+
+
+def _scan_dir_tree(folder: Path, max_depth: int = MAX_DEPTH, ex: _Excl = _NO_EXCL, *,
+                   top_level: bool = False, mtime: Optional[float] = None) -> _DirNode:
+    """Single-pass directory scan using ``os.scandir`` / ``DirEntry.stat()``: at most one stat per archive and one
+    scandir per directory. When *top_level* is True, direct children descend one extra level (``max_depth + 1``) so a
+    franchise subseries has its full ``MAX_DEPTH`` subtree without re-walking."""
+    root_path = folder.resolve()
+    if mtime is None:
+        try:
+            mtime = root_path.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+
+    def visit(dir_path: Path, rel_dir: str, depth: int, depth_limit: int, node_mtime: Optional[float]) -> _DirNode:
+        file_entries: List[Tuple[str, Path, int, Optional[int]]] = []
+        dir_entries: List[os.DirEntry] = []
+        try:
+            with os.scandir(dir_path) as it:
+                for entry in it:
+                    name = entry.name
+                    try:
+                        is_dir = entry.is_dir()
+                    except OSError:
+                        continue
+                    if is_dir:
+                        if not ex.hides(rel_dir + name, True):
+                            dir_entries.append(entry)
+                        continue
+                    if not _is_archive_name(name) or ex.hides(rel_dir + name, False):
+                        continue
+                    try:
+                        st = entry.stat()
+                        size, mtime_ns = st.st_size, st.st_mtime_ns
+                    except OSError:
+                        size, mtime_ns = 0, None
+                    file_entries.append((name, dir_path / name, size, mtime_ns))
+        except OSError:
+            return _DirNode(path=dir_path, name=dir_path.name, mtime=node_mtime, files=[], subdirs=[],
+                            n_subfolders=0, has_any_archive=False)
+
+        file_entries.sort(key=lambda item: _name_order(item[0]))
+        files = [_ScannedFile(path=p, size=sz, mtime_ns=mt) for _n, p, sz, mt in file_entries]
+        dir_entries.sort(key=lambda e: _name_order(e.name))
+        subdirs: List[_DirNode] = []
+        if depth < depth_limit:
+            child_limit = max_depth + 1 if (top_level and depth == 0) else depth_limit
+            for entry in dir_entries:
+                try:
+                    is_link = entry.is_symlink()
+                except OSError:
+                    is_link = False
+                if is_link and not (top_level and depth == 0):
+                    continue                                 # os.walk(followlinks=False): do not descend into symlinks
+                child_path = (dir_path / entry.name).resolve() if is_link else (dir_path / entry.name)
+                sub = visit(child_path, f"{rel_dir}{entry.name}/", depth + 1, child_limit, None)
+                sub.name = entry.name
+                if top_level and depth == 0 and sub.has_any_archive and not _is_unit_subfolder(entry.name):
+                    try:
+                        sub.mtime = entry.stat().st_mtime
+                    except OSError:
+                        sub.mtime = None
+                subdirs.append(sub)
+        has_any = bool(files) or any(sub.has_any_archive for sub in subdirs)
+        return _DirNode(path=dir_path, name=dir_path.name, mtime=node_mtime, files=files, subdirs=subdirs,
+                        n_subfolders=len(dir_entries), has_any_archive=has_any)
+
+    node = visit(root_path, "", 0, max_depth + 1 if top_level else max_depth, mtime)
+    node.name = folder.name
+    return node
+
+
+def _hits_from_tree(node: _DirNode, max_depth: int = MAX_DEPTH, context=None, annotate: bool = True) -> List[FileHit]:
+    """Build (and optionally annotate) FileHits from a scanned ``_DirNode`` in pre-order depth-first order."""
+    hits: List[FileHit] = []
+
+    def collect(cur: _DirNode, depth: int) -> None:
+        if depth > max_depth:
+            return
+        here = [FileHit(path=f.path, size=f.size, depth=depth, mtime_ns=f.mtime_ns) for f in cur.files]
+        if annotate and here:
+            _annotate_folder(here, context)
+        hits.extend(here)
+        if depth < max_depth:
+            for sub in cur.subdirs:
+                collect(sub, depth + 1)
+
+    collect(node, 0)
+    return hits
+
+
 def _walk_manga_folder(folder: Path, max_depth: int = MAX_DEPTH, _ex: _Excl = _NO_EXCL,
                        context=None, annotate: bool = True) -> List[FileHit]:
     """Return archive FileHits inside ``folder`` up to ``max_depth`` levels (excluded paths skipped),
     each parsed with *context* (the series' ParseContext, plus the series head of the names in the same folder: a
     number every sibling shares is part of the title) unless *annotate* is False."""
-    hits: List[FileHit] = []
-    folder = folder.resolve()
-
-    for dirpath, dirnames, filenames in os.walk(folder):
-        try:
-            rel_parts = Path(dirpath).resolve().relative_to(folder).parts
-        except ValueError:
-            rel_parts = ()
-        rel_depth = len(rel_parts)
-        rel_dir = "".join(f"{part}/" for part in rel_parts)
-        if rel_depth > max_depth:
-            # Don't descend any further.
-            dirnames[:] = []
-            continue
-        if _ex.ex is not None:
-            dirnames[:] = [d for d in dirnames if not _ex.hides(rel_dir + d, True)]
-        # A fixed order (os.walk lists in the filesystem's order, which differs between ext4, btrfs,
-        # NTFS and SMB), so every list built from the files reads the same everywhere.
-        dirnames.sort(key=_name_order)
-        here: List[FileHit] = []
-        for name in sorted(filenames, key=_name_order):
-            p = Path(dirpath) / name
-            if not _is_archive(p):
-                continue
-            if _ex.hides(rel_dir + name, False):
-                continue
-            try:
-                st = p.stat()
-                size, mtime_ns = st.st_size, st.st_mtime_ns
-            except OSError:
-                size, mtime_ns = 0, None
-            here.append(FileHit(path=p, size=size, depth=rel_depth, mtime_ns=mtime_ns))
-        if annotate:
-            _annotate_folder(here, context)
-        hits.extend(here)
-    return hits
+    tree = _scan_dir_tree(folder, max_depth=max_depth, ex=_ex, mtime=0.0)
+    return _hits_from_tree(tree, max_depth=max_depth, context=context, annotate=annotate)
 
 
 def _annotate_folder(hits: Sequence[FileHit], context) -> None:
@@ -131,7 +210,8 @@ def _annotate_folder(hits: Sequence[FileHit], context) -> None:
 
 def _count_subfolders(folder: Path, _ex: _Excl = _NO_EXCL) -> int:
     try:
-        return sum(1 for c in folder.iterdir() if c.is_dir() and not _ex.hides(c.name, True))
+        with os.scandir(folder) as it:
+            return sum(1 for e in it if e.is_dir() and not _ex.hides(e.name, True))
     except OSError:
         return 0
 
@@ -139,12 +219,41 @@ def _count_subfolders(folder: Path, _ex: _Excl = _NO_EXCL) -> int:
 def _has_direct_archives(folder: Path, _ex: _Excl = _NO_EXCL) -> bool:
     """Return True if folder contains archive files directly (not in subdirs)."""
     try:
-        for p in folder.iterdir():
-            if p.is_file() and _is_archive(p) and not _ex.hides(p.name, False):
-                return True
+        with os.scandir(folder) as it:
+            for e in it:
+                if _is_archive_name(e.name) and not _ex.hides(e.name, False) and e.is_file():
+                    return True
     except OSError:
         pass
     return False
+
+
+def _has_any_archive(folder: Path, max_depth: int = MAX_DEPTH, _ex: _Excl = _NO_EXCL) -> bool:
+    """Short-circuiting check for any non-excluded archive within *max_depth* levels (no archive stat calls)."""
+    def search(dir_path: Path, rel_dir: str, depth: int) -> bool:
+        subdirs: List[Tuple[str, Path]] = []
+        try:
+            with os.scandir(dir_path) as it:
+                for entry in it:
+                    name = entry.name
+                    try:
+                        is_dir = entry.is_dir()
+                    except OSError:
+                        continue
+                    if is_dir:
+                        if depth < max_depth and not entry.is_symlink() and not _ex.hides(rel_dir + name, True):
+                            subdirs.append((name, dir_path / name))
+                        continue
+                    if _is_archive_name(name) and not _ex.hides(rel_dir + name, False):
+                        return True
+        except OSError:
+            return False
+        for name, sub in subdirs:
+            if search(sub, f"{rel_dir}{name}/", depth + 1):
+                return True
+        return False
+
+    return search(folder.resolve(), "", 0)
 
 
 def _get_subdirs_with_archives(folder: Path, _ex: _Excl = _NO_EXCL) -> List[Path]:
@@ -152,11 +261,14 @@ def _get_subdirs_with_archives(folder: Path, _ex: _Excl = _NO_EXCL) -> List[Path
     filesystem's own order differs between ext4, APFS and NTFS, and with it the List's order of sub-series)."""
     result: List[Path] = []
     try:
-        for subdir in sorted(folder.iterdir(), key=lambda p: _name_order(p.name)):
-            if not subdir.is_dir() or _ex.hides(subdir.name, True):
-                continue
-            # Check if this subdir has any archives (using existing walk; nothing parsed)
-            if _walk_manga_folder(subdir, _ex=_ex.child(subdir.name), annotate=False):
+        with os.scandir(folder) as it:
+            entries = sorted(
+                (e for e in it if e.is_dir() and not _ex.hides(e.name, True)),
+                key=lambda e: _name_order(e.name),
+            )
+        for entry in entries:
+            subdir = folder / entry.name
+            if _has_any_archive(subdir, _ex=_ex.child(entry.name)):
                 result.append(subdir)
     except OSError:
         pass
@@ -177,6 +289,36 @@ def _is_unit_subfolder(name: str) -> bool:
     return name.lower() in _SKIP_SUBDIR_NAMES or is_unit_folder_name(name)
 
 
+def _build_subseries_from_tree(
+    parent: Path, tree: _DirNode, parent_mtime: float,
+    hint_for: Optional[Callable[[Path], Optional[str]]] = None, schemes: Sequence = (),
+) -> Tuple[List[MangaEntry], bool]:
+    """Build subseries entries from an already-scanned parent ``_DirNode`` and report whether any unit subfolder has
+    archives (no extra disk walks or stat calls)."""
+    entries: List[MangaEntry] = []
+    has_unit_archive = False
+    for sub in tree.subdirs:
+        if not sub.has_any_archive:
+            continue
+        if _is_unit_subfolder(sub.name):
+            has_unit_archive = True
+            continue
+        subdir = parent / sub.name
+        sub_title, sub_eng = parse_folder_name(sub.name)
+        mtime = sub.mtime if sub.mtime is not None else parent_mtime
+        entry = MangaEntry(
+            folder=subdir,
+            title=sub_title,
+            english_title=sub_eng,
+            n_subfolders=sub.n_subfolders,
+            last_modified=mtime,
+            parent_folder=parent,  # Mark as subseries
+        )
+        _fill_from_tree(entry, sub, hint_for(subdir) if hint_for else None, schemes)
+        entries.append(entry)
+    return entries, has_unit_archive
+
+
 def _extract_subseries(
     parent: Path, parent_title: str, parent_mtime: float, _ex: _Excl = _NO_EXCL,
     hint_for: Optional[Callable[[Path], Optional[str]]] = None, schemes: Sequence = (),
@@ -187,35 +329,17 @@ def _extract_subseries(
     Each subseries gets parent_folder set to the parent Path. *hint_for(folder)* gives a subseries'
     stored kind hint.
     """
-    entries: List[MangaEntry] = []
-    subdirs = _get_subdirs_with_archives(parent, _ex)
-
-    for subdir in subdirs:
-        # Skip subfolders that are units of the parent (Season 2, Part 3, Chapters, ...): the parent is the series
-        if _is_unit_subfolder(subdir.name):
-            continue
-
-        # Parse subdir name using same logic as parent
-        sub_title, sub_eng = parse_folder_name(subdir.name)
-
-        # Use subdir's own mtime if available, fall back to parent
-        try:
-            mtime = subdir.stat().st_mtime
-        except OSError:
-            mtime = parent_mtime
-
-        entry = MangaEntry(
-            folder=subdir,
-            title=sub_title,
-            english_title=sub_eng,
-            n_subfolders=_count_subfolders(subdir, _ex.child(subdir.name)),
-            last_modified=mtime,
-            parent_folder=parent,  # Mark as subseries
-        )
-        _fill(entry, _ex.child(subdir.name), hint_for(subdir) if hint_for else None, schemes)
-        entries.append(entry)
-
+    tree = _scan_dir_tree(parent, max_depth=MAX_DEPTH, ex=_ex, top_level=True, mtime=parent_mtime)
+    entries, _has_units = _build_subseries_from_tree(parent, tree, parent_mtime, hint_for, schemes)
     return entries
+
+
+def _fill_from_tree(entry: MangaEntry, node: _DirNode, kind_hint: Optional[str], schemes: Sequence) -> None:
+    """Parse and classify one series entry from an already-scanned ``_DirNode``."""
+    entry.kind_hint = kind_hint
+    ctx = _parse_context(entry.title, kind_hint, schemes)
+    entry.files = _hits_from_tree(node, max_depth=MAX_DEPTH, context=ctx)
+    classify(entry)
 
 
 def _fill(entry: MangaEntry, ex: _Excl, kind_hint: Optional[str], schemes: Sequence) -> None:
@@ -250,21 +374,18 @@ def _as_exclusion_set(exclusions: Exclusions) -> Optional[ExclusionSet]:
 
 
 def _scan_top_folder(folder: Path, ex: _Excl, hint_for: Callable[[Path], Optional[str]],
-                     schemes: Sequence) -> List[MangaEntry]:
+                     schemes: Sequence, *, mtime: Optional[float] = None) -> List[MangaEntry]:
     """The entries of one direct child of a root: a series, a franchise parent split into its subseries, or a parent
     with its own files plus subseries (both). The same for a whole-root scan and a folder-level one."""
     entries: List[MangaEntry] = []
     title, eng = parse_folder_name(folder.name)
-    try:
-        mtime = folder.stat().st_mtime
-    except OSError:
-        mtime = 0.0
+    tree = _scan_dir_tree(folder, max_depth=MAX_DEPTH, ex=ex, top_level=True, mtime=mtime)
+    folder_mtime = tree.mtime if tree.mtime is not None else 0.0
 
-    has_direct = _has_direct_archives(folder, ex)
-    subseries = _extract_subseries(folder, title, mtime, ex, hint_for, schemes)
+    has_direct = bool(tree.files)
+    subseries, has_unit_archive = _build_subseries_from_tree(folder, tree, folder_mtime, hint_for, schemes)
     # Unit subfolders (Season 1, Part 2, Volumes) with archives make the folder itself a series, like direct files.
-    has_units = bool(subseries) and any(_is_unit_subfolder(d.name) for d in _get_subdirs_with_archives(folder, ex))
-    has_direct = has_direct or has_units
+    has_direct = has_direct or (bool(subseries) and has_unit_archive)
 
     if not has_direct and subseries:
         # Parent is a franchise container - only add subseries, not parent
@@ -276,12 +397,12 @@ def _scan_top_folder(folder: Path, ex: _Excl, hint_for: Callable[[Path], Optiona
             folder=folder,
             title=title,
             english_title=eng,
-            n_subfolders=_count_subfolders(folder, ex),
-            last_modified=mtime,
+            n_subfolders=tree.n_subfolders,
+            last_modified=folder_mtime,
         )
         # The subseries' archives stay in its file counts (as before) but not in its inventory.
         parent_entry.nested_series = [s.folder for s in subseries]
-        _fill(parent_entry, ex, hint_for(folder), schemes)
+        _fill_from_tree(parent_entry, tree, hint_for(folder), schemes)
         entries.append(parent_entry)
         # Also add subseries
         entries.extend(subseries)
@@ -291,10 +412,10 @@ def _scan_top_folder(folder: Path, ex: _Excl, hint_for: Callable[[Path], Optiona
             folder=folder,
             title=title,
             english_title=eng,
-            n_subfolders=_count_subfolders(folder, ex),
-            last_modified=mtime,
+            n_subfolders=tree.n_subfolders,
+            last_modified=folder_mtime,
         )
-        _fill(entry, ex, hint_for(folder), schemes)
+        _fill_from_tree(entry, tree, hint_for(folder), schemes)
         entries.append(entry)
     return entries
 
@@ -310,7 +431,10 @@ def root_is_empty(folder: Path) -> bool:
     no series folder, no archive): an empty library - or the mountpoint of a share that is not mounted. False for
     anything else, including a folder that is missing or cannot be listed - those are errors, not emptiness."""
     try:
-        return folder.is_dir() and all(p.name.startswith(".") for p in folder.iterdir())
+        if not folder.is_dir():
+            return False
+        with os.scandir(folder) as it:
+            return all(e.name.startswith(".") for e in it)
     except OSError:
         return False
 
@@ -386,37 +510,52 @@ def scan_root(
         raise NotADirectoryError(f"Not a directory: {root}")
     top = _Excl(_as_exclusion_set(exclusions), "")
 
-    manga_dirs = []
+    manga_dirs: List[Tuple[Path, Optional[float]]] = []
     if only is None:
         try:
-            children = sorted(root.iterdir(), key=lambda p: p.name.lower())
+            with os.scandir(root) as it:
+                entries_in_root = sorted(it, key=lambda e: e.name.lower())
         except OSError as exc:
             raise NotADirectoryError(f"Cannot read {root}: {exc}") from exc
+        for entry in entries_in_root:
+            try:
+                is_dir = entry.is_dir()
+            except OSError:
+                continue
+            if is_dir:
+                if not entry.name.startswith(".") and not top.hides(entry.name, True):
+                    try:
+                        folder_mtime = entry.stat().st_mtime
+                    except OSError:
+                        folder_mtime = 0.0
+                    manga_dirs.append((root / entry.name, folder_mtime))
+            elif loose is not None and _is_archive_name(entry.name) and not top.hides(entry.name, False):
+                loose.append(root / entry.name)
     else:
         try:        # an empty root is an offline share's mountpoint: judging its folders gone would be wrong
-            empty = next(iter(root.iterdir()), None) is None
+            with os.scandir(root) as it:
+                empty = next(it, None) is None
         except OSError as exc:
             raise NotADirectoryError(f"Cannot read {root}: {exc}") from exc
         if empty:
             raise NotADirectoryError(f"Cannot read {root}: it is empty (not mounted?)")
-        children = [root / n for n in sorted(set(only), key=str.lower) if is_top_name(n)]
-    for p in children:
-        try:
-            is_dir = p.is_dir()
-        except OSError:
-            continue
-        if is_dir:
-            if not p.name.startswith(".") and not top.hides(p.name, True):
-                manga_dirs.append(p)
-        elif loose is not None and only is None and _is_archive(p) and not top.hides(p.name, False):
-            loose.append(p)
+        for n in sorted(set(only), key=str.lower):
+            if not is_top_name(n):
+                continue
+            p = root / n
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            if stat.S_ISDIR(st.st_mode) and not p.name.startswith(".") and not top.hides(p.name, True):
+                manga_dirs.append((p, st.st_mtime))
     total = len(manga_dirs)
     entries: List[MangaEntry] = []
 
-    for i, folder in enumerate(manga_dirs, start=1):
+    for i, (folder, folder_mtime) in enumerate(manga_dirs, start=1):
         if progress:
             progress(i - 1, total, folder.name)
-        entries.extend(_scan_top_folder(folder, top.child(folder.name), hint_for, schemes))
+        entries.extend(_scan_top_folder(folder, top.child(folder.name), hint_for, schemes, mtime=folder_mtime))
 
     if root_id is not None:
         for e in entries:
