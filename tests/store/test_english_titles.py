@@ -194,3 +194,38 @@ def test_mangadex_batch_request(monkeypatch, ids, expected):
     assert got["ab-1"].anilist_id == 55 and got["ab-1"].mu_id == 5
     assert seen[0].count("ids%5B%5D=") == expected and "contentRating%5B%5D=pornographic" in seen[0]
     assert E.mangadex_records([]) == {}
+
+
+def test_mangadex_english_caching_rule_matches_add_series(db):
+    from mangalist import add_series as A
+
+    cases = [
+        # Main English title + ja-ro alt, no 'en' altTitles -> sole English title kept in both paths.
+        ({"id": "md-main", "type": "manga", "attributes": {
+            "title": {"en": "Sole Main English"}, "altTitles": [{"ja-ro": "Sole Romaji"}],
+            "links": {"mu": A.base36_from_mu_id(101), "al": "501"}}}, "Sole Main English"),
+        # Main English title + a second different 'en' alt -> two distinct English titles -> None in both paths.
+        ({"id": "md-two", "type": "manga", "attributes": {
+            "title": {"en": "First English"}, "altTitles": [{"ja-ro": "Two Romaji"}, {"en": "Second English"}],
+            "links": {"mu": A.base36_from_mu_id(102), "al": "502"}}}, None),
+        # Single 'en' alt identical to romaji -> None in both paths.
+        ({"id": "md-same", "type": "manga", "attributes": {
+            "title": {"ja-ro": "Identical Name"}, "altTitles": [{"en": "Identical Name"}],
+            "links": {"mu": A.base36_from_mu_id(103), "al": "503"}}}, None),
+        # No English title on MangaDex, AniList supplies one -> mangadex_english stays None.
+        ({"id": "md-none", "type": "manga", "attributes": {
+            "title": {"ja-ro": "Only Romaji"}, "altTitles": [],
+            "links": {"mu": A.base36_from_mu_id(104), "al": "504"}}}, None),
+    ]
+    records = [A.mangadex_from_record({"data": item}) for item, _ in cases]
+    net = Net(records, anilist={501: "AL 1", 502: "AL 2", 503: "AL 3", 504: "AL 4"})
+    refs = [ref(mu=r.mu_id, mdid=r.id) for r in records]
+    net.fill(db, refs)
+    got = cached(db)
+    for (item, expected), r in zip(cases, records):
+        # fill() result
+        assert got[f"mu:{r.mu_id}"].mangadex_english == expected, item["id"]
+        # add_series path (even after official_english applies AniList's English title)
+        with_al = A.official_english(r, anilist_get=lambda _id: {"english_title": f"AL {_id}"})
+        info = A.info_from_mangadex(with_al)
+        assert info.mangadex_english == expected, item["id"]
