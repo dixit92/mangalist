@@ -36,7 +36,6 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFormLayout,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -76,6 +75,7 @@ from . import palette, theme
 from .download_widgets import ROLE_CHIPS, ROLE_SUB, TwoLineDelegate
 from .links import OPEN_FOLDER_LABEL
 from .links import open_folder as _open_folder
+from .tables import resizable_columns
 
 _log = logging.getLogger(__name__)
 
@@ -306,10 +306,7 @@ class BatchUnitsDialog(QDialog):
         self.table = QTableWidget(len(self._paths), 3)
         self.table.setHorizontalHeaderLabels(["File", "Number", "Volume"])
         self.table.verticalHeader().setVisible(False)
-        hdr = self.table.horizontalHeader()
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        resizable_columns(self.table, {0: 360, 1: 110, 2: 110})
         for r, p in enumerate(self._paths):
             name_item = QTableWidgetItem(os.path.basename(p))
             name_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
