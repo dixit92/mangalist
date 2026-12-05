@@ -457,3 +457,121 @@ def test_a_bulk_search_never_searches_an_edition_by_hand(qapp):
     assert tab.find_selected() == 1
     settle(qapp, tab)
     assert [s[0][0] for s in backend.searched] == ["Quiet Shelf"]
+
+
+def test_filter_typing_is_debounced_and_clearing_applies_immediately(qapp, monkeypatch):
+    """Rapid keystrokes coalesce into one rebuild after the debounce delay; clearing applies at once."""
+    tab, _ = make(qapp, filter_delay_ms=40)
+    rebuilds = 0
+    real_rebuild = tab._rebuild
+
+    def spy_rebuild(*a, **kw):
+        nonlocal rebuilds
+        rebuilds += 1
+        return real_rebuild(*a, **kw)
+
+    monkeypatch.setattr(tab, "_rebuild", spy_rebuild)
+    tab._filter_timer.timeout.disconnect()
+    tab._filter_timer.timeout.connect(tab._rebuild)
+
+    for prefix in ("f", "fr", "fri", "frie"):
+        tab.filter_edit.setText(prefix)
+    assert tab._filter_timer.isActive()
+    assert rebuilds == 0
+    wait_until(qapp, lambda: rebuilds == 1)
+    assert rows(tab)[1] == ["Frieren"]
+
+    tab.filter_edit.clear()
+    assert not tab._filter_timer.isActive()
+    assert rebuilds == 2
+    assert len(rows(tab)[1]) == 3
+
+
+def test_rebuild_and_checked_folders_are_linear_not_cubic(qapp, monkeypatch):
+    """checked_folders() reads visible_folders() once per rebuild instead of once per checked row."""
+    many = [ws(f"Series {i:03d}", "Vol. 1", sid=100 + i) for i in range(250)]
+    tab, _ = make(qapp, wanted=many)
+    tab._checked = {item.folder for item in many[:120]}
+
+    calls = 0
+    real_visible = tab.visible_folders
+
+    def spy_visible():
+        nonlocal calls
+        calls += 1
+        return real_visible()
+
+    monkeypatch.setattr(tab, "visible_folders", spy_visible)
+    tab.filter_edit.setText("Series 0")
+    assert calls == 1
+    checked = tab.checked_folders()
+    assert len(checked) == 120
+    # Visible checked items come first in list order, followed by filtered-out checked items.
+    visible = set(real_visible())
+    first_hidden = next((i for i, f in enumerate(checked) if f not in visible), len(checked))
+    assert all(f in visible for f in checked[:first_hidden])
+    assert all(f not in visible for f in checked[first_hidden:])
+
+
+def test_set_wanted_during_search_does_not_leave_searching_stuck(qapp):
+    """Changing a series' wanted volumes while its search is in flight clears the stale state and re-searches."""
+    entered = threading.Event()
+    release = threading.Event()
+    backend = FakeBackend()
+    real_search = backend.search
+
+    def blocking_search(titles, missing, held):
+        if len(backend.searched) == 0:
+            entered.set()
+            release.wait(5)
+        return real_search(titles, missing, held)
+
+    backend.search = blocking_search
+    tab, _ = make(qapp, backend)
+    tab.focus("/lib/Frieren")
+    assert entered.wait(5)
+    assert tab.status_of("/lib/Frieren") == "Searching..."
+
+    # While Frieren's search for Vol. 12-13 is still running, a scan updates Frieren to Vol. 13 only.
+    updated = [ws("Frieren", "Vol. 13", sid=2, missing=("13",))] + [w for w in WANTED if w.title != "Frieren"]
+    tab.set_wanted(updated)
+    release.set()
+
+    # The stale v12-13 result is dropped, the stuck SEARCH_RUNNING state is cleared, and v13 is searched automatically.
+    wait_until(qapp, lambda: tab.status_of("/lib/Frieren") == "Releases ready" and tab._running is None)
+    assert len(backend.searched) == 2
+    assert backend.searched[-1][1] == ("13",)
+    assert tab.releases.table.rowCount() == 1
+
+
+def test_set_wanted_during_search_for_unselected_or_unsearchable_series_clears_state(qapp):
+    """If the searching series is no longer current (or becomes unsearchable), its Searching... chip still clears."""
+    entered = threading.Event()
+    release = threading.Event()
+    backend = FakeBackend()
+    real_search = backend.search
+
+    def blocking_search(titles, missing, held):
+        entered.set()
+        release.wait(5)
+        return real_search(titles, missing, held)
+
+    backend.search = blocking_search
+    tab, _ = make(qapp, backend)
+    tab.set_checked("/lib/Frieren")
+    assert tab.find_selected() == 1
+    assert entered.wait(5)
+    assert tab.status_of("/lib/Frieren") == "Searching..."
+
+    # Frieren changes while unselected; once the stale search finishes, its chip clears instead of sticking forever.
+    updated = [ws("Frieren", "Vol. 13", sid=2, missing=("13",))] + [w for w in WANTED if w.title != "Frieren"]
+    tab.set_wanted(updated)
+    release.set()
+    wait_until(qapp, lambda: tab._running is None and tab.status_of("/lib/Frieren") == "")
+
+    # Selecting it now searches the updated volumes cleanly.
+    backend.search = real_search
+    tab.focus("/lib/Frieren")
+    settle(qapp, tab)
+    assert tab.status_of("/lib/Frieren") == "Releases ready"
+    assert backend.searched[-1][1] == ("13",)

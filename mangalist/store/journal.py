@@ -85,9 +85,11 @@ import os
 import shutil
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 from .db import utcnow
+from .exclusions import rel_posix
 from .lock import RootLock, pid_alive, this_host
 from .names import windows_name_problem
 
@@ -290,6 +292,106 @@ def rename_noreplace(src: str, dst: str) -> None:
 # --- the journal ---------------------------------------------------------------------------------------
 
 
+def _step_from_row(s) -> Step:
+    return Step(
+        id=s["id"], plan_id=s["plan_id"], seq=s["seq"], op=s["op"], src=s["src"], dst=s["dst"],
+        is_dir=bool(s["is_dir"]), src_size=s["src_size"], src_signature=s["src_signature"],
+        created_dirs=json.loads(s["created_dirs"] or "[]"), state=s["state"], error=s["error"],
+        how=s["how"], dst_ident=s["dst_ident"],
+    )
+
+
+def _plan_from_row(p, steps: List[Step]) -> Plan:
+    return Plan(
+        id=p["id"], reason=p["reason"], root_path=p["root_path"], status=p["status"],
+        created_at=p["created_at"], updated_at=p["updated_at"], note=p["note"], steps=steps,
+    )
+
+
+class _MoveBatchCache:
+    """Caches resolved roots and per-root present series across all steps of one apply / undo / recover pass, so
+    ``follow_journal_move`` does not re-read roots and the series table on every file step."""
+
+    def __init__(self, store):
+        self.store = store
+        self._roots: Optional[List[Tuple[int, List[Tuple[str, str]]]]] = None
+        self._series_by_root: Dict[int, List[Tuple[int, str]]] = {}
+
+    def _root_entries(self) -> List[Tuple[int, List[Tuple[str, str]]]]:
+        if self._roots is None:
+            entries: List[Tuple[int, List[Tuple[str, str]]]] = []
+            for root in self.store.list_roots():
+                try:
+                    resolved = str(Path(root.path).resolve())
+                except OSError:
+                    resolved = root.path
+                bases = []
+                for base in dict.fromkeys((root.path, resolved)):
+                    bases.append((base, os.path.normcase(base).rstrip(os.sep) + os.sep))
+                entries.append((root.id, bases))
+            self._roots = entries
+        return self._roots
+
+    def _locate(self, folder) -> Optional[Tuple[int, str]]:
+        p = os.fspath(folder)
+        np_ = os.path.normcase(p)
+        for root_id, bases in self._root_entries():
+            for base, prefix in bases:
+                if np_.startswith(prefix):
+                    return root_id, rel_posix(Path(p), Path(base))
+        return None
+
+    def _series_rows(self, con, root_id: int) -> List[Tuple[int, str]]:
+        rows = self._series_by_root.get(root_id)
+        if rows is None:
+            rows = [(s["id"], s["rel_path"]) for s in
+                    con.execute("SELECT id, rel_path FROM series WHERE root_id = ? AND status = 'present'", (root_id,))]
+            self._series_by_root[root_id] = rows
+        return rows
+
+    def on_moved(self, src: str, dst: str, is_dir: bool) -> None:
+        if is_dir:
+            self.store.relink_folder(src, dst)
+            self._series_by_root.clear()
+        follow = getattr(self.store, "follow_journal_move", None)
+        if follow is None:
+            return
+        from .archives import ArchivesMixin, _series_holding
+
+        if getattr(type(self.store), "follow_journal_move", None) is not ArchivesMixin.follow_journal_move:
+            follow(src, dst, is_dir)
+            return
+        old_loc, new_loc = self._locate(src), self._locate(dst)
+        if old_loc is None or new_loc is None:
+            return
+        (old_root, old_rel), (new_root, new_rel) = old_loc, new_loc
+        now = utcnow()
+        with self.store.connect() as con:
+            if is_dir:
+                prefix = old_rel.rstrip("/") + "/"
+                rows = con.execute("SELECT * FROM archives WHERE root_id = ? AND substr(rel_path, 1, ?) = ?",
+                                   (old_root, len(prefix), prefix)).fetchall()
+                targets = [(r, new_rel.rstrip("/") + "/" + r["rel_path"][len(prefix):]) for r in rows]
+            else:
+                r = con.execute("SELECT * FROM archives WHERE root_id = ? AND rel_path = ?",
+                                (old_root, old_rel)).fetchone()
+                targets = [(r, new_rel)] if r is not None else []
+            if not targets:
+                return
+            series_rows = self._series_rows(con, new_root)
+            for r, rel in targets:
+                if con.execute("SELECT 1 FROM archives WHERE root_id = ? AND rel_path = ? AND id != ?",
+                               (new_root, rel, r["id"])).fetchone():
+                    continue
+                holder = _series_holding(series_rows, rel)
+                con.execute("UPDATE archives SET root_id = ?, rel_path = ?, series_id = COALESCE(?, series_id) WHERE id = ?",
+                            (new_root, rel, holder, r["id"]))
+                con.execute("INSERT INTO archive_moves (archive_id, from_series_id, to_series_id, from_root_id, from_path,"
+                            " to_root_id, to_path, how, scan, at) VALUES (?,?,?,?,?,?,?, 'journal', NULL, ?)",
+                            (r["id"], r["series_id"], holder if holder is not None else r["series_id"], r["root_id"],
+                             r["rel_path"], new_root, rel, now))
+
+
 def _default_on_moved(store) -> Callable[[str, str, bool], None]:
     def on_moved(src: str, dst: str, is_dir: bool) -> None:
         if is_dir:
@@ -307,9 +409,23 @@ class Journal:
                  lock_factory: Callable[[str], RootLock] = RootLock,
                  link: Optional[Callable[[str, str], None]] = None):
         self.store = store
-        self.on_moved = on_moved if on_moved is not None else _default_on_moved(store)
+        self._default_on_moved_fn = _default_on_moved(store) if on_moved is None else None
+        self.on_moved = on_moved if on_moved is not None else self._default_on_moved_fn
+        self._active_move_cache: Optional[_MoveBatchCache] = None
         self.lock_factory = lock_factory
         self.link = link if link is not None else os.link  # a link step's hard link (tests inject EXDEV etc.)
+
+    @contextmanager
+    def _move_batch(self):
+        if self._active_move_cache is not None or self._default_on_moved_fn is None:
+            yield
+            return
+        cache = _MoveBatchCache(self.store)
+        self._active_move_cache = cache
+        try:
+            yield
+        finally:
+            self._active_move_cache = None
 
     # --- reading -----------------------------------------------------------------------------------
 
@@ -319,23 +435,51 @@ class Journal:
             if p is None:
                 raise PlanStateError(f"no plan {plan_id}")
             steps = con.execute("SELECT * FROM journal_steps WHERE plan_id = ? ORDER BY seq", (plan_id,)).fetchall()
-        return Plan(id=p["id"], reason=p["reason"], root_path=p["root_path"], status=p["status"],
-                    created_at=p["created_at"], updated_at=p["updated_at"], note=p["note"],
-                    steps=[Step(id=s["id"], plan_id=s["plan_id"], seq=s["seq"], op=s["op"], src=s["src"],
-                                dst=s["dst"], is_dir=bool(s["is_dir"]), src_size=s["src_size"],
-                                src_signature=s["src_signature"], created_dirs=json.loads(s["created_dirs"] or "[]"),
-                                state=s["state"], error=s["error"], how=s["how"], dst_ident=s["dst_ident"])
-                           for s in steps])
+        return _plan_from_row(p, [_step_from_row(s) for s in steps])
 
-    def list_plans(self, status: Optional[Sequence[str]] = None) -> List[Plan]:
+    def list_plans(self, status: Optional[Sequence[str]] = None, *, reason: Optional[str] = None,
+                   limit: Optional[int] = None, newest_first: bool = False) -> List[Plan]:
+        if limit is not None and int(limit) <= 0:
+            return []
+        where: List[str] = []
+        args: list = []
+        if status:
+            statuses = list(status)
+            where.append(f"status IN ({','.join('?' * len(statuses))})")
+            args.extend(statuses)
+        if reason is not None:
+            where.append("reason = ?")
+            args.append(reason)
+        sql = "SELECT * FROM journal_plans"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY id DESC" if newest_first else " ORDER BY id"
+        if limit is not None:
+            sql += " LIMIT ?"
+            args.append(int(limit))
         with self.store.connect() as con:
-            if status:
-                ids = [r[0] for r in con.execute(
-                    f"SELECT id FROM journal_plans WHERE status IN ({','.join('?' * len(status))}) ORDER BY id",
-                    list(status))]
+            plan_rows = con.execute(sql, args).fetchall()
+            if not plan_rows:
+                return []
+            steps_by_plan: Dict[int, List[Step]] = {}
+            if not where and limit is None:
+                for s in con.execute("SELECT * FROM journal_steps ORDER BY plan_id, seq"):
+                    steps_by_plan.setdefault(s["plan_id"], []).append(_step_from_row(s))
             else:
-                ids = [r[0] for r in con.execute("SELECT id FROM journal_plans ORDER BY id")]
-        return [self.get_plan(i) for i in ids]
+                plan_ids = [p["id"] for p in plan_rows]
+                for i in range(0, len(plan_ids), 500):
+                    chunk = plan_ids[i:i + 500]
+                    for s in con.execute(
+                        f"SELECT * FROM journal_steps WHERE plan_id IN ({','.join('?' * len(chunk))}) ORDER BY plan_id, seq",
+                        chunk,
+                    ):
+                        steps_by_plan.setdefault(s["plan_id"], []).append(_step_from_row(s))
+        return [_plan_from_row(p, steps_by_plan.get(p["id"], [])) for p in plan_rows]
+
+    def recent_plans(self, *, reason: Optional[str] = None, status: Optional[Sequence[str]] = None,
+                     limit: int = 10) -> List[Plan]:
+        """The newest *limit* plans (newest first), optionally filtered by *reason* / *status*, in one connection."""
+        return self.list_plans(status=status, reason=reason, limit=limit, newest_first=True)
 
     # --- planning ----------------------------------------------------------------------------------
 
@@ -636,7 +780,7 @@ class Journal:
         plan = self.get_plan(plan_id)
         if plan.status not in ("planned", "failed", "interrupted"):
             raise PlanStateError(f"plan {plan_id} is {plan.status}; only a planned, failed or interrupted plan applies")
-        with self._locked(plan, lock) as held:
+        with self._locked(plan, lock) as held, self._move_batch():
             self._set_plan(plan_id, "applying")
             for step in plan.steps:
                 if step.state == "done":
@@ -714,7 +858,7 @@ class Journal:
         plan = self.get_plan(plan_id)
         if plan.status not in ("applied", "failed", "interrupted", "undo_failed"):
             raise PlanStateError(f"plan {plan_id} is {plan.status}; nothing to undo")
-        with self._locked(plan, lock) as held:
+        with self._locked(plan, lock) as held, self._move_batch():
             self._set_plan(plan_id, "undoing")
             for step in reversed(plan.steps):
                 if step.state != "done":
@@ -765,42 +909,43 @@ class Journal:
         with self.store.connect() as con:
             rows = con.execute("SELECT id, host, pid FROM journal_plans WHERE status IN ('applying', 'undoing')"
                                " ORDER BY id").fetchall()
-        for r in rows:
-            if wanted is not None and r["id"] not in wanted:
-                continue
-            if (r["host"] or "").lower() == host.lower() and r["pid"] != os.getpid() and pid_alive(r["pid"] or 0):
-                continue  # another live process on this machine is working on it
-            plan = self.get_plan(r["id"])
-            for step in plan.steps:
-                if step.op == "link":
-                    self._recover_link(step)
+        with self._move_batch():
+            for r in rows:
+                if wanted is not None and r["id"] not in wanted:
                     continue
-                src_there, dst_there = exists_exact(step.src), exists_exact(step.dst)
-                if step.state == "intent":
-                    if src_there and not dst_there:
-                        for d in reversed(step.created_dirs):
-                            _rmdir_if_empty(d)
-                        self._set_step(step, "planned", error=None)
-                    elif dst_there and not src_there:
-                        self._set_step(step, "done", error=None)
-                        self._notify(step.src, step.dst, step.is_dir)
-                    else:
-                        self._set_step(step, "failed", error="after a crash: source and destination both "
-                                       f"{'exist' if src_there else 'missing'}; left as is")
-                elif step.state == "undo_intent":
-                    if dst_there and not src_there:
-                        self._set_step(step, "done", error=None)
-                    elif src_there and not dst_there:
-                        self._set_step(step, "undone", error=None)
-                        for d in reversed(step.created_dirs):
-                            _rmdir_if_empty(d)
-                        self._notify(step.dst, step.src, step.is_dir)
-                    else:
-                        self._set_step(step, "done", error="after a crash while undoing: source and destination "
-                                       f"both {'exist' if src_there else 'missing'}; left as is")
-            self._set_plan(plan.id, "interrupted")
-            _log.warning("Journal plan %d (%s) was interrupted; it can be resumed or undone", plan.id, plan.reason)
-            recovered.append(self.get_plan(plan.id))
+                if (r["host"] or "").lower() == host.lower() and r["pid"] != os.getpid() and pid_alive(r["pid"] or 0):
+                    continue  # another live process on this machine is working on it
+                plan = self.get_plan(r["id"])
+                for step in plan.steps:
+                    if step.op == "link":
+                        self._recover_link(step)
+                        continue
+                    src_there, dst_there = exists_exact(step.src), exists_exact(step.dst)
+                    if step.state == "intent":
+                        if src_there and not dst_there:
+                            for d in reversed(step.created_dirs):
+                                _rmdir_if_empty(d)
+                            self._set_step(step, "planned", error=None)
+                        elif dst_there and not src_there:
+                            self._set_step(step, "done", error=None)
+                            self._notify(step.src, step.dst, step.is_dir)
+                        else:
+                            self._set_step(step, "failed", error="after a crash: source and destination both "
+                                           f"{'exist' if src_there else 'missing'}; left as is")
+                    elif step.state == "undo_intent":
+                        if dst_there and not src_there:
+                            self._set_step(step, "done", error=None)
+                        elif src_there and not dst_there:
+                            self._set_step(step, "undone", error=None)
+                            for d in reversed(step.created_dirs):
+                                _rmdir_if_empty(d)
+                            self._notify(step.dst, step.src, step.is_dir)
+                        else:
+                            self._set_step(step, "done", error="after a crash while undoing: source and destination "
+                                           f"both {'exist' if src_there else 'missing'}; left as is")
+                self._set_plan(plan.id, "interrupted")
+                _log.warning("Journal plan %d (%s) was interrupted; it can be resumed or undone", plan.id, plan.reason)
+                recovered.append(self.get_plan(plan.id))
         return recovered
 
     # --- link steps --------------------------------------------------------------------------------
@@ -1009,7 +1154,10 @@ class Journal:
 
     def _notify(self, src: str, dst: str, is_dir: bool) -> None:
         try:
-            self.on_moved(src, dst, is_dir)
+            if self._active_move_cache is not None and self.on_moved is self._default_on_moved_fn:
+                self._active_move_cache.on_moved(src, dst, is_dir)
+            else:
+                self.on_moved(src, dst, is_dir)
         except Exception:  # noqa: BLE001 - the move itself is done and recorded
             _log.warning("After moving %s -> %s: updating the database failed", src, dst, exc_info=True)
 
@@ -1082,36 +1230,98 @@ class MoveFollower:
         # were not removed - the follower stopped at the old folder name).
         self._moves: Optional[Dict[str, List[Tuple[Tuple[int, int], str]]]] = None
         self._folders: List[Tuple[Tuple[int, int], str, str]] = []  # (place, source key, destination) of folder moves
-        self._plans: List[Tuple[int, str]] = []                 # (id, created_at) of every plan
+        self._plans: Optional[List[Tuple[int, str]]] = None     # (id, created_at) of every plan (loaded on demand)
         self._holds: Dict[str, List[Tuple[int, int]]] = {}      # source key -> places of the hold steps applied to it
+        self._loaded_after: Optional[float] = None              # plan_id floor already loaded (-inf: everything)
 
-    def _read(self) -> Dict[str, List[Tuple[Tuple[int, int], str]]]:
+    def _ingest_step(self, plan_id: int, seq: int, op: str, src: str, dst: str, is_dir: bool) -> None:
+        assert self._moves is not None
+        place = (plan_id, seq)
+        if op == "hold":
+            self._holds.setdefault(_key(src), []).append(place)
+        elif op == "move":
+            if is_dir:     # a moved folder (Move to library, a series folder renamed to the scheme)
+                self._folders.append((place, _key(src), _norm(dst)))   # carries its files along
+            else:
+                self._moves.setdefault(_key(src), []).append((place, dst))
+
+    def _read(self, after_plan: Optional[int] = None) -> Dict[str, List[Tuple[Tuple[int, int], str]]]:
+        store = getattr(self.journal, "store", None)
+        if store is None or not callable(getattr(store, "connect", None)):
+            if self._moves is None:
+                self._moves = {}
+                self._plans = []
+                try:
+                    for plan in self.journal.list_plans():
+                        self._plans.append((plan.id, plan.created_at))
+                        for step in plan.steps:
+                            if step.state == "done" and step.op in ("move", "hold"):
+                                self._ingest_step(plan.id, step.seq, step.op, step.src, step.dst, step.is_dir)
+                except Exception:  # noqa: BLE001 - no journal: the recorded path is all that is known
+                    _log.debug("Journal: the applied moves could not be read", exc_info=True)
+                self._loaded_after = -math.inf
+            return self._moves
+
         if self._moves is None:
-            moves: Dict[str, List[Tuple[Tuple[int, int], str]]] = {}
+            self._moves = {}
+            floor = int(after_plan) if after_plan is not None else None
             try:
-                for plan in self.journal.list_plans():
-                    self._plans.append((plan.id, plan.created_at))
-                    for step in plan.steps:
-                        if step.op == "hold" and step.state == "done":       # an undone hold put the file back
-                            self._holds.setdefault(_key(step.src), []).append((plan.id, step.seq))
-                            continue
-                        if step.op != "move" or step.state != "done":
-                            continue
-                        place = (plan.id, step.seq)
-                        if step.is_dir:     # a moved folder (Move to library, a series folder renamed to the scheme)
-                            self._folders.append((place, _key(step.src), _norm(step.dst)))   # carries its files along
-                        else:
-                            moves.setdefault(_key(step.src), []).append((place, step.dst))
+                with store.connect() as con:
+                    if floor is None:
+                        rows = con.execute(
+                            "SELECT plan_id, seq, op, src, dst, is_dir FROM journal_steps "
+                            "WHERE state = 'done' AND op IN ('move', 'hold') ORDER BY plan_id, seq"
+                        ).fetchall()
+                        self._loaded_after = -math.inf
+                    else:
+                        rows = con.execute(
+                            "SELECT plan_id, seq, op, src, dst, is_dir FROM journal_steps "
+                            "WHERE plan_id > ? AND state = 'done' AND op IN ('move', 'hold') ORDER BY plan_id, seq",
+                            (floor,),
+                        ).fetchall()
+                        self._loaded_after = floor
+                for r in rows:
+                    self._ingest_step(r["plan_id"], r["seq"], r["op"], r["src"], r["dst"], bool(r["is_dir"]))
             except Exception:  # noqa: BLE001 - no journal: the recorded path is all that is known
                 _log.debug("Journal: the applied moves could not be read", exc_info=True)
-            self._moves = moves
+                self._loaded_after = -math.inf
+            return self._moves
+
+        if self._loaded_after is not None and self._loaded_after != -math.inf:
+            need_earlier = after_plan is None or int(after_plan) < self._loaded_after
+            if need_earlier:
+                prev_floor = int(self._loaded_after)
+                try:
+                    with store.connect() as con:
+                        rows = con.execute(
+                            "SELECT plan_id, seq, op, src, dst, is_dir FROM journal_steps "
+                            "WHERE plan_id <= ? AND state = 'done' AND op IN ('move', 'hold') ORDER BY plan_id, seq",
+                            (prev_floor,),
+                        ).fetchall()
+                    for r in rows:
+                        self._ingest_step(r["plan_id"], r["seq"], r["op"], r["src"], r["dst"], bool(r["is_dir"]))
+                except Exception:  # noqa: BLE001
+                    _log.debug("Journal: the applied moves could not be read", exc_info=True)
+                self._loaded_after = -math.inf
         return self._moves
 
     def last_plan_before(self, when: str) -> int:
         """The newest plan created before *when* (an ISO timestamp with seconds, as the stores write them); 0 when
         none. Strictly before: a plan made in the same second may have come after, so its moves are followed."""
-        self._read()
-        return max((pid for pid, created in self._plans if created < when), default=0)
+        if self._plans is None:
+            store = getattr(self.journal, "store", None)
+            if store is not None and callable(getattr(store, "connect", None)):
+                plans: List[Tuple[int, str]] = []
+                try:
+                    with store.connect() as con:
+                        plans = [(r["id"], r["created_at"]) for r in
+                                 con.execute("SELECT id, created_at FROM journal_plans ORDER BY id")]
+                except Exception:  # noqa: BLE001
+                    _log.debug("Journal: the plans could not be read", exc_info=True)
+                self._plans = plans
+            else:
+                self._read()
+        return max((pid for pid, created in (self._plans or ()) if created < when), default=0)
 
     def current_path(self, path: str, after_plan: int) -> str:
         """*path* followed through the moves applied by plans after *after_plan*, each once, in plan and step order."""
@@ -1140,7 +1350,7 @@ class MoveFollower:
         """(where *path* is now, the place of the last move that took it there, whether a hold then took it out of the
         library). A hold ends the trail: a folder renamed after it no longer carries the file (owner's Alya volume 3:
         held on 10-13, its series folder renamed to the scheme on 10-17)."""
-        moves = self._read()
+        moves = self._read(after_plan)
         seen = set()
         current, since = str(path), (after_plan, math.inf)
         while (_key(current), since) not in seen:
