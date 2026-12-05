@@ -69,3 +69,21 @@ def test_ledger_is_schema_only_but_writable(db):
         con.execute("INSERT INTO ledger (created_at, updated_at, tool, request) VALUES (?,?,?,?)",
                     (store.utcnow(), store.utcnow(), "suwayomi", '{"chapters": ["12"]}'))
         assert con.execute("SELECT status FROM ledger").fetchone()[0] == "queued"
+
+
+def test_ledger_series_id_index_exists_and_upgrades_existing_db(tmp_path):
+    """Both fresh and pre-existing schema-current databases get idx_ledger_series_id without bumping SCHEMA_VERSION."""
+    path = tmp_path / "existing.db"
+    con = sqlite3.connect(path)
+    for version, script in schema.MIGRATIONS:
+        con.executescript(f"BEGIN;\n{script}\nPRAGMA user_version={version};\nCOMMIT;")
+    con.close()
+
+    st = store.Store(path, import_legacy=False)
+    st.ensure_initialized()
+    assert st.schema_version() == schema.SCHEMA_VERSION
+    with st.connect() as con:
+        indexes = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+        assert "idx_ledger_series_id" in indexes
+        plan = " ".join(str(r[3]) for r in con.execute("EXPLAIN QUERY PLAN SELECT * FROM ledger WHERE series_id = ?", (1,)))
+        assert "idx_ledger_series_id" in plan

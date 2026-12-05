@@ -535,3 +535,8 @@ MIGRATIONS: List[Tuple[int, str]] = [
 ]
 
 SCHEMA_VERSION = MIGRATIONS[-1][0]
+
+# Safe additive indexes ensured on database open without bumping SCHEMA_VERSION (older builds ignore extra indexes).
+ENSURE_INDEXES: Tuple[Tuple[str, str], ...] = (
+    ("idx_ledger_series_id", "CREATE INDEX IF NOT EXISTS idx_ledger_series_id ON ledger (series_id);"),
+)
