@@ -2004,8 +2004,12 @@ class Renamer:
 
     def history(self, limit: int = 10) -> List[BatchRecord]:
         """The renamer's journal plans, newest first."""
+        journal = self.journal()
+        recent = getattr(journal, "recent_plans", None)
+        plans = (recent(reason=PLAN_REASON, limit=limit) if callable(recent)
+                 else reversed(journal.list_plans()))
         out = []
-        for plan in reversed(self.journal().list_plans()):
+        for plan in plans:
             if plan.reason != PLAN_REASON:
                 continue
             temps = [s for s in plan.steps if os.path.basename(s.dst).startswith("~mangalist-rename-")]
