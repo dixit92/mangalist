@@ -22,6 +22,7 @@ skipped by default (comic, graphic-novel, novel) are only candidates for a manua
 
 from __future__ import annotations
 
+import json
 import logging
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -102,7 +103,13 @@ def propose(cache: MangaPixerCache, rel_paths: Sequence[str], library_ids: Optio
     order = {lib.id: n for n, lib in enumerate(libs)}
     candidates: List[Candidate] = []
     for lib in libs:
-        trails = [row.trail for row in cache.items(lib.id)]
+        if callable(getattr(cache, "connect", None)):
+            with cache.connect() as con:
+                trails = [json.loads(r[0]) for r in con.execute(
+                    "SELECT trail FROM mangapixer_items WHERE library_id = ? ORDER BY trail_key", (lib.id,)
+                )]
+        else:
+            trails = [row.trail for row in cache.items(lib.id)]
         candidates.extend(score_library(lib.id, trails, rel_paths))
     candidates.sort(key=lambda c: _rank(c, order))
     if not candidates:
@@ -120,7 +127,7 @@ def count_matches(cache: MangaPixerCache, library_id: Optional[str], prefix: Seq
     if not library_id:
         return 0, len(rel_paths)
     index = LibraryIndex.load(cache, library_id)
-    matched = sum(1 for rel in rel_paths if index.lookup(list(prefix), rel) is not None)
+    matched = sum(1 for rel in rel_paths if index.matches(list(prefix), rel))
     return matched, len(rel_paths) - matched
 
 
