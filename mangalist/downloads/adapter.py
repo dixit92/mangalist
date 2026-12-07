@@ -44,8 +44,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .. import paths
-from ..gui.downloads_backend import BackendError, QbtSettings, SuwayomiCheck, SuwayomiSettingsView
-from ..services.suwayomi import SuwayomiError
+from ..gui.downloads_backend import BackendError, QbtSettings
+from ..services.extensions.compat import ChapterClientError
 from ..services.nyaa import NyaaError, NyaaSearch
 from ..services.nyaa.client import NyaaClient
 from ..services.nyaa.ranking import order
@@ -516,42 +516,53 @@ class Backend(ExtensionsBackendMixin, FailuresBackendMixin):
         return self._chapter_records_call("cancel", record_ids)
 
     def _chapter_records_call(self, what: str, record_ids: Sequence[int]) -> int:
-        """Retry / Cancel *record_ids*, grouped by the program each record belongs to (transition audit B1 / B2): a
-        record of the program not chosen now is asked of that program, never of the chosen one."""
+        """Retry / Cancel *record_ids* with the built-in extension host. Any legacy Suwayomi records can be cancelled
+        locally; retrying them is refused because external Suwayomi is retired."""
         from . import chapter_backend, chapter_retry
         from .contracts import CHAPTER_BACKEND_EXTENSIONS, CHAPTER_BACKEND_SUWAYOMI
 
-        chosen = self.suwayomi.backend()
-        groups: Dict[str, List[int]] = {}
+        ext_ids: List[int] = []
+        legacy_ids: List[int] = []
         for rid in record_ids:
             rec = self.chapter_ledger.get(int(rid))
-            if rec is not None:
-                groups.setdefault(rec.backend or chosen, []).append(int(rid))
-        if not groups:
+            if rec is None:
+                continue
+            if rec.backend == CHAPTER_BACKEND_SUWAYOMI:
+                legacy_ids.append(int(rid))
+            else:
+                ext_ids.append(int(rid))
+        if not ext_ids and not legacy_ids:
             raise BackendError("it is no longer on its way (it was downloaded, filed, or cancelled meanwhile)")
         done, errors = 0, []
-        for backend in sorted(groups, key=lambda b: b != chosen):
-            ids = groups[backend]
-            name = chapter_backend.name_of_backend(backend)
-            conn = self.suwayomi.connection_for(backend)
+        if ext_ids:
+            conn = self.suwayomi.connection()
             client = None
             try:
                 if conn is not None and conn.base_url:
                     client = self._chapter_client(conn)
                 elif what == "retry":
-                    raise BackendError(chapter_backend.not_set_up(backend == CHAPTER_BACKEND_EXTENSIONS).capitalize())
+                    raise BackendError(chapter_backend.not_set_up().capitalize())
                 if what == "retry":
-                    done += chapter_retry.retry(self.db, client, ids)
+                    done += chapter_retry.retry(self.db, client, ext_ids)
                 else:
-                    done += chapter_retry.cancel(self.db, client, ids, backend=backend or CHAPTER_BACKEND_SUWAYOMI)
+                    done += chapter_retry.cancel(self.db, client, ext_ids, backend=CHAPTER_BACKEND_EXTENSIONS)
             except chapter_retry.RetryRefused as exc:
                 errors.append(str(exc))
-            except SuwayomiError as exc:
-                errors.append(str(exc) if backend == CHAPTER_BACKEND_EXTENSIONS else f"{name}: {exc}")
+            except ChapterClientError as exc:
+                errors.append(str(exc))
             except BackendError as exc:
                 errors.append(str(exc))
             finally:
                 _close(client)
+        if legacy_ids:
+            if what == "retry":
+                errors.append("external Suwayomi is no longer supported; cancel these chapters and re-download via "
+                              "Built-in extensions")
+            else:
+                try:
+                    done += chapter_retry.cancel(self.db, None, legacy_ids, backend=CHAPTER_BACKEND_SUWAYOMI)
+                except chapter_retry.RetryRefused as exc:
+                    errors.append(str(exc))
         if not done and errors:
             raise BackendError("; ".join(errors))
         if errors:
@@ -610,90 +621,43 @@ class Backend(ExtensionsBackendMixin, FailuresBackendMixin):
                              verify_tls=settings.verify_tls)
 
 
-    # --- Suwayomi (chapters) -----------------------------------------------------------------------------------
+    # --- Chapters (built-in extension host) --------------------------------------------------------------------
 
     def suwayomi_ready(self) -> bool:
         conn = self.suwayomi.connection()
         return conn is not None and bool(conn.base_url)
 
-    def load_suwayomi(self) -> SuwayomiSettingsView:
-        conn = self.suwayomi.suwayomi_connection()
-        if conn is None:
-            return SuwayomiSettingsView()
-        return SuwayomiSettingsView(base_url=conn.base_url, username=conn.username, has_password=bool(conn.password),
-                                    download_dir=conn.download_dir)
-
-    def save_suwayomi(self, view: SuwayomiSettingsView, password: Optional[str]) -> None:
-        self.suwayomi.save_connection(self._suwayomi_connection(view, password))
-
-    def forget_suwayomi(self) -> None:
-        self.suwayomi.forget_connection()
-
-    def test_suwayomi(self, view: SuwayomiSettingsView, password: Optional[str]) -> SuwayomiCheck:
-        conn = self._suwayomi_connection(view, password)
-        client = self._chapter_client(conn)
-        try:
-            info = client.server_settings() if hasattr(client, "server_settings") else {"version": client.version()}
-        except SuwayomiError as exc:
-            raise BackendError(str(exc)) from None
-        finally:
-            _close(client)
-        folder = conn.download_dir
-        found = os.path.isdir(os.path.join(folder, "mangas")) if folder else None
-        return SuwayomiCheck(version=str(info.get("version") or "?"),
-                             download_as_cbz=info.get("download_as_cbz", True) is not False,
-                             flaresolverr=bool(info.get("flaresolverr")),
-                             flaresolverr_url=str(info.get("flaresolverr_url") or ""),
-                             downloads_path=str(info.get("downloads_path") or ""), folder_found=found)
-
-    def _suwayomi_connection(self, view: SuwayomiSettingsView, password: Optional[str]) -> SuwayomiConnection:
-        from ..services.suwayomi import normalize_base_url as suwayomi_url
-
-        try:
-            base_url = suwayomi_url(view.base_url)
-        except ValueError as exc:
-            raise BackendError(str(exc)) from None
-        if not password:
-            stored = self.suwayomi.suwayomi_connection()
-            password = stored.password if stored is not None and view.username.strip() else ""
-        return SuwayomiConnection(base_url=base_url, username=view.username.strip(), password=password or "",
-                                  download_dir=(view.download_dir or "").strip())
-
     def _chapter_client(self, conn: Optional[SuwayomiConnection] = None) -> ChapterClient:
-        """The chosen program's chapter client (Suwayomi, or the built-in extension host: one factory,
-        :func:`mangalist.downloads.chapter_backend.client_from_connection`)."""
-        from . import chapter_backend
+        """The built-in extension host's chapter client (:func:`mangalist.downloads.chapter_backend.client_from_connection`)."""
+        from . import chapter_backend, host_identity
 
         conn = conn if conn is not None else self.suwayomi.connection()
         if conn is None or not conn.base_url:
-            raise BackendError(chapter_backend.not_set_up(self.suwayomi.builtin).capitalize())
+            raise BackendError(chapter_backend.not_set_up().capitalize())
         if self._chapter_client_factory is not None:
             client = self._chapter_client_factory(conn)
         else:
             client = chapter_backend.client_from_connection(conn)
-        if chapter_backend.is_builtin(client):
-            from . import host_identity
-
-            host_identity.check(self.db, client)     # a replaced host database: its stored ids are found again (B4)
+        host_identity.check(self.db, client)     # a replaced host database: its stored ids are found again (B4)
         return client
 
     def chapter_queue(self) -> list:
-        """The chosen program's chapter download queue as it is now (``QueuedChapter`` items; asks the program)."""
+        """The extension host's chapter download queue as it is now (``QueuedChapter`` items)."""
         client = self._chapter_client()
         try:
             return list(client.queue())
-        except SuwayomiError as exc:
+        except ChapterClientError as exc:
             raise BackendError(str(exc)) from None
         finally:
             _close(client)
 
     def suwayomi_sources(self) -> List[tuple]:
         """``[(SuwayomiSource, allowed)]``: the allowed sources first, in the owner's order, then the other installed
-        ones (English first). Asks Suwayomi."""
+        ones (English first). Asks the extension host."""
         client = self._chapter_client()
         try:
             installed = list(client.sources())
-        except SuwayomiError as exc:
+        except ChapterClientError as exc:
             raise BackendError(str(exc)) from None
         finally:
             _close(client)
@@ -734,11 +698,9 @@ class Backend(ExtensionsBackendMixin, FailuresBackendMixin):
         try:
             sources = allowed_sources(list(client.sources()), self.suwayomi.sources(), self._source_languages())
             if not sources:
-                lookup.error = ("no Suwayomi source is allowed (Settings > Download sources > Suwayomi sources), or "
-                                "the MangaDex extension is not installed in Suwayomi") if not self.suwayomi.builtin \
-                    else ("no source is allowed (Settings > Download sources > Suwayomi sources), or the MangaDex "
-                          "extension is not installed in the extension host (Settings > Connected services > "
-                          "Built-in extensions > Extensions)")
+                lookup.error = ("no chapter source is allowed (Settings > Download sources > Chapter sources), or the "
+                                "MangaDex extension is not installed in the extension host (Settings > Connected "
+                                "services > Built-in extensions > Extensions)")
                 return lookup
             stored = self.suwayomi.series_choice(series_id, chapter_backend.backend_of(client))
             found = find_manga(client, sources, mangadex_id=mangadex_id_for(self.db, series_id), titles=titles,
@@ -779,7 +741,7 @@ class Backend(ExtensionsBackendMixin, FailuresBackendMixin):
                 if others:
                     built.candidates = title_candidates(client, others, titles)
             return built
-        except SuwayomiError as exc:
+        except ChapterClientError as exc:
             # the panel shows it; the log keeps why (owner, 2026-10-11: three "Lookup failed" rows, nothing logged)
             _log.warning("Chapters: looking up series %s in %s failed: %s", series_id,
                          chapter_backend.name_of_backend(chapter_backend.backend_of(client)), exc)
@@ -833,7 +795,7 @@ class Backend(ExtensionsBackendMixin, FailuresBackendMixin):
             linked = find_manga(client, others, mangadex_id=mangadex_id, titles=titles, title_search=False).match
             by_title = title_candidates(client, [s for s in others if not (mangadex_id and s.is_mangadex)], titles)
             return ([linked] if linked is not None else []) + by_title
-        except SuwayomiError as exc:
+        except ChapterClientError as exc:
             raise BackendError(str(exc)) from None
         finally:
             _close(client)
@@ -877,7 +839,7 @@ class Backend(ExtensionsBackendMixin, FailuresBackendMixin):
             if source is None:
                 raise BackendError("that source is not installed any more")
             return title_candidates(client, [source], titles)
-        except SuwayomiError as exc:
+        except ChapterClientError as exc:
             raise BackendError(str(exc)) from None
         finally:
             _close(client)
@@ -892,7 +854,7 @@ class Backend(ExtensionsBackendMixin, FailuresBackendMixin):
             return replace_held.build(client, self.db, series_id, replace(match, how=HOW_CONFIRMED))
         except LookupError as exc:
             raise BackendError(str(exc)) from None
-        except SuwayomiError as exc:
+        except ChapterClientError as exc:
             raise BackendError(str(exc)) from None
         finally:
             _close(client)
@@ -912,7 +874,7 @@ class Backend(ExtensionsBackendMixin, FailuresBackendMixin):
                                                   source_name=source_name, since=latest_plan_id(self.db))
         except ChapterSendRefused as exc:
             raise BackendError(str(exc)) from None
-        except SuwayomiError as exc:
+        except ChapterClientError as exc:
             raise BackendError(str(exc)) from None
         finally:
             _close(client)
@@ -935,7 +897,7 @@ class Backend(ExtensionsBackendMixin, FailuresBackendMixin):
                                  manga_title=manga_title, source_name=source_name)
         except ChapterSendRefused as exc:
             raise BackendError(str(exc)) from None
-        except SuwayomiError as exc:
+        except ChapterClientError as exc:
             raise BackendError(str(exc)) from None
         finally:
             _close(client)

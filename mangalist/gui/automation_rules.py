@@ -192,7 +192,7 @@ def source_text(finding) -> str:
         return "nyaa"
     if kind == "suwayomi":
         name = payload.get("source_name")
-        return f"Suwayomi · {name}" if name else "Suwayomi"
+        return f"Built-in extensions · {name}" if name else "Built-in extensions"
     return ""
 
 
@@ -282,7 +282,7 @@ def send_all_question(findings: Sequence) -> Tuple[str, str]:
             size = (size + " plus " if size else "") + f"{unknown} of a size not known yet"
         parts.append(f"{len(torrents)} torrent{'s' if len(torrents) != 1 else ''} ({size})")
     if chapters:
-        parts.append(f"{chapters} set{'s' if chapters != 1 else ''} of chapters (Suwayomi)")
+        parts.append(f"{chapters} set{'s' if chapters != 1 else ''} of chapters (Built-in extensions)")
     text = (f"Send all {n} found release{'s' if n != 1 else ''}? " + " and ".join(parts) + ".")
     if torrents:
         text += ("\n\nTorrents count against the download budget; any that would go past it wait in the queue, as "

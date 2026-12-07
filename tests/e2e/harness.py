@@ -54,7 +54,6 @@ def library_with_series(db, tmp_path: Path, series: str) -> int:
 
 
 def choose_builtin(backend: Backend, host_url: str, download_dir: str = "", flaresolverr: str = "") -> None:
-    backend.set_chapter_backend(CHAPTER_BACKEND_EXTENSIONS)
     backend.save_extension_host(ExtensionHostConfig(url=host_url, download_dir=download_dir,
                                                     flaresolverr_url=flaresolverr))
 

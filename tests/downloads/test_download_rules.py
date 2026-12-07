@@ -47,11 +47,11 @@ def test_groups_come_in_the_fixed_order_sorted_by_title_and_filtered():
 
 
 def test_group_notes_and_reasons():
-    assert rules.GROUP_NOTES[GROUP_VOLUMES][0] == "nyaa" and rules.GROUP_NOTES[GROUP_CHAPTERS][0] == "needs Suwayomi"
+    assert rules.GROUP_NOTES[GROUP_VOLUMES][0] == "nyaa" and rules.GROUP_NOTES[GROUP_CHAPTERS][0] == "needs extension host"
     assert rules.GROUP_NOTES[GROUP_UPGRADES][0] == "nyaa"                 # upgrades search nyaa (volumes cycle)
     assert rules.not_findable_reason(ws("A", findable=True)) == ""
     assert rules.not_findable_reason(ws("A", reason="Not licensed in English")) == "Not licensed in English"
-    assert "Suwayomi" in rules.not_findable_reason(ws("C", GROUP_CHAPTERS, findable=True))
+    assert "extension host" in rules.not_findable_reason(ws("C", GROUP_CHAPTERS, findable=True))
     assert "cannot be upgraded from nyaa yet" in rules.not_findable_reason(ws("U", GROUP_UPGRADES))
     assert "cannot be upgraded" in rules.not_findable_reason(ws("U", GROUP_UPGRADES, reason="coming later"))
     assert rules.not_findable_reason(ws("U", GROUP_UPGRADES, findable=True)) == ""
@@ -231,8 +231,8 @@ def chapter_rec(id, number, status=S.SENT, batch="b1", group="Alpha Scans", erro
 
 def test_the_chapters_group_note_and_why_a_series_cannot_be_looked_up():
     assert rules.group_note(GROUP_CHAPTERS) == rules.GROUP_NOTES[GROUP_CHAPTERS]
-    assert rules.group_note(GROUP_CHAPTERS)[0] == "needs Suwayomi"
-    assert rules.group_note(GROUP_CHAPTERS, True) == ("Suwayomi", "muted")
+    assert rules.group_note(GROUP_CHAPTERS)[0] == "needs extension host"
+    assert rules.group_note(GROUP_CHAPTERS, True) == ("Built-in extensions", "muted")
     assert rules.group_note(GROUP_VOLUMES, True) == rules.GROUP_NOTES[GROUP_VOLUMES]
     series = ws("C", GROUP_CHAPTERS, missing=("41",))
     assert "not set up" in rules.chapters_reason(series, False)

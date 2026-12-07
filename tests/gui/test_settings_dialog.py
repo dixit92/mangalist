@@ -29,10 +29,7 @@ from mangalist.gui.shell import (  # noqa: E402
 from mangalist.services.mangapixer import client as mpc  # noqa: E402
 from mangalist.services.mangapixer import open_cache  # noqa: E402
 
-from mangalist.gui.downloads_backend import SuwayomiCheck, SuwayomiSettingsView  # noqa: E402
-
 from ..downloads.suwayomi_fakes import MANGADEX, WEEB  # noqa: E402
-from .chapter_fakes import PASSWORD as PASSWORD_SUWA  # noqa: E402
 from .chapter_fakes import FakeChapterBackend  # noqa: E402
 from .conftest import FakeBackend, qapp, wait_until  # noqa: E402,F401
 
@@ -130,7 +127,7 @@ def test_eight_sections_in_the_mockups_order_with_their_hints(qapp, db, cache):
         sd.SECTION_APPEARANCE, sd.SECTION_LOGGING]
     assert tuple(SECTIONS) == sd.DIALOG_SECTIONS[:5], "the shell's five are unchanged; Scheduled tasks, Appearance and Logging follow"
     assert [(t, h) for _k, t, h in sd.NAV] == [
-        ("Library", "Roots, file naming"), ("Connected services", "MangaPixer, qBittorrent, Suwayomi"),
+        ("Library", "Roots, file naming"), ("Connected services", "MangaPixer, qBittorrent, Built-in extensions"),
         ("Download sources", "nyaa, chapter sources"), ("Matching", "MangaUpdates"),
         ("Automation", "Remove Completed, default modes"), ("Scheduled tasks", "What runs on its own, and when"),
         ("Appearance", "Light, Dark or the system's"),
@@ -328,15 +325,15 @@ def test_services_cards_before_anything_is_set_up(qapp, db, cache):
     dlg, _ = make(qapp, db, cache, backend)
     dlg.show_section(SECTION_SERVICES)
     page = dlg.pages[SECTION_SERVICES]
-    assert [c.name_label.text() for c in (page.mp_card, page.qbt_card, page.suwayomi_card)] == [
-        "MangaPixer", "qBittorrent", "Suwayomi"]
+    assert [c.name_label.text() for c in (page.mp_card, page.qbt_card, page.ext_card)] == [
+        "MangaPixer", "qBittorrent", "Built-in extensions"]
     assert page.mp_card.badge.text() == "Not set up" and page.qbt_card.badge.text() == "Not set up"
-    assert page.suwayomi_card.badge.text() == "Not available" and page.suwayomi_card.badge.property("badge") == "muted"
+    assert page.ext_card.badge.text() == "Not available" and page.ext_card.badge.property("badge") == "muted"
     assert not page.mp_card.btn_secondary.isEnabled() and not page.qbt_card.btn_secondary.isEnabled()
     assert page.mp_card.used_label.text() == "Used by: Matching, Automation"
     assert page.qbt_card.used_label.text() == "Used by: nyaa"
-    assert page.suwayomi_card.used_label.text() == "Used by: Chapter sources (Download sources)"
-    assert not page.suwayomi_card.btn_primary.isEnabled()                       # this backend cannot talk to Suwayomi
+    assert page.ext_card.used_label.text() == "Used by: Chapter sources (Download sources)"
+    assert not page.ext_card.btn_primary.isEnabled()
 
 
 def test_connected_status_is_checked_live_off_the_ui_thread(qapp, db, cache):
@@ -413,82 +410,6 @@ def test_the_mangapixer_card_lists_libraries_and_root_mapping_and_warns_about_sc
     assert "Request library scans" in card.note_label.text()
 
 
-def test_suwayomi_what_is_it_explains_and_set_up_opens_the_form(qapp, db, cache):
-    told = []
-    backend = FakeChapterBackend(connected=False)
-    dlg, _ = make(qapp, db, cache, backend, info=lambda parent, title, text: told.append((title, text)))
-    page = dlg.pages[SECTION_SERVICES]
-    card = page.suwayomi_card
-    page.suwayomi_info.click()
-    assert told and told[0][0] == "Suwayomi" and "Missing chapters" in told[0][1]
-    assert card.badge.text() == "Not set up" and card.btn_primary.text() == "Set up" and card.btn_primary.isEnabled()
-    assert not card.btn_secondary.isEnabled()                                    # nothing to test yet
-    card.btn_primary.click()
-    assert page.suwayomi_panel is not None and page.stack.currentIndex() == 1
-
-
-def test_suwayomi_card_is_checked_live_and_names_what_to_fix(qapp, db, cache):
-    backend = FakeChapterBackend()
-    dlg, _ = make(qapp, db, cache, backend)
-    page = dlg.pages[SECTION_SERVICES]
-    card = page.suwayomi_card
-    assert card.btn_primary.text() == "Edit" and "192.0.2.10:4567" in card.detail_label.text()
-    assert "/data/appdata/suwayomi/downloads" in card.detail_label.text() and PASSWORD_SUWA not in all_text(dlg)
-    dlg.show_section(SECTION_SERVICES)
-    settle(qapp, dlg)
-    assert card.badge.text() == "Connected v2.4.2366" and card.badge.property("badge") == "ok"
-    assert backend.suwayomi_tested and backend.suwayomi_tested[0][1] is None     # the stored password
-    assert threading.get_ident() not in backend.threads
-    # Suwayomi answers, but "Download as CBZ" is off and FlareSolverr is not set: said on the card.
-    backend.check = SuwayomiCheck(version="v2.4.2366", download_as_cbz=False, flaresolverr=False, folder_found=False)
-    assert page.test_suwayomi()
-    settle(qapp, dlg)
-    note = card.note_label.text()
-    assert "Download as CBZ" in note and "FlareSolverr" in note and "8191" in note and "mangas" in note
-    backend.suwayomi_test_error = "Suwayomi could not be reached at http://192.0.2.10:4567 (ConnectionError)"
-    assert page.test_suwayomi()
-    settle(qapp, dlg)
-    assert card.badge.text() == "Not connected" and "could not be reached" in card.note_label.text()
-
-
-def test_suwayomi_without_a_download_folder_warns(qapp, db, cache):
-    backend = FakeChapterBackend()
-    backend.view = SuwayomiSettingsView(base_url="http://192.0.2.10:4567")
-    dlg, _ = make(qapp, db, cache, backend)
-    card = dlg.pages[SECTION_SERVICES].suwayomi_card
-    assert card.badge.text() == "No download folder" and "cannot be filed" in card.note_label.text()
-
-
-def test_edit_suwayomi_saves_with_a_write_only_password_and_tests_what_is_typed(qapp, db, cache):
-    backend = FakeChapterBackend(connected=False)
-    dlg, _ = make(qapp, db, cache, backend)
-    page = dlg.pages[SECTION_SERVICES]
-    panel = page.edit_suwayomi()
-    assert panel.password_edit.text() == "" and panel.password_edit.echoMode() == QLineEdit.EchoMode.Password
-    assert "8191" in all_text(panel) and "FlareSolverr" in all_text(panel)          # set in Suwayomi itself
-    assert not panel.save() and "address" in panel.status_label.text()              # an address is needed
-    panel.url_edit.setText("http://192.0.2.10:4567")
-    panel.user_edit.setText("owner")
-    panel.password_edit.setText(PASSWORD_SUWA)
-    panel.folder_edit.setText("/data/appdata/suwayomi/downloads")
-    assert panel.test_connection()
-    wait_until(qapp, lambda: panel._call is None)
-    view, password = backend.suwayomi_tested[-1]
-    assert view.base_url == "http://192.0.2.10:4567" and password == PASSWORD_SUWA and backend.suwayomi_saved == []
-    assert "Connected: Suwayomi v2.4.2366" in panel.status_label.text()
-    assert panel.save()
-    view, password = backend.suwayomi_saved[-1]
-    assert (view.base_url, view.username, view.download_dir, password) == (
-        "http://192.0.2.10:4567", "owner", "/data/appdata/suwayomi/downloads", PASSWORD_SUWA)
-    assert dlg.result_data().downloads_changed and page.stack.currentIndex() == 0
-    assert PASSWORD_SUWA not in all_text(dlg)
-    # Edit again: the stored password is never shown; an empty field keeps it.
-    panel = page.edit_suwayomi()
-    assert panel.password_edit.text() == "" and "stored" in panel.password_edit.placeholderText()
-    panel.save()
-    assert backend.suwayomi_saved[-1][1] is None
-
-
 def test_edit_mangapixer_opens_its_panel_and_tells_the_shell_when_it_changed(qapp, db, cache):
     dlg, _ = make(qapp, db, cache)
     page = dlg.pages[SECTION_SERVICES]
@@ -563,8 +484,8 @@ def test_nyaa_needs_qbittorrent(qapp, db, cache):
 def test_suwayomi_sources_wait_for_suwayomi_and_point_to_the_services(qapp, db, cache):
     dlg, _ = make(qapp, db, cache, section=SECTION_SOURCES)
     page = dlg.pages[SECTION_SOURCES]
-    assert "Chapters · Suwayomi" in all_text(page) and "Suwayomi not set up" in all_text(page)
-    assert "needs Suwayomi" not in all_text(page)
+    assert "Chapters · Built-in extensions" in all_text(page) and "Not set up" in all_text(page)
+    assert "Suwayomi" not in all_text(page)
     page.btn_suwayomi.click()
     assert dlg.current == SECTION_SERVICES
     assert not page.sources_list.isEnabled() and not page.load_suwayomi_sources()
@@ -634,7 +555,7 @@ def test_suwayomi_sources_show_the_nyaa_languages_and_the_ones_in_use(qapp, db, 
 
 def test_suwayomi_sources_say_when_suwayomi_cannot_be_read_or_has_none(qapp, db, cache):
     backend = FakeChapterBackend()
-    backend.sources_error = "Suwayomi could not be reached at http://192.0.2.10:4567 (ConnectionError)"
+    backend.sources_error = "The extension host could not be reached at http://127.0.0.1:4570 (ConnectionError)"
     dlg, _ = make(qapp, db, cache, backend)
     page = dlg.pages[SECTION_SOURCES]
     dlg.show_section(SECTION_SOURCES)
@@ -643,7 +564,7 @@ def test_suwayomi_sources_say_when_suwayomi_cannot_be_read_or_has_none(qapp, db,
     backend.sources_error, backend.installed = None, []
     page.btn_sources_reload.click()
     wait_until(qapp, lambda: page._sources_call is None)
-    assert "install extensions in Suwayomi" in page.sources_note.text()
+    assert "The extension host has no sources yet" in page.sources_note.text()
 
 
 # --- Matching and Automation -------------------------------------------------------------------------------
@@ -793,8 +714,8 @@ def open_editors(db, cache, library):
          lambda backend: [(r.name, r.exclusions) for r in db.list_roots()]),
         (SECTION_SERVICES, "qBittorrent's settings", lambda page: page.edit_qbittorrent(),
          lambda panel: panel.url_edit.setText("http://qbt.example:9090"), lambda backend: list(backend.saved)),
-        (SECTION_SERVICES, "Suwayomi's settings", lambda page: page.edit_suwayomi(),
-         lambda panel: panel.password_edit.setText(PASSWORD_SUWA), lambda backend: list(backend.suwayomi_saved)),
+        (SECTION_SERVICES, "the built-in extensions' settings", lambda page: page.edit_extension_host(),
+         lambda panel: panel.url_edit.setText("http://127.0.0.1:4571"), lambda backend: list(backend.host_saved)),
         (SECTION_SERVICES, "MangaPixer's connection", lambda page: page.edit_mangapixer(),
          lambda panel: panel.token_edit.setText(TOKEN), lambda backend: (cache.connection(), cache.token())),
     ]

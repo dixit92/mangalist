@@ -670,18 +670,18 @@ class SourceLookup:
 
 
 def find_mangadex_source(db, mangadex_id: str, *, client_factory: Optional[Callable] = None) -> SourceLookup:
-    """Ask Suwayomi for the series by its MangaDex id on the allowed MangaDex sources (reads only; the chapters panel's
-    own lookup). Never raises: no Suwayomi, no MangaDex source or no such manga is a note, and the chapters panel finds
-    the series later as it does for any other."""
+    """Ask the extension host for the series by its MangaDex id on the allowed MangaDex sources (reads only; the chapters
+    panel's own lookup). Never raises: no extension host, no MangaDex source or no such manga is a note, and the chapters
+    panel finds the series later as it does for any other."""
     from .downloads.chapters import allowed_sources, find_manga
-    from .downloads.chapter_backend import client_from_connection, is_builtin
-    from .services.suwayomi import SuwayomiError
+    from .downloads.chapter_backend import client_from_connection
+    from .services.extensions.compat import ChapterClientError
     from .store.downloads import SuwayomiSettings
 
     settings = SuwayomiSettings(db)
     conn = settings.connection()
-    who = "the extension host" if conn is not None and conn.builtin else "Suwayomi"     # the chosen chapter backend
-    who_cap = who[:1].upper() + who[1:]
+    who = "the extension host"
+    who_cap = "The extension host"
     if conn is None or not conn.base_url:
         return SourceLookup(note=f"{who_cap} is not set up: the chapters are found when you first open them.")
     try:
@@ -692,16 +692,15 @@ def find_mangadex_source(db, mangadex_id: str, *, client_factory: Optional[Calla
         languages = ("all", "en")
     client = (client_factory or client_from_connection)(conn)
     try:
-        if is_builtin(client):
-            from .downloads import host_identity
+        from .downloads import host_identity
 
-            host_identity.check(db, client)
+        host_identity.check(db, client)
         sources = allowed_sources(list(client.sources()), settings.sources(), languages)
         if not any(s.is_mangadex for s in sources):
             return SourceLookup(note=f"No MangaDex source is allowed in {who}: the chapters are found when you first "
                                      "open them.")
         found = find_manga(client, sources, mangadex_id=mangadex_id, titles=(), title_search=False)
-    except SuwayomiError as exc:
+    except ChapterClientError as exc:
         return SourceLookup(note=f"{who_cap} could not be asked ({exc}).")
     except Exception as exc:  # noqa: BLE001
         _log.info("Add a series: %s lookup failed (%s)", who, type(exc).__name__)

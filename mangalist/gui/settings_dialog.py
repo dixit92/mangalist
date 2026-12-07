@@ -49,7 +49,7 @@ from .shell import (
 
 NAV = (
     (SECTION_LIBRARY, "Library", "Roots, file naming"),
-    (SECTION_SERVICES, "Connected services", "MangaPixer, qBittorrent, Suwayomi"),
+    (SECTION_SERVICES, "Connected services", "MangaPixer, qBittorrent, Built-in extensions"),
     (SECTION_SOURCES, "Download sources", "nyaa, chapter sources"),
     (SECTION_MATCHING, "Matching", "MangaUpdates"),
     (SECTION_AUTOMATION, "Automation", "Remove Completed, default modes"),
@@ -231,21 +231,9 @@ class SettingsDialog(QDialog):
         page.mangapixer_changed.connect(lambda: self._flag("mangapixer"))
         page.downloads_changed.connect(lambda: self._flag("downloads"))
         page.section_requested.connect(self.show_section)
-        switched = getattr(page, "backend_switched", None)
-        if switched is not None:                    # the chapter backend was chosen on this page: the other one follows
-            switched.connect(lambda key, source=page: self._backend_switched(source, key))
-
-    def _backend_switched(self, source: SectionPage, key: str) -> None:
-        """One setting, two places (Connected services' chooser and Download sources' card): the page that did not make
-        the choice follows it, and the hint of Connected services names the program."""
-        for page in self.pages.built():
-            follow = getattr(page, "note_backend_switched", None)
-            if page is not source and callable(follow):
-                follow(key)
-        self._refresh_nav()
 
     def _refresh_nav(self) -> None:
-        """The hint of Connected services names the chapter program in use (the entry's text is the default)."""
+        """The hint of Connected services names the services."""
         hint = self._nav[SECTION_SERVICES].hint
         hint.setText(f"MangaPixer, qBittorrent, {label_of(self._backend)}")
 

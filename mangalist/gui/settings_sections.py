@@ -49,7 +49,7 @@ from ..downloads.options import (
 )
 from .automation_rules import MODE_HELP, MODE_LABELS, MODES, has_automation
 from .background import describe_error, start_call
-from .chapter_words import CARD_TITLE, backend_key, label_of, reword
+from .chapter_words import CARD_TITLE, label_of, reword
 from .download_rules import (
     held_size_text,
 )
@@ -59,7 +59,7 @@ from .spin_arrows import pad_spin
 from .downloads_backend import BackendError, DownloadsBackend
 from .links import open_folder as open_folder_default
 from .settings_common import SectionPage
-from .settings_services import BACKENDS, CHOOSER_LEAD, SCAN_FORBIDDEN_NOTE, scan_forbidden
+from .settings_services import SCAN_FORBIDDEN_NOTE, scan_forbidden
 from . import start_window
 from .start_window import StartWindow
 from .shell import SECTION_SERVICES
@@ -70,17 +70,11 @@ SOURCES_LEAD = "Where releases come from. A source works only when the service i
 MATCHING_LEAD = "Where series information comes from. Not download sources."
 AUTOMATION_LEAD = "How automatic downloads and filing behave. When things run is under Scheduled tasks."
 LOGGING_LEAD = "What MangaList writes to its log files, and where they are."
-SUWAYOMI_EXPLAIN = ("The sources installed in Suwayomi (from their extensions). Tick the ones MangaList may use, in "
-                    "the order it tries them: MangaDex first - it is found by the MangaDex id MangaPixer links; the "
-                    "others by title, and you confirm the match once per series. The scanlation group is chosen per "
-                    "series in the Download tab.")
 BUILTIN_EXPLAIN = ("The sources of the extensions installed in MangaList's built-in extension host (install them under "
                    "Connected services > Built-in extensions > Extensions). Tick the ones MangaList may use, in the "
                    "order it tries them: MangaDex first - it is found by the MangaDex id MangaPixer links; the others "
                    "by title, and you confirm the match once per series. The scanlation group is chosen per series in "
                    "the Download tab.")
-SHARED_NOTE = ("The ticks and the order are shared by Suwayomi and the built-in extensions; a source only the other "
-               "program has installed keeps its place while you edit this list.")
 CHIP_NOT_CHECKED, CHIP_CHECKING = "Not checked", "Checking..."
 CHIP_CONNECTED, CHIP_STARTING, CHIP_UNREACHABLE = "Connected", "Starting...", "Not reachable"
 
@@ -108,7 +102,7 @@ def merge_allowed(stored, listed_ids, ticked) -> list:
 BUDGET_HELP = ("Counts every download MangaList has sent and not yet removed: downloading, waiting to be filed, and "
                "seeding (a partial download counts only its selected files). A send that would go over it waits in a "
                "queue and goes to qBittorrent by itself once Remove Completed has made room. Lowering it removes "
-               "nothing; new sends then wait. Chapter downloads (Suwayomi) do not count: they do not seed.")
+               "nothing; new sends then wait. Chapter downloads (Built-in extensions) do not count: they do not seed.")
 AUTOMATIC_DOWNLOADS_LEAD = ("Each series is Off, Notify or Auto - set per series wherever it shows (the List, the To get "
                             "list, Found: Automatic downloads), or for a whole library in Library > Edit. Series you "
                             "have not set follow their library's default, else this one.")
@@ -120,9 +114,6 @@ FIXED_SEEDERS = "Always on: releases nobody is seeding are never shown."
 
 
 class SourcesPage(SectionPage):
-    #: The owner chose another chapter backend on this card (the key): the dialog tells Connected services.
-    backend_switched = Signal(str)
-
     def __init__(self, db, backend: Optional[DownloadsBackend], parent: Optional[QWidget] = None):
         super().__init__("Download sources", SOURCES_LEAD, parent)
         self._db = db
@@ -172,7 +163,7 @@ class SourcesPage(SectionPage):
         self.partial_check.toggled.connect(self._partial_changed)
         self.budget_spin.valueChanged.connect(self._budget_changed)
 
-    # Suwayomi sources (the Suwayomi MVP, 2026-10-10): the installed sources as Suwayomi lists them, ticked = allowed,
+    # Chapter sources (built-in extensions): the installed sources as the extension host lists them, ticked = allowed,
     # in order. Read off the UI thread when the section is shown; every change is stored at once.
     def _suwayomi_card(self) -> QWidget:
         from PySide6.QtWidgets import QAbstractItemView, QListWidget
@@ -181,10 +172,11 @@ class SourcesPage(SectionPage):
         sv = QVBoxLayout(suwayomi)
         sv.setContentsMargins(20, 16, 20, 16)
         sv.setSpacing(10)
-        self.btn_suwayomi = button("Set up Suwayomi")
+        self.btn_suwayomi = button("Set up Built-in extensions")
         self.btn_suwayomi.clicked.connect(lambda: self.section_requested.emit(SECTION_SERVICES))
-        self.suwayomi_badge = pill("Suwayomi not set up", "warn")
-        self.btn_sources_reload = button("Reload", link=True, tip="Read the installed sources from Suwayomi again")
+        self.suwayomi_badge = pill("Not set up", "warn")
+        self.btn_sources_reload = button("Reload", link=True,
+                                         tip="Read the installed sources from the extension host again")
         self.btn_sources_reload.clicked.connect(self.load_suwayomi_sources)
         self.btn_sources_reset = button("Reset to default", link=True,
                                         tip="Use MangaDex alone, in your nyaa languages (English unless Raw is ticked)")
@@ -193,22 +185,7 @@ class SourcesPage(SectionPage):
         sv.addLayout(hbox(label(CARD_TITLE, "name"), self.sources_program,
                           self.suwayomi_badge, None, self.btn_sources_reset, self.btn_sources_reload, self.btn_suwayomi,
                           spacing=10))
-        # the chooser of Connected services (owner, 2026-10-24: "there should be a switch to get chapters either using
-        # the Suwayomi method or the in-house method"): one setting, two places, the same guard
-        self.backend_combo = QComboBox()
-        self.backend_combo.setObjectName("chapterBackend")
-        for key, text in BACKENDS:
-            self.backend_combo.addItem(text, key)
-        self.backend_note = label("", "muted", wrap=True)
-        self.chooser = QWidget()
-        chooser = QVBoxLayout(self.chooser)
-        chooser.setContentsMargins(0, 0, 0, 0)
-        chooser.setSpacing(4)
-        chooser.addLayout(hbox(label(CHOOSER_LEAD), self.backend_combo, None, spacing=8))
-        chooser.addWidget(self.backend_note)
-        sv.addWidget(self.chooser)
-        self.backend_combo.activated.connect(self._backend_chosen)
-        self.sources_explain = label(SUWAYOMI_EXPLAIN, "lead", wrap=True)
+        self.sources_explain = label(BUILTIN_EXPLAIN, "lead", wrap=True)
         sv.addWidget(self.sources_explain)
         self.sources_list = QListWidget()
         self.sources_list.setObjectName("suwayomiSources")
@@ -228,7 +205,6 @@ class SourcesPage(SectionPage):
         self._source_rows: list = []
         self.sources_note = label("", "muted", wrap=True)
         sv.addLayout(hbox(self.btn_up, self.btn_down, self.sources_note, None, spacing=8))
-        sv.addWidget(label(SHARED_NOTE, "muted", wrap=True))
         self.suwayomi_rows = suwayomi
         self._sources_call = None
         self._loading_sources = False
@@ -244,21 +220,12 @@ class SourcesPage(SectionPage):
             return False
 
     def _builtin(self) -> bool:
-        """Chapter downloads go through the built-in extensions (prototype/mihon-mangalist)."""
-        chosen = getattr(self._backend, "chapter_backend", None) if self._backend is not None else None
-        try:
-            return callable(chosen) and chosen() == "extensions"
-        except Exception:  # noqa: BLE001
-            return False
+        return True
 
-    # --- the chosen program, its words and its status chip --------------------------------------------------------
+    # --- wording and status chip ---------------------------------------------------------------------------------
 
     def _w(self, text: str) -> str:
         return reword(self._backend, text) or ""
-
-    def _chooser_available(self) -> bool:
-        return (self._backend is not None and callable(getattr(self._backend, "chapter_backend", None))
-                and callable(getattr(self._backend, "set_chapter_backend", None)))
 
     def _set_chip(self, text: str, kind: str) -> None:
         self._chip = text
@@ -266,84 +233,31 @@ class SourcesPage(SectionPage):
         set_prop(self.suwayomi_badge, "badge", kind)
 
     def _show_suwayomi_state(self) -> None:
-
         ready = self._suwayomi_ready()
-        builtin = self._builtin()
         self.sources_program.setText(f"Chapters · {label_of(self._backend)}")
-        self.sources_explain.setText(BUILTIN_EXPLAIN if builtin else SUWAYOMI_EXPLAIN)
-        self.btn_sources_reload.setToolTip(self._w("Read the installed sources from Suwayomi again"))
-        self.chooser.setVisible(self._chooser_available())
-        self.backend_combo.setCurrentIndex(max(0, self.backend_combo.findData(backend_key(self._backend))))
+        self.sources_explain.setText(BUILTIN_EXPLAIN)
+        self.btn_sources_reload.setToolTip("Read the installed sources from the extension host again")
         if hasattr(self, "budget_help"):
-            self.budget_help.setText(self._w(BUDGET_HELP))
+            self.budget_help.setText(BUDGET_HELP)
         if not ready:
-            # "Ready" used to mean only "an address is stored"; without one there is nothing to check
-            self._set_chip("Not set up" if builtin else "Suwayomi not set up", "warn")
+            self._set_chip("Not set up", "warn")
         elif self._chip in ("Not set up", "Suwayomi not set up"):
             self._set_chip(CHIP_NOT_CHECKED, "muted")
-        self.btn_suwayomi.setText(self._w("Set up Suwayomi"))
+        self.btn_suwayomi.setText("Set up Built-in extensions")
         self.btn_suwayomi.setVisible(not ready)
         for w in (self.sources_list, self.btn_up, self.btn_down, self.btn_sources_reload, self.btn_sources_reset):
             w.setEnabled(ready)
         if not ready:
-            self.sources_note.setText(self._w("Connect Suwayomi first (Settings > Connected services)."))
-
-    def _backend_chosen(self, _index: int = 0) -> bool:
-        """The chooser: the same setting and the same guard as Connected services' (the backend refuses while chapter
-        downloads are in progress with the other program)."""
-        key = self.backend_combo.currentData()
-        if not self._chooser_available() or key == backend_key(self._backend):
-            return False
-        try:
-            self._backend.set_chapter_backend(key)
-        except BackendError as exc:
-            self.backend_note.setText(f"Not switched: {exc}")
-            set_tone(self.backend_note, "bad")
-            self._show_suwayomi_state()
-            return False
-        self.backend_note.setText("")
-        set_tone(self.backend_note, "")
-        self.downloads_changed.emit()
-        self.note_backend_switched(key)
-        self.backend_switched.emit(key)
-        return True
-
-    def choose_backend(self, key: str) -> bool:
-        """Pick a chapter backend as the owner would (tests)."""
-        self.backend_combo.setCurrentIndex(self.backend_combo.findData(key))
-        return self._backend_chosen()
-
-    def note_backend_switched(self, key: str) -> None:
-        """The chapter backend is *key* now (chosen here or under Connected services): the list of the other program is
-        dropped at once and the chosen program's is read - the host with a minute's grace, since it is only starting (B7,
-        A6)."""
-        self._retry_timer.stop()
-        if self._sources_call is not None:
-            self._sources_call.abandon()
-            self._sources_call = None
-        self._source_rows = []
-        self._loading_sources = True
-        self.sources_list.clear()
-        self._loading_sources = False
-        self.all_langs_check.setVisible(False)
-        self.backend_note.setText("")
-        if key == "extensions":
-            self._start.open()
-        else:
-            self._start.close()
-        self._set_chip(CHIP_NOT_CHECKED, "muted")
-        self._show_suwayomi_state()
-        self.load_suwayomi_sources()
+            self.sources_note.setText("Connect the extension host first (Settings > Connected services).")
 
     def load_suwayomi_sources(self) -> bool:
-        """Read the installed sources from the chosen program (off the UI thread). That read is also the status check: the
-        chip says Connected only once the program answered."""
+        """Read the installed sources from the extension host (off the UI thread). That read is also the status check:
+        the chip says Connected only once the host answered."""
         loader = getattr(self._backend, "suwayomi_sources", None) if self._backend is not None else None
         if not callable(loader) or not self._suwayomi_ready() or self._sources_call is not None:
             return False
-        key = backend_key(self._backend)
         self._retry_timer.stop()
-        self.sources_note.setText(self._w("Reading the sources from Suwayomi..."))
+        self.sources_note.setText("Reading the sources from the extension host...")
         if self._chip != CHIP_STARTING:
             self._set_chip(CHIP_CHECKING, "muted")
         holder: list = []
@@ -352,34 +266,27 @@ class SourcesPage(SectionPage):
             if holder and self._sources_call is holder[0]:
                 self._sources_call = None
 
-        call = start_call(loader, lambda sources: self._sources_read(key, sources),
-                          lambda message: self._sources_failed(key, message), done)
+        call = start_call(loader, self._sources_read, self._sources_failed, done)
         holder.append(call)
         self._sources_call = call
         return True
 
-    def _sources_read(self, key: str, sources) -> None:
-        if key != backend_key(self._backend):          # the owner switched meanwhile: that answer is the other program's
-            return
+    def _sources_read(self, sources) -> None:
         self._start.close()
         self._set_chip(CHIP_CONNECTED, "ok")
         self.show_sources(sources)
 
-    def _sources_failed(self, key: str, message: str) -> None:
-        if key != backend_key(self._backend):
-            return
-        if self._builtin() and self._start.active():
+    def _sources_failed(self, message: str) -> None:
+        if self._start.active():
             self._set_chip(CHIP_STARTING, "muted")
-            self.sources_note.setText("The extension host is starting (it starts by itself within a minute of choosing "
-                                      "it); MangaList keeps trying.")
+            self.sources_note.setText("The extension host is starting; MangaList keeps trying.")
             self._retry_timer.start(start_window.RETRY_MS)
             return
         self._set_chip(CHIP_UNREACHABLE, "bad")
         self.sources_note.setText(f"Could not read them: {message}")
 
     def _retry_sources(self) -> None:
-        if self._builtin():
-            self.load_suwayomi_sources()
+        self.load_suwayomi_sources()
 
     def show_sources(self, sources) -> None:
         """``[(SuwayomiSource, allowed)]`` in order (the backend's answer)."""
@@ -420,9 +327,8 @@ class SourcesPage(SectionPage):
         self._loading_sources = False
         n = sum(1 for _s, allowed in shown if allowed)
         self.sources_note.setText(f"{n} of {len(sources)} in use" if sources else
-                                  ("The extension host has no sources yet: install extensions (Settings > Connected "
-                                   "services > Built-in extensions > Extensions; MangaDex first)." if self._builtin() else
-                                   "Suwayomi has no sources yet: install extensions in Suwayomi (MangaDex first)."))
+                                  "The extension host has no sources yet: install extensions (Settings > Connected "
+                                  "services > Built-in extensions > Extensions; MangaDex first).")
 
     def reset_suwayomi_sources(self) -> bool:
         """Forget the ticks and the order: MangaDex alone in the nyaa languages, then read the list again."""

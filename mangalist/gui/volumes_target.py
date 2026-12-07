@@ -207,12 +207,12 @@ def chapter_status_tooltip(record: DownloadRecord) -> str:
 
 
 def chapter_words(record: DownloadRecord, text: str) -> str:
-    """*text* (written for Suwayomi) worded for the program the chapter download belongs to - when it is shown, so a
-    stored note never has to match any wording (transition audit A3 / B1)."""
+    """Word *text* for the chapter download's backend (Built-in extensions by default; preserves 'Suwayomi' only for
+    historical records explicitly tagged ``backend == 'suwayomi'``)."""
     from ..downloads.chapter_backend import wording
-    from ..downloads.contracts import CHAPTER_BACKEND_EXTENSIONS
+    from ..downloads.contracts import CHAPTER_BACKEND_SUWAYOMI
 
-    return wording(text, getattr(record, "backend", "") == CHAPTER_BACKEND_EXTENSIONS) or text
+    return wording(text, getattr(record, "backend", "") != CHAPTER_BACKEND_SUWAYOMI) or text
 
 
 def status_parts(record: DownloadRecord) -> Tuple[str, str]:

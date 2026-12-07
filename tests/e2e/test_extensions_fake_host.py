@@ -59,10 +59,8 @@ def test_one_chapter_from_send_to_filed_through_the_built_in_extensions(db, tmp_
     assert backend.load_extension_host().downloads_path == str(host.downloads_path)    # learned from the host
     assert not (host.downloads_path / "mangas" / "MangaDex (EN)").exists()           # emptied folders gone too
     assert any("chapters: 1 checked: 1 filed" in said for said in out.checks)
-    # The series' choice is the host's own (its manga ids are not Suwayomi's)
+    # The series' choice is stored under the extension host's key
     assert backend.suwayomi.series_choice(sid)["manga_id"] == 1
-    backend.suwayomi.set_backend(CHAPTER_BACKEND_SUWAYOMI)
-    assert backend.suwayomi.series_choice(sid) == {}
 
 
 def test_a_title_only_source_with_a_decimal_chapter_and_no_group(db, tmp_path, host):
@@ -103,9 +101,6 @@ def test_a_download_the_host_gives_up_on_waits_and_retry_puts_it_back(db, tmp_pa
     from mangalist.downloads.chapter_retry import is_stuck
 
     assert is_stuck(rec) and rec.error.startswith("The extension host could not download it")
-    # Switching backends now is refused: a chapter download is still with the host.
-    with pytest.raises(BackendError, match="still in progress with the extension host"):
-        backend.set_chapter_backend(CHAPTER_BACKEND_SUWAYOMI)
     host.fail_urls.clear()
     backend.retry_chapter_downloads([rid])
     assert wait_for(lambda: not host.queue)
@@ -160,6 +155,5 @@ def test_settings_check_addresses_and_the_download_folder_override(db, tmp_path,
     check = backend.test_extension_host()
     assert check.downloads_path == str(host.downloads_path) and check.files_from == str(seen)
     assert check.folder_found is True and any("No extension is installed" in n for n in check.notes())
-    backend.set_chapter_backend(CHAPTER_BACKEND_EXTENSIONS)
     conn = backend.suwayomi.connection()
     assert conn.builtin and conn.download_dir == str(seen) and conn.base_url == host.url

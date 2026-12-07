@@ -32,22 +32,12 @@ def host(tmp_path):
 
 def choose(db, url: str) -> SuwayomiSettings:
     s = SuwayomiSettings(db)
-    s.set_backend(CHAPTER_BACKEND_EXTENSIONS)
     s.save_extension_host(ExtensionHostConfig(url=url))
     return s
 
 
 def run(db):
     return make_extension_updates(open_db=lambda: db)(JobContext())
-
-
-def test_skipped_while_chapter_downloads_go_through_suwayomi(db, host):
-    host.installed[WEEB_PKG] = "1.4.1"
-    SuwayomiSettings(db).set_backend(CHAPTER_BACKEND_SUWAYOMI)
-    SuwayomiSettings(db).save_extension_host(ExtensionHostConfig(url=host.url))
-    result = run(db)
-    assert result.status == "skipped" and "Built-in extensions is not chosen" in result.message
-    assert eu.read_check(db) is None and host.requests == []
 
 
 def test_skipped_while_the_host_is_down(db):

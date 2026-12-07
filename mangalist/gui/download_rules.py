@@ -17,15 +17,15 @@ from .volumes_target import status_text
 
 GROUP_TITLES: Mapping[str, str] = {GROUP_VOLUMES: "Missing volumes", GROUP_CHAPTERS: "Missing chapters",
                                    GROUP_UPGRADES: "Upgrades"}
-#: (note, tone): the small text at the right of a group's header; ``warn`` is the amber of "needs Suwayomi".
+#: (note, tone): the small text at the right of a group's header.
 GROUP_NOTES: Mapping[str, Tuple[str, str]] = {GROUP_VOLUMES: ("nyaa", "muted"),
-                                              GROUP_CHAPTERS: ("needs Suwayomi", "warn"),
+                                              GROUP_CHAPTERS: ("needs extension host", "warn"),
                                               GROUP_UPGRADES: ("nyaa", "muted")}
 NOT_NYAA_REASONS: Mapping[str, str] = {
-    GROUP_CHAPTERS: "Missing chapters come from Suwayomi, which is not set up yet (Settings > Connected services).",
+    GROUP_CHAPTERS: "Missing chapters come from the extension host, which is not set up yet (Settings > Connected services).",
 }
-#: The Missing chapters group's note once Suwayomi is connected (the Suwayomi MVP).
-CHAPTERS_READY_NOTE: Tuple[str, str] = ("Suwayomi", "muted")
+#: The Missing chapters group's note once the extension host is connected.
+CHAPTERS_READY_NOTE: Tuple[str, str] = ("Built-in extensions", "muted")
 
 
 def group_note(group: str, suwayomi_ready: bool = False) -> Tuple[str, str]:

@@ -281,7 +281,7 @@ def test_a_waiting_finding_the_owner_sends_is_provisional_too(db, lib):
     check(db, lib)                                       # Notify: the new chapter waits in Found
     (f,) = FindingStore(db).list("waiting")
     assert f.payload["usual"] == USUAL
-    assert send_finding(db, f.id, backend=lib.backend, wanted=[]) == "Sent ch 4 to Suwayomi."
+    assert send_finding(db, f.id, backend=lib.backend, wanted=[]) == "Sent ch 4 to the extension host."
     (rec,) = records(lib).values()
     assert lib.backend.chapter_ledger.request(rec.id)[ug.KEY_USUAL] == USUAL
     arrive(lib, 204)

@@ -871,18 +871,16 @@ class ChapterSendOutcome:
 
     def text(self) -> str:
         from ..gui.volumes_target import numbers_text
-        from .chapter_backend import wording
-        from .contracts import CHAPTER_BACKEND_EXTENSIONS
 
         sent = [c for r in self.records if r.status == DownloadStatus.SENT for c in r.wanted_chapters]
         parts = []
         if sent:
-            parts.append(f"Sent ch {numbers_text(sent)} to Suwayomi")
+            parts.append(f"Sent ch {numbers_text(sent)} to the extension host")
         if self.error:
-            parts.append(f"Suwayomi refused the download: {self.error}")
+            parts.append(f"The extension host refused the download: {self.error}")
         if self.skipped:
             parts.append(f"skipped {len(self.skipped)} ({'; '.join(self.skipped[:3])})")
-        return wording("; ".join(parts), self.backend == CHAPTER_BACKEND_EXTENSIONS) or "Nothing was sent."
+        return "; ".join(parts) or "Nothing was sent."
 
 
 def send_chapters(client: ChapterClient, ledger, series_id: int, match: MangaMatch, picks: Sequence[SuwayomiChapter],

@@ -82,7 +82,7 @@ def test_totals_and_the_send_all_question_name_the_count_and_the_size():
     assert ar.total_text(found) == "3 waiting · 1 GB + 2 of size not known"
     title, text = ar.send_all_question(found)
     assert title == "Send all 3?"
-    assert "2 torrents (1 GB plus 1 of a size not known yet)" in text and "1 set of chapters (Suwayomi)" in text
+    assert "2 torrents (1 GB plus 1 of a size not known yet)" in text and "1 set of chapters (Built-in extensions)" in text
     assert "download budget" in text
     assert "budget" not in ar.send_all_question([found[2]])[1]                 # chapters only: no budget
     assert ar.send_all_summary([("A v03", None), ("B v01", "refused")]) == (

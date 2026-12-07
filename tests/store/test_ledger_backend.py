@@ -152,42 +152,27 @@ def test_active_by_program_and_the_stuck_mark(chapters, lib):
         send(chapters, lib["A"], [(7, "3")], "nope")
 
 
-def test_series_choices_go_under_the_program_that_answered(db, lib):
+def test_series_choices_go_under_extensions_and_stamp_host_instance(db, lib):
     settings = SuwayomiSettings(db)
-    settings.set_backend(SUW)
-    settings.set_series_choice(lib["A"], backend=EXT, manga_id=73, source_id="1", how="confirmed")
-    assert settings.series_choice(lib["A"]) == {}                                    # Suwayomi's untouched
-    assert settings.series_choice(lib["A"], EXT)["manga_id"] == 73
+    settings.set_series_choice(lib["A"], manga_id=73, source_id="1", how="confirmed")
+    assert settings.series_choice(lib["A"])["manga_id"] == 73
     db.set_meta("extensions.host_instance", "db-1")
-    settings.set_series_choice(lib["A"], backend=EXT, manga_id=74, carried_from={"x": 1})
-    assert settings.series_choice(lib["A"], EXT)["host_instance"] == "db-1"
-    settings.set_series_choice(lib["A"], backend=EXT, manga_id=75)                  # chosen on the host now
-    assert "carried_from" not in settings.series_choice(lib["A"], EXT)
+    settings.set_series_choice(lib["A"], manga_id=74)
+    assert settings.series_choice(lib["A"])["host_instance"] == "db-1"
 
 
-def test_the_default_program_is_the_built_in_extensions_unless_suwayomi_was_set_up(db):
-    """Owner, 2026-11-10: nothing chosen is the built-in extensions; a stored Suwayomi connection (a set-up from when
-    Suwayomi was the default) stays on Suwayomi; an explicit choice wins either way."""
-    from mangalist.downloads.contracts import SuwayomiConnection
-
+def test_builtin_extensions_is_sole_backend_and_legacy_suwayomi_settings_are_tolerated(db):
+    """Built-in extensions is always the chapter backend; legacy Suwayomi settings/meta rows are tolerated cleanly."""
     settings = SuwayomiSettings(db)
-    assert settings.backend() == EXT and settings.builtin                            # a fresh database
-    assert settings.connection().backend == EXT and settings.suwayomi_connection() is None
-    settings.save_connection(SuwayomiConnection("http://suwayomi.invalid:4567"))
-    assert settings.backend() == SUW and not settings.builtin                        # set up before, never chosen
-    assert settings.connection().base_url == "http://suwayomi.invalid:4567"
-    settings.set_backend(EXT)
-    assert settings.backend() == EXT                                                 # the choice wins over the connection
-    settings.set_backend(SUW)
-    settings.forget_connection()
-    assert settings.backend() == SUW and settings.connection() is None               # ... and over none
-    db.delete_setting("downloads.chapter_backend")
-    assert settings.backend() == EXT                                                 # forgotten and nothing chosen
-    settings.save_connection(SuwayomiConnection("http://suwayomi.invalid:4567"))
-    settings.forget_connection()
-    assert settings.backend() == EXT
-    with pytest.raises(ValueError):
-        settings.set_backend("nope")
+    assert settings.backend() == EXT and settings.builtin
+    assert settings.connection().backend == EXT
+    # Legacy settings / meta rows from before Suwayomi was retired do not crash or switch backend
+    db.set_setting("downloads.chapter_backend", "suwayomi")
+    db.set_meta("suwayomi.connection", json.dumps({"base_url": "http://suwayomi.invalid:4567"}))
+    assert settings.backend() == EXT and settings.builtin
+    assert settings.connection().backend == EXT
+    assert settings.connection_for(EXT) is not None
+    assert settings.connection_for(SUW) is None
 
 
 def test_in_place_usual_group_replacement_same_chapter_id(db, chapters, tmp_path):

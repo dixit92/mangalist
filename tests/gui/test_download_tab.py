@@ -90,7 +90,7 @@ def test_the_groups_counts_notes_and_rows(qapp):
         assert tab.group_chips[group].isChecked() and tab.count_label.text() == "5 series"
     assert seen[GROUP_VOLUMES] == (["MISSING VOLUMES · 3"], ["Frieren", "Oshi no Ko", "Vinland Saga"], "nyaa")
     assert seen[GROUP_UPGRADES] == (["UPGRADES · 1"], ["Spy x Family"], "nyaa")
-    assert seen[GROUP_CHAPTERS] == (["MISSING CHAPTERS · 1"], ["Example Webcomic"], "needs Suwayomi")
+    assert seen[GROUP_CHAPTERS] == (["MISSING CHAPTERS · 1"], ["Example Webcomic"], "needs extension host")
     tab.show_group(GROUP_VOLUMES)
     frieren = tab._items["/lib/Frieren"]
     assert frieren.data(0, dt.ROLE_SUB) == "Vol. 12-13" and frieren.checkState(0) == Qt.CheckState.Unchecked
@@ -188,7 +188,7 @@ def test_a_series_that_cannot_be_searched_says_why_and_asks_nothing(qapp):
     tab, backend = make(qapp)
     tab.focus("/lib/Example Webcomic")
     assert tab.releases.title_label.text() == "Example Webcomic"
-    assert "Suwayomi" in tab.releases.message_text.text() and tab.releases.subtitle_label.text() == "Wanted: Ch. 41-44"
+    assert "extension host" in tab.releases.message_text.text() and tab.releases.subtitle_label.text() == "Wanted: Ch. 41-44"
     assert tab.releases.message_action.text() == "Open Settings" and not tab.releases.btn_send.isEnabled()
     sections = []
     tab.settings_requested.connect(sections.append)

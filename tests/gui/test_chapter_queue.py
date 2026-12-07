@@ -84,19 +84,17 @@ def test_a_state_the_program_adds_is_shown_as_it_is():
 
 # --- the dialog -------------------------------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("key", ("suwayomi", "extensions"))
-def test_the_dialog_lists_the_queue_in_the_programs_words(qapp, dialogs, key):
-    backend = backend_with_queue(key)
+def test_the_dialog_lists_the_queue_in_the_programs_words(qapp, dialogs):
+    backend = backend_with_queue("extensions")
     dlg = open_queue(qapp, dialogs, backend)
-    program = "Built-in extensions" if key == "extensions" else "Suwayomi"
-    assert dlg.title_label.text() == f"Chapter download queue · {program}"
+    assert dlg.title_label.text() == "Chapter download queue · Built-in extensions"
     assert cells(dlg) == [["Example Webcomic", "ch 41", "Downloading", "40%", "1"],
                           ["Example Webcomic", "ch 42", "Waiting", "", ""],
                           ["Example Webcomic", "ch 43", "Failed", "", "4"],
                           ["(not sent by MangaList)", "id 999", "Waiting", "", ""]]
     assert dlg.summary_label.text() == "1 downloading, 2 waiting, 1 failed"
     texts = "\n".join(w.text() + w.toolTip() for w in dlg.findChildren(QLabel)) + dlg.table.item(2, cq.COL_STATE).toolTip()
-    assert ("Suwayomi" not in texts) == (key == "extensions")
+    assert "Suwayomi" not in texts
     assert dlg.btn_close.text() == "Close" and not dlg.status_label.text()
     # it was read off the UI thread
     assert threading.get_ident() not in backend.threads
@@ -141,7 +139,7 @@ def test_retry_and_cancel_are_buttons_for_the_failed_rows_with_a_record(qapp, di
     assert dlg.cancel_selected()
     wait_until(qapp, lambda: not dlg._calls)
     assert backend.cancelled == [(103,)] and len(asked) == 1
-    assert "out of Suwayomi's download queue" in asked[0] and "1 chapter " in asked[0]
+    assert "out of the extension host's download queue" in asked[0] and "1 chapter " in asked[0]
 
 
 def test_cancel_asks_first_and_no_means_nothing_happens(qapp, dialogs):
@@ -194,7 +192,6 @@ def test_the_real_backend_reads_the_hosts_queue(qapp, dialogs, tmp_path):
     try:
         backend = Backend(db)
         backend.save_extension_host(ExtensionHostConfig(url=host.url))
-        backend.set_chapter_backend("extensions")
         host.queue += [{"chapterId": 31, "state": "ERROR", "progress": 0.0, "tries": 4},
                        {"chapterId": 32, "state": "DOWNLOADING", "progress": 0.5, "tries": 1}]
         assert cq.queue_available(backend)

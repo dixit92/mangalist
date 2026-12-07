@@ -75,7 +75,6 @@ _EXTRA: Tuple[Tuple[str, str], ...] = (
     ("mangalist.downloads.host_identity", "Extensions"),
     ("mangalist.headless.extension_updates_job", "Extensions"),
     ("mangalist.gui.extensions_page", "Extensions"),
-    ("mangalist.gui.carry_over_panel", "Extensions"),
     ("mangalist.extension_host", "Extensions"),
     ("mangalist.extensionhost", "Extensions"),
     ("suwayomi", "Extensions"),

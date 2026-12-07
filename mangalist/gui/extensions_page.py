@@ -47,11 +47,9 @@ from .background import BackgroundCall, start_call
 from .download_widgets import button, checkbox, flat_table, hbox, label
 from .tables import cell, resizable_columns
 
-HOST_INTRO = ("MangaList's own extension host runs Mihon / Tachiyomi extensions (MangaDex, Weeb Central, MangaFire, ...) "
-              "without Suwayomi and downloads chapters for MangaList. In the container it starts by itself while "
-              "\"Built-in extensions\" is chosen above - and, with Suwayomi chosen, whenever this page, Test "
-              "connection or a carry-over needs it (it stops again 30 minutes later); on a desktop, start the host "
-              "yourself and enter its address.")
+HOST_INTRO = ("MangaList's built-in extension host runs Mihon / Tachiyomi extensions (MangaDex, Weeb Central, "
+              "MangaFire, ...) and downloads chapters for MangaList. In the container it starts by itself; on a "
+              "desktop, start the host yourself and enter its address.")
 HOST_FOLDER_HELP = ("Where MangaList finds the host's downloads (the folder holding \"mangas\"), as MangaList sees it. "
                     "Empty: the host's own folder - right whenever the host runs next to MangaList, as in the container.")
 HOST_DOWNLOADS_HELP = ("Where the host downloads chapters (the container starts it with this folder). Put it on the same disk "

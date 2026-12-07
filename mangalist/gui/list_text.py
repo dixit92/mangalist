@@ -18,7 +18,7 @@ from .shell import GROUP_CHAPTERS, GROUP_UPGRADES, GROUP_VOLUMES, WantedSeries
 from .volumes_target import Availability, numbers_text, search_titles
 
 #: The reason shown for a group that cannot be searched yet (the Download tab greys them out).
-REASON_CHAPTERS = "needs Suwayomi"
+REASON_CHAPTERS = "needs extension host"
 MAX_EXPANDED = 5000             # a chapter range wider than this is cut (a broken number, not a real gap)
 
 _LINK_WORDS = {
