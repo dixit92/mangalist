@@ -185,9 +185,14 @@ def replaced_chapters_step(ledger) -> Optional[str]:
     """After a pass: the chapter files the filed volumes replace (:mod:`mangalist.upgrades`) - moved to the holding
     folder (holding mode, reversible) or recorded for the owner's confirmation (delete mode: never deleted here) - and
     the holding folder's retention purge. Runs before the rescan, so the rescan sees the result. Returns a summary."""
+    from ..downloads.replacing import purge_superseded_expired
     from ..upgrades import after_filing
 
-    return after_filing(ledger.store, ledger).summary() or None
+    superseded = purge_superseded_expired(ledger.store)
+    report = after_filing(ledger.store, ledger)
+    if superseded:
+        report.purged = list(report.purged) + superseded
+    return report.summary() or None
 
 
 def _queue_work(ledger) -> bool:
