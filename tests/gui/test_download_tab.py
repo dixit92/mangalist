@@ -247,9 +247,10 @@ def test_bulk_never_sends_anything(qapp):
     tab.find_selected()
     settle(qapp, tab)
     assert backend.sent == [] and not hasattr(tab, "send_all")
-    # the Found view's Send all (automatic downloads) is the owner's own action, asked first - not the bulk search's
+    # the Found view's Send all (automatic downloads) and the extension notice's Update all are not bulk sending
     assert [b.text() for b in tab.findChildren(type(tab.btn_find))
-            if "all" in b.text().lower() and not tab.found.isAncestorOf(b)] == []
+            if "all" in b.text().lower() and not tab.found.isAncestorOf(b)
+            and not tab.extensions_bar.isAncestorOf(b)] == []
 
 
 def test_bulk_skips_what_is_already_searched_and_says_so(qapp):

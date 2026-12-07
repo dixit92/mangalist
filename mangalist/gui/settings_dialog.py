@@ -213,6 +213,20 @@ class SettingsDialog(QDialog):
         if holder is not None:
             holder.addWidget(page)
         page.confirm_discard = self._confirm
+        if key == SECTION_LIBRARY:
+            orig_unsaved = page.unsaved
+
+            def _library_unsaved(_orig=orig_unsaved, _p=page) -> str:
+                what = _orig()
+                if what:
+                    return what
+                ed = getattr(_p, "editor", None)
+                pat = getattr(ed, "pattern_edit", None)
+                if pat is not None and pat.text().strip():
+                    return "the library roots"
+                return ""
+
+            page.unsaved = _library_unsaved
         page.roots_changed.connect(lambda: self._flag("roots"))
         page.mangapixer_changed.connect(lambda: self._flag("mangapixer"))
         page.downloads_changed.connect(lambda: self._flag("downloads"))

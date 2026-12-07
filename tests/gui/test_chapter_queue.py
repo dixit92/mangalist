@@ -208,3 +208,20 @@ def test_the_real_backend_reads_the_hosts_queue(qapp, dialogs, tmp_path):
         assert dlg.table.rowCount() == 0 and dlg.summary_label.text() == "The queue is empty."
     finally:
         host.stop()
+
+
+def test_open_queue_reuses_existing_dialog_instead_of_opening_a_second(qapp):
+    backend = backend_with_queue("extensions")
+    bar = cq.ChapterQueueBar(backend)
+    try:
+        first = bar.open_queue()
+        assert first is not None
+        second = bar.open_queue()
+        assert second is first
+        wait_until(qapp, lambda: not first._calls)
+        first.close()
+        qapp.processEvents()
+    finally:
+        if bar.dialog is not None:
+            bar.dialog.close()
+        bar.deleteLater()

@@ -512,6 +512,10 @@ class DownloadTab(QWidget):
             return "nyaa · English"
         return "nyaa · Raw" if not options.english else "nyaa · English + Raw"
 
+    def refresh_source_label(self) -> None:
+        """Update the ReleasesPanel's nyaa source label after Settings changes English/Raw."""
+        self.releases.source_label = self._source_label()
+
     # --- the shell's data -------------------------------------------------------------------------------
 
     def set_creator_index(self, index: CreatorIndex) -> None:
@@ -676,7 +680,9 @@ class DownloadTab(QWidget):
             self._select_found_row()
         elif current in self._items:
             self.tree.blockSignals(True)
-            self.tree.setCurrentItem(self._items[current])
+            item = self._items[current]
+            self.tree.setCurrentItem(item)
+            item.setSelected(True)
             self.tree.blockSignals(False)
         elif current is not None:
             # the series is filtered out or gone: the panel keeps what it shows only while the series exists
@@ -1611,6 +1617,7 @@ class DownloadTab(QWidget):
     def reload_found(self) -> None:
         """Re-read the waiting findings and the last find pass (quick reads) - after a pass, a send or skip, and with
         every downloads reload (the container's scheduled pass adds findings too)."""
+        self.refresh_source_label()
         if not self._automation or self._stopped:
             return
         try:
@@ -1936,6 +1943,10 @@ class DownloadTab(QWidget):
         for call in list(self._calls):
             call.abandon()
         self._calls.clear()
+        self._running = None
+        self._ext_check_call = None
+        self._ext_update_call = None
+        self._replaced_call = None
         self.releases.stop()
         self.chapters.stop()
         self.found.stop()

@@ -27,10 +27,10 @@ def _factory(sleeps):
 
 def _wait(dlg, seconds=20):
     end = time.monotonic() + seconds
-    while dlg.syncing and time.monotonic() < end:
+    while (dlg.syncing or dlg.testing) and time.monotonic() < end:
         QApplication.processEvents()
         time.sleep(0.01)
-    assert not dlg.syncing
+    assert not dlg.syncing and not dlg.testing
 
 
 def test_token_is_masked_and_never_shown_again(qapp, cache, fake, sleeps):
@@ -39,6 +39,7 @@ def test_token_is_masked_and_never_shown_again(qapp, cache, fake, sleeps):
     dlg.url_edit.setText(fake.url)
     dlg.token_edit.setText(TOKEN)
     assert dlg.test_connection()
+    _wait(dlg)
     assert "Connected" in dlg.status_label.text() and "1 libraries" in dlg.status_label.text()
     assert dlg.save_connection()
     assert cache.token() == TOKEN
@@ -46,15 +47,51 @@ def test_token_is_masked_and_never_shown_again(qapp, cache, fake, sleeps):
     again = MangaPixerPanel(cache, client_factory=_factory(sleeps))
     assert again.token_edit.text() == "" and TOKEN not in again.status_label.text()
     assert again.test_connection()                          # uses the stored token
+    _wait(again)
+    assert "Connected" in again.status_label.text()
 
 
 def test_wrong_token_is_reported_once(qapp, cache, fake, sleeps):
     dlg = MangaPixerPanel(cache, client_factory=_factory(sleeps))
     dlg.url_edit.setText(fake.url)
     dlg.token_edit.setText("mpx_wrong")
-    assert not dlg.test_connection()
+    assert dlg.test_connection()
+    _wait(dlg)
     assert "refused the token" in dlg.status_label.text()
     assert len(fake.requests) == 1 and "mpx_wrong" not in dlg.status_label.text()
+
+
+def test_connection_runs_off_ui_thread_and_cancels_on_stop(qapp, cache, sleeps):
+    import threading
+
+    ui_thread = threading.get_ident()
+    worker_threads = []
+    release = threading.Event()
+
+    class SlowClient:
+        def ping(self):
+            worker_threads.append(threading.get_ident())
+            release.wait(10)
+            return type("Ping", (), {"server_time": "2026-12-06T00:00:00Z"})()
+
+        def libraries(self):
+            return []
+
+        def close(self):
+            pass
+
+    dlg = MangaPixerPanel(cache, client_factory=lambda u, t, v: SlowClient())
+    dlg.url_edit.setText("http://127.0.0.1:9999")
+    assert dlg.test_connection()
+    assert dlg.testing and not dlg.btn_test.isEnabled()
+    assert not dlg.test_connection()                        # ignored while already testing
+    dlg.stop()
+    assert not dlg.testing and dlg.btn_test.isEnabled()
+    release.set()
+    qapp.processEvents()
+    assert "Connected" not in dlg.status_label.text()
+    if worker_threads:
+        assert worker_threads[0] != ui_thread
 
 
 def test_bad_address(qapp, cache, sleeps):

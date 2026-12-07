@@ -38,6 +38,7 @@ from ..services.mangapixer import client as mpc
 from ..services.mangapixer import mapping as mp_map
 from ..services.mangapixer.sync import SyncResult, sync_all
 from ..store.mangapixer import MangaPixerCache, kind_is_default
+from .background import BackgroundCall, start_call
 from .tables import cell, resizable_columns
 
 ClientFactory = Callable[[str, Optional[str], object], mpc.MangaPixerClient]
@@ -90,6 +91,7 @@ class MangaPixerPanel(QWidget):
         self._client_factory = client_factory or _default_client_factory
         self._thread: Optional[QThread] = None
         self._worker: Optional[_SyncWorker] = None
+        self._test_call: Optional[BackgroundCall] = None
         self.last_result: Optional[SyncResult] = None
         self._build_ui()
         self._load()
@@ -257,25 +259,56 @@ class MangaPixerPanel(QWidget):
         token = self.token_edit.text().strip() or self._cache.token()
         return self._client_factory(url, token, self._verify())
 
+    @property
+    def testing(self) -> bool:
+        return self._test_call is not None
+
     def test_connection(self) -> bool:
+        """Test the typed connection off the UI thread. Returns True if the check started."""
+        if self._test_call is not None:
+            return False
         client = self._client()
         if client is None:
             return False
-        try:
-            ping = client.ping()
-            libs = client.libraries()
-        except mpc.TokenRejected:
-            self.status_label.setText("MangaPixer refused the token (wrong, revoked or expired). Check it and try "
-                                      "again; repeated wrong tokens lock this address out for a few minutes.")
-            return False
-        except mpc.MangaPixerError as exc:
-            self.status_label.setText(f"Connection failed: {exc}")
-            return False
-        finally:
-            client.close()
-        used = sum(1 for lib in libs if kind_is_default(lib.kind))
-        self.status_label.setText(f"Connected. MangaPixer time {ping.server_time}; {len(libs)} libraries "
-                                  f"({used} used by default).")
+        self.btn_test.setEnabled(False)
+        self.status_label.setText("Testing connection...")
+
+        def run():
+            try:
+                ping = client.ping()
+                libs = client.libraries()
+                return ("ok", ping, libs)
+            except mpc.TokenRejected:
+                return ("rejected", None, None)
+            except mpc.MangaPixerError as exc:
+                return ("error", str(exc), None)
+            finally:
+                client.close()
+
+        def done(result) -> None:
+            kind, first, second = result
+            if kind == "ok":
+                used = sum(1 for lib in second if kind_is_default(lib.kind))
+                self.status_label.setText(
+                    f"Connected. MangaPixer time {first.server_time}; {len(second)} libraries "
+                    f"({used} used by default)."
+                )
+            elif kind == "rejected":
+                self.status_label.setText(
+                    "MangaPixer refused the token (wrong, revoked or expired). Check it and try "
+                    "again; repeated wrong tokens lock this address out for a few minutes."
+                )
+            else:
+                self.status_label.setText(f"Connection failed: {first}")
+
+        def failed(message: str) -> None:
+            self.status_label.setText(f"Connection failed: {message}")
+
+        def finished() -> None:
+            self._test_call = None
+            self.btn_test.setEnabled(True)
+
+        self._test_call = start_call(run, done, failed, finished)
         return True
 
     def _refresh_tables(self) -> None:
@@ -414,7 +447,11 @@ class MangaPixerPanel(QWidget):
         self.changed.emit()
 
     def stop(self) -> None:
-        """Stop a running sync and wait for its thread (on close)."""
+        """Stop a running test or sync and wait for the sync thread (on close)."""
+        if self._test_call is not None:
+            self._test_call.abandon()
+            self._test_call = None
+            self.btn_test.setEnabled(True)
         if self._worker is not None:
             self._worker.stop()
         if self._thread is not None:
