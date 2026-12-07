@@ -42,6 +42,7 @@ from PySide6.QtGui import QFontMetrics, QPainter
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFrame,
@@ -59,7 +60,9 @@ from PySide6.QtWidgets import (
 )
 
 from ..duplicates import (
+    AutoRemoveReport,
     DiscardOutcome,
+    auto_remove_duplicates,
     busy_reason,
     default_keep,
     discard_duplicates,
@@ -70,7 +73,9 @@ from ..duplicates import (
     iso_from_ns,
     largest,
     newest,
+    preferred_file_rank,
 )
+from ..store.settings import DUPLICATE_MODE_AUTO, DUPLICATE_MODE_CONFIRM, DUPLICATE_MODE_OFF
 from .. import series_merge
 from ..duplicate_verdicts import (
     VERDICT_COPY,
@@ -349,10 +354,13 @@ class DuplicatesView(QWidget):
         self._dup_by_group: List[Tuple[DuplicateGroup, List[_FileRow]]] = []
         self._dup_card_apply: Dict[Tuple[Optional[int], str], List[QPushButton]] = {}
         self._dup_card_pick: Dict[Tuple[Optional[int], str], List[QCheckBox]] = {}
+        self._dup_card_mode: Dict[int, List[QComboBox]] = {}
         self._ov_rows: Dict[str, _FileRow] = {}
         self._ov_by_group: List[Tuple[DuplicateGroup, List[_FileRow]]] = []
         self._ov_card_apply: Dict[Tuple[Optional[int], str], List[QPushButton]] = {}
         self._ov_card_pick: Dict[Tuple[Optional[int], str], List[QCheckBox]] = {}
+        self._ov_card_mode: Dict[int, List[QComboBox]] = {}
+        self._card_mode: Dict[int, List[QComboBox]] = {}
         self._choice: Dict[str, bool] = {}                 # path -> discard?, kept across refreshes
         self._calls: List[BackgroundCall] = []
         self._generation = 0
@@ -412,6 +420,18 @@ class DuplicatesView(QWidget):
         self.splits_box = QVBoxLayout()
         self.splits_box.setSpacing(10)
         self.files_heading = _label("", "heading")
+        self.default_mode_combo = QComboBox()
+        self.default_mode_combo.setToolTip("Global default duplicate handling: Off, Confirm (ask first), or Auto (direct delete clear duplicates, no holding folder)")
+        for text, value in (("Off", DUPLICATE_MODE_OFF), ("Confirm", DUPLICATE_MODE_CONFIRM), ("Auto", DUPLICATE_MODE_AUTO)):
+            self.default_mode_combo.addItem(text, value)
+        self._sync_default_mode_combo()
+        self.default_mode_combo.currentIndexChanged.connect(self._on_default_mode_changed)
+        self.preferred_groups_button = _button("Preferred groups…", "link")
+        self.preferred_groups_button.setToolTip("Set global default preferred scanlation groups (used for Keep default)")
+        self.preferred_groups_button.clicked.connect(self.edit_preferred_groups)
+        self.auto_cleanup_button = _button("Run auto-cleanup", "link")
+        self.auto_cleanup_button.setToolTip("Delete clear duplicates directly for series in Auto mode (no holding folder)")
+        self.auto_cleanup_button.clicked.connect(self.run_auto_cleanup)
         self.show_all_button = _button("Show all series", "link")
         self.show_all_button.clicked.connect(lambda: self.focus_series(None))
         self.show_all_button.hide()
@@ -449,6 +469,10 @@ class DuplicatesView(QWidget):
         self._body_layout.addSpacing(14)
         files_head = QHBoxLayout()
         files_head.addWidget(self.files_heading, 1)
+        files_head.addWidget(_label("Default rule:", "muted"))
+        files_head.addWidget(self.default_mode_combo)
+        files_head.addWidget(self.preferred_groups_button)
+        files_head.addWidget(self.auto_cleanup_button)
         files_head.addWidget(self.show_all_button)
         self._body_layout.addLayout(files_head)
         self._body_layout.addLayout(self.files_box)
@@ -793,6 +817,10 @@ class DuplicatesView(QWidget):
         for d in (self._dup_card_pick, self._ov_card_pick):
             for k, boxes in d.items():
                 self._card_pick.setdefault(k, []).extend(boxes)
+        self._card_mode = {}
+        for d in (self._dup_card_mode, self._ov_card_mode):
+            for k, combos in d.items():
+                self._card_mode.setdefault(k, []).extend(combos)
 
     def _render_files(self) -> None:
         self._body.setUpdatesEnabled(False)
@@ -812,6 +840,7 @@ class DuplicatesView(QWidget):
             self._dup_by_group.clear()
             self._dup_card_apply.clear()
             self._dup_card_pick.clear()
+            self._dup_card_mode.clear()
             groups = self._shown_groups()
             n_groups = len(groups)
             n_series = len({(g.series_id, g.folder) for g in groups})
@@ -825,7 +854,7 @@ class DuplicatesView(QWidget):
                          else "This series has no duplicate files.")
                 self.files_box.addWidget(_label(empty, "muted"))
             self._render_cards(groups, self.files_box, self._dup_rows, self._dup_by_group,
-                               self._dup_card_apply, self._dup_card_pick)
+                               self._dup_card_apply, self._dup_card_pick, self._dup_card_mode)
             if sync:
                 self._sync_section_state()
         finally:
@@ -842,6 +871,7 @@ class DuplicatesView(QWidget):
             self._ov_by_group.clear()
             self._ov_card_apply.clear()
             self._ov_card_pick.clear()
+            self._ov_card_mode.clear()
             # whole chapters with parts: their own section and count (owner, 2026-10-18: "Own section, own count"), and of
             # them only what the content verdicts do not hide (owner, 2026-10-24: "Content verdicts")
             overlaps, hidden = split_shown(self._shown_groups(self._overlaps), self._verdicts)
@@ -860,7 +890,7 @@ class DuplicatesView(QWidget):
                              is None else "Nothing to review in this series: its whole chapters with parts are hidden below.")
                 self.parts_box.addWidget(_label(empty, "muted"))
             self._render_cards(overlaps, self.parts_box, self._ov_rows, self._ov_by_group,
-                               self._ov_card_apply, self._ov_card_pick)
+                               self._ov_card_apply, self._ov_card_pick, self._ov_card_mode)
             self._render_hidden(hidden)
             self._render_checking()
             if sync:
@@ -872,7 +902,8 @@ class DuplicatesView(QWidget):
     def _render_cards(self, groups: Sequence[DuplicateGroup], box: QVBoxLayout,
                       rows_map: Dict[str, _FileRow], by_group: List[Tuple[DuplicateGroup, List[_FileRow]]],
                       card_apply: Dict[Tuple[Optional[int], str], List[QPushButton]],
-                      card_pick: Dict[Tuple[Optional[int], str], List[QCheckBox]]) -> None:
+                      card_pick: Dict[Tuple[Optional[int], str], List[QCheckBox]],
+                      card_mode: Optional[Dict[int, List[QComboBox]]] = None) -> None:
         """One card per series of *groups* in *box* (a series can have a card in each section)."""
         card: Optional[QFrame] = None
         card_box: Optional[QVBoxLayout] = None
@@ -895,6 +926,11 @@ class DuplicatesView(QWidget):
                 head.addWidget(_label(group.title, "title"))
                 head.addSpacing(8)
                 head.addWidget(_Elided(group.folder, tone="muted"), 1)
+                if group.series_id is not None:
+                    mode_combo = self._make_series_mode_combo(group.series_id)
+                    head.addWidget(mode_combo)
+                    if card_mode is not None:
+                        card_mode.setdefault(group.series_id, []).append(mode_combo)
                 url = self._link_for(group.folder)
                 if url:
                     mp = _button("Open in MangaPixer", "link")
@@ -959,7 +995,10 @@ class DuplicatesView(QWidget):
         else:
             block.addWidget(title)
         preselect = set(verdict.discard) if verdict is not None and not verdict.hidden else set()
-        keep = default_keep(group)
+        preferred = self._preferred_groups_for(group.series_id)
+        keep = default_keep(group, preferred_groups=preferred)
+        best_pref_rank = min((r for f in group.files if (r := preferred_file_rank(f, preferred)) is not None),
+                             default=None) if preferred else None
         known = all(f.path in self._choice for f in group.files)
         remembered = known and not all(self._choice[f.path] for f in group.files)
         rows: List[_FileRow] = []
@@ -971,6 +1010,8 @@ class DuplicatesView(QWidget):
                 tags = [t for t, best in (("newest", newest(group)), ("largest", largest(group))) if best is f]
             if group.usual_group and (f.group or "").strip().casefold() == group.usual_group.strip().casefold():
                 tags.insert(0, "series' group")
+            if best_pref_rank is not None and preferred_file_rank(f, preferred) == best_pref_rank:
+                tags.insert(0, "preferred group")
             # an overlap keeps every file by default - or what its pages say can go (a copy, the wrong chapter, the
             # form the series does not hold): nothing of it is deleted unless the owner applies and confirms
             if overlap:
@@ -1026,7 +1067,7 @@ class DuplicatesView(QWidget):
             return self._merging
         if self._applying:
             n = self._deleting
-            return f"Deleting {n} file{'s' if n != 1 else ''}..."
+            return f"Deleting {n} file{'s' if n != 1 else ''}..." if n else "Running auto-cleanup..."
         if self._after_apply and self._blocked:
             return "Rescanning the library..."
         if self._scanning:
@@ -1171,7 +1212,7 @@ class DuplicatesView(QWidget):
         self.show_hidden_button.setText("Hide them" if self._show_hidden else f"Show hidden ({len(hidden)})")
         if self._show_hidden and hidden:
             self._render_cards(hidden, self.hidden_box, self._ov_rows, self._ov_by_group,
-                               self._ov_card_apply, self._ov_card_pick)
+                               self._ov_card_apply, self._ov_card_pick, self._ov_card_mode)
 
     def set_show_hidden(self, on: bool) -> None:
         """List the hidden whole chapters with parts below the section (with Restore for a dismissed one), or not."""
@@ -1272,6 +1313,144 @@ class DuplicatesView(QWidget):
         """Open *url* in the browser. Where there is none (the container's desktop), copy it and say so."""
         if not open_link(url):
             self._show_report([f"No browser here, so the link is copied - paste it into your browser: {url}"], error=False)
+
+    # --- preferred groups & per-series duplicate mode --------------------------------------------------------
+
+    @staticmethod
+    def _mode_label(mode: str) -> str:
+        return {DUPLICATE_MODE_OFF: "Off", DUPLICATE_MODE_CONFIRM: "Confirm",
+                DUPLICATE_MODE_AUTO: "Auto"}.get(mode, "Confirm")
+
+    def _default_duplicate_mode(self) -> str:
+        fn = getattr(self._db, "duplicate_mode_default", None)
+        return fn() if callable(fn) else DUPLICATE_MODE_CONFIRM
+
+    def _series_duplicate_mode(self, series_id: int) -> Optional[str]:
+        fn = getattr(self._db, "series_duplicate_mode", None)
+        return fn(series_id) if callable(fn) else None
+
+    def _preferred_groups_for(self, series_id: Optional[int]) -> List[str]:
+        fn = getattr(self._db, "effective_preferred_groups", None)
+        if not callable(fn):
+            return []
+        try:
+            return list(fn(series_id))
+        except Exception:  # noqa: BLE001
+            return []
+
+    def _sync_default_mode_combo(self) -> None:
+        mode = self._default_duplicate_mode()
+        idx = self.default_mode_combo.findData(mode)
+        self.default_mode_combo.blockSignals(True)
+        self.default_mode_combo.setCurrentIndex(idx if idx >= 0 else 1)
+        self.default_mode_combo.blockSignals(False)
+
+    def _make_series_mode_combo(self, series_id: int) -> QComboBox:
+        combo = QComboBox()
+        combo.setToolTip("Duplicate handling for this series: Default (inherits global), Off, Confirm, or Auto (direct delete clear duplicates)")
+        default_lbl = self._mode_label(self._default_duplicate_mode())
+        combo.addItem(f"Default ({default_lbl})", None)
+        combo.addItem("Off", DUPLICATE_MODE_OFF)
+        combo.addItem("Confirm", DUPLICATE_MODE_CONFIRM)
+        combo.addItem("Auto", DUPLICATE_MODE_AUTO)
+        cur = self._series_duplicate_mode(series_id)
+        idx = combo.findData(cur)
+        combo.setCurrentIndex(idx if idx >= 0 else 0)
+        combo.currentIndexChanged.connect(lambda _i, sid=series_id, c=combo: self._on_series_mode_changed(sid, c))
+        return combo
+
+    def _on_default_mode_changed(self, *_args) -> None:
+        mode = self.default_mode_combo.currentData()
+        if mode:
+            self.set_default_duplicate_mode(mode)
+
+    def set_default_duplicate_mode(self, mode: str) -> None:
+        """Persist the global default duplicate-handling mode and refresh per-series Default labels."""
+        fn = getattr(self._db, "set_duplicate_mode_default", None)
+        if callable(fn):
+            fn(mode)
+        self._sync_default_mode_combo()
+        default_lbl = self._mode_label(self._default_duplicate_mode())
+        for combos in self._card_mode.values():
+            for combo in combos:
+                combo.blockSignals(True)
+                combo.setItemText(0, f"Default ({default_lbl})")
+                combo.blockSignals(False)
+
+    def _on_series_mode_changed(self, series_id: int, combo: QComboBox) -> None:
+        self.set_series_duplicate_mode(series_id, combo.currentData())
+
+    def set_series_duplicate_mode(self, series_id: int, mode: Optional[str]) -> None:
+        """Persist a per-series duplicate-handling mode (None: inherit global default) and sync card combos."""
+        fn = getattr(self._db, "set_series_duplicate_mode", None)
+        if callable(fn):
+            fn(series_id, mode)
+        for combo in self._card_mode.get(series_id, ()):
+            idx = combo.findData(mode)
+            if idx >= 0 and combo.currentIndex() != idx:
+                combo.blockSignals(True)
+                combo.setCurrentIndex(idx)
+                combo.blockSignals(False)
+
+    def series_mode_combo(self, series_id: int) -> Optional[QComboBox]:
+        """The per-series duplicate mode selector for *series_id*, or None if not shown."""
+        combos = self._card_mode.get(series_id)
+        return combos[0] if combos else None
+
+    def edit_preferred_groups(self) -> bool:
+        """Open the global preferred scanlation groups dialog and refresh Keep defaults."""
+        if not callable(getattr(self._db, "set_preferred_groups_default", None)):
+            return False
+        from .chapters_panel import PreferredGroupsDialog
+
+        dialog = PreferredGroupsDialog(global_groups=self._db.preferred_groups_default(), parent=self)
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return False
+            new_global = dialog.global_groups()
+        finally:
+            dialog.deleteLater()
+        self._db.set_preferred_groups_default(new_global)
+        self._choice.clear()
+        self._render_files()
+        self._update_summary()
+        return True
+
+    def run_auto_cleanup(self) -> None:
+        """Delete clear duplicates directly for series in Auto mode (off the UI thread; no holding folder)."""
+        if self._applying or self._scanning or self._merging:
+            return
+        if self._blocked:
+            self._show_report([f"Not deleted: {self._blocked}."], error=True)
+            return
+        self._applying = True
+        self._deleting = 0
+        self._after_apply = True
+        self.report.hide()
+        self._update_summary()
+        db, root_ids = self._db, self._root_ids
+        self._start(lambda: auto_remove_duplicates(db, root_ids=root_ids), self._auto_cleaned,
+                    lambda message: self._apply_failed(message))
+
+    def _auto_cleaned(self, report: AutoRemoveReport) -> None:
+        self._applying = False
+        deleted = [o.path for o in report.deleted]
+        lines = []
+        if deleted:
+            lines.append(f"Auto-cleanup deleted {len(deleted)} file{'s' if len(deleted) != 1 else ''}.")
+        else:
+            lines.append("Auto-cleanup deleted 0 files.")
+        if report.refused:
+            lines += [f"Not deleted: {o.path} - {o.reason}" for o in report.refused]
+        if report.skipped:
+            lines.append(f"Skipped {len(report.skipped)} group{'s' if len(report.skipped) != 1 else ''} "
+                         "(not in Auto mode or requires manual review).")
+        self._show_report(lines, error=bool(report.refused))
+        for path in deleted:
+            self._choice.pop(path, None)
+        if deleted:
+            self.files_deleted.emit(deleted)
+        self.refresh()
 
     # --- apply --------------------------------------------------------------------------------------------
 

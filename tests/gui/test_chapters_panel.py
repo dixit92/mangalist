@@ -390,3 +390,94 @@ def test_rebuilding_rows_removes_stale_group_dropdown(qapp):
     panel.show_lookup(rebuilt)
     assert panel.table.cellWidget(multi_idx, cp.COL_GROUP) is None
     assert panel.table.item(multi_idx, cp.COL_GROUP).text() == expected_group
+
+
+def test_select_all_never_ticks_both_whole_and_split_parts(qapp):
+    from decimal import Decimal
+    from ..downloads.suwayomi_fakes import chapter
+
+    panel, _, _ = make(qapp)
+    open_series(qapp, panel)
+    look = panel.lookup
+    source = (chapter(3800, "38", "unofficial"), chapter(3810, "38.1", "unofficial"),
+              chapter(3820, "38.2", "unofficial"), chapter(3910, "39.1", "unofficial"))
+    held = [Decimal(n) for n in ("36.1", "36.2", "37.1", "37.2")]
+    look.rows = chm.chapter_rows(source, ["38", "38.1", "38.2", "39.1"], None, {}, held=held)
+    panel.show_lookup(look)
+    # Initially 38.1, 38.2, 39.1 are ticked and 38 is unticked; check_all is Checked
+    assert [c.number for c in panel.picks()] == ["38.1", "38.2", "39.1"]
+    assert panel.check_all.checkState() == Qt.CheckState.Checked
+    # Uncheck all
+    panel.check_all.click()
+    assert panel.picks() == []
+    assert panel.check_all.checkState() == Qt.CheckState.Unchecked
+    # Manually tick whole 38, then click Select all -> switches to the non-conflicting parts, never both
+    panel.table.item(0, cp.COL_PICK).setCheckState(Qt.CheckState.Checked)
+    assert panel.check_all.checkState() == Qt.CheckState.PartiallyChecked
+    panel.check_all.click()
+    picked = [c.number for c in panel.picks()]
+    assert picked == ["38.1", "38.2", "39.1"]
+    assert "38" not in picked
+
+
+def test_chapters_held_in_other_folder_are_not_offered_or_sent(qapp, tmp_path):
+    from mangalist.store import Store
+    from ..downloads.fakes import data, scan
+
+    db = Store(tmp_path / "app.db", import_legacy=False)
+    root = tmp_path / "library" / "Manga"
+    series_dir = root / "Example Webcomic"
+    chapters_dir = series_dir / "Chapters"
+    chapters_dir.mkdir(parents=True)
+    (chapters_dir / "0042 [Ch. 0042 - Title [Alpha Scans]].cbz").write_bytes(data("c42"))
+    r = db.add_root(str(root), "Manga")
+    scan(db)
+    sid = db.get_series(r.id, "Example Webcomic").id
+
+    backend = FakeChapterBackend()
+    backend.db = db
+    panel, _, _ = make(qapp, backend)
+    open_series(qapp, panel, sid=sid)
+    # Override placement to series root so ch 42 in Chapters/ is in another folder
+    look = panel.lookup
+    look.placement = Placement(str(series_dir), str(series_dir), "series folder", (str(series_dir), str(chapters_dir)))
+    panel.show_lookup(look)
+    rows = table(panel)
+    ch42 = next(r for r in rows if r[1] == "42")
+    assert ch42[0] is False and "already held in Chapters" in ch42[3]
+    assert "42" not in [c.number for c in panel.picks()]
+    # Select all does not tick ch 42 either
+    panel.check_all.click()
+    panel.check_all.click()
+    assert "42" not in [c.number for c in panel.picks()]
+
+
+def test_preferred_groups_dialog_and_panel_apply(qapp, tmp_path):
+    from mangalist.store import Store
+
+    dlg = cp.PreferredGroupsDialog(global_groups=["Global A", "Global B"], series_groups=["Alpha Scans"],
+                                   series_title="Example Webcomic", suggestions=["Alpha Scans", "Beta Group"])
+    try:
+        assert dlg.series_editor.add_group("Beta Group")
+        assert dlg.series_groups() == ["Alpha Scans", "Beta Group"]
+        assert dlg.series_editor.move_group(1, -1)
+        assert dlg.series_groups() == ["Beta Group", "Alpha Scans"]
+        assert dlg.global_editor.add_group("Global C")
+        assert dlg.global_groups() == ["Global A", "Global B", "Global C"]
+        assert dlg.global_editor.remove_group(1)
+        assert dlg.global_groups() == ["Global A", "Global C"]
+    finally:
+        dlg.deleteLater()
+
+    db = Store(tmp_path / "app.db", import_legacy=False)
+    backend = FakeChapterBackend()
+    backend.db = db
+    panel, _, _ = make(qapp, backend)
+    open_series(qapp, panel, sid=4)
+    panel.apply_preferred_groups(["Beta Group", "Alpha Scans"], ["Global A"])
+    settle(qapp, panel)
+    assert db.series_preferred_groups(4) == ["Beta Group", "Alpha Scans"]
+    assert db.preferred_groups_default() == ["Global A"]
+    assert backend.groups_set[-1] == (4, "Beta Group")
+    # Ch 42 has both Alpha Scans and Beta Group -> Beta Group is now chosen
+    assert [c.id for c in panel.picks()] == [41, 142, 43]

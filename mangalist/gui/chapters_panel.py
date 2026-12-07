@@ -32,16 +32,24 @@ from PySide6.QtCore import QPoint, Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QHBoxLayout,
+    QLineEdit,
+    QListWidget,
     QMessageBox,
     QProgressBar,
+    QPushButton,
     QStackedWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
-from ..downloads.chapters import HOW_MANGADEX, ChapterLookup, ChapterRow, MangaMatch, group_key
+from ..downloads.chapter_forms import held_in_other_folders, select_all_numbers
+from ..downloads.chapters import HOW_MANGADEX, ChapterLookup, ChapterRow, MangaMatch, group_key, to_decimal
 from ..downloads.contracts import DownloadRecord, SuwayomiChapter
+from ..downloads.usual_group import preferred_choice, preferred_rank
 from .background import BackgroundCall, start_call
 from .chapter_words import is_builtin, reword
 from .download_rules import download_chip
@@ -87,6 +95,125 @@ def how_text(match: MangaMatch) -> str:
     return "found by its title - not confirmed"
 
 
+class _OrderedGroupEditor(QWidget):
+    """Editable ordered list of scanlation group names (highest priority first)."""
+
+    def __init__(self, title: str, groups: Sequence[str], suggestions: Sequence[str] = (), parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        box = QVBoxLayout(self)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(6)
+        box.addWidget(label(title, "muted", wrap=True))
+        self.list = QListWidget()
+        for g in groups:
+            if str(g or "").strip():
+                self.list.addItem(str(g).strip())
+        box.addWidget(self.list, 1)
+        add_row = QHBoxLayout()
+        add_row.setSpacing(6)
+        self.input = QLineEdit()
+        self.input.setPlaceholderText("Scanlation group name…")
+        self.input.returnPressed.connect(self._add_from_input)
+        self.btn_add = QPushButton("Add")
+        self.btn_add.clicked.connect(self._add_from_input)
+        add_row.addWidget(self.input, 1)
+        add_row.addWidget(self.btn_add)
+        box.addLayout(add_row)
+        if suggestions:
+            sug_row = QHBoxLayout()
+            sug_row.setSpacing(6)
+            self.suggest_combo = QComboBox()
+            for s in suggestions:
+                if str(s or "").strip():
+                    self.suggest_combo.addItem(str(s).strip())
+            btn_pick = QPushButton("Add from source")
+            btn_pick.clicked.connect(lambda: self.add_group(self.suggest_combo.currentText()))
+            sug_row.addWidget(self.suggest_combo, 1)
+            sug_row.addWidget(btn_pick)
+            box.addLayout(sug_row)
+        else:
+            self.suggest_combo = None
+        ctrl = QHBoxLayout()
+        ctrl.setSpacing(6)
+        self.btn_up = QPushButton("Move up")
+        self.btn_down = QPushButton("Move down")
+        self.btn_remove = QPushButton("Remove")
+        self.btn_clear = QPushButton("Clear")
+        self.btn_up.clicked.connect(lambda: self.move_group(self.list.currentRow(), -1))
+        self.btn_down.clicked.connect(lambda: self.move_group(self.list.currentRow(), 1))
+        self.btn_remove.clicked.connect(lambda: self.remove_group(self.list.currentRow()))
+        self.btn_clear.clicked.connect(self.list.clear)
+        for b in (self.btn_up, self.btn_down, self.btn_remove, self.btn_clear):
+            ctrl.addWidget(b)
+        ctrl.addStretch(1)
+        box.addLayout(ctrl)
+
+    def _add_from_input(self) -> None:
+        if self.add_group(self.input.text()):
+            self.input.clear()
+
+    def add_group(self, name: str) -> bool:
+        text = str(name or "").strip()
+        if not text:
+            return False
+        existing = {self.list.item(i).text().casefold() for i in range(self.list.count())}
+        if text.casefold() in existing:
+            return False
+        self.list.addItem(text)
+        self.list.setCurrentRow(self.list.count() - 1)
+        return True
+
+    def move_group(self, row: int, delta: int) -> bool:
+        target = row + delta
+        if row < 0 or row >= self.list.count() or target < 0 or target >= self.list.count():
+            return False
+        item = self.list.takeItem(row)
+        self.list.insertItem(target, item)
+        self.list.setCurrentRow(target)
+        return True
+
+    def remove_group(self, row: int) -> bool:
+        if row < 0 or row >= self.list.count():
+            return False
+        self.list.takeItem(row)
+        return True
+
+    def groups(self) -> List[str]:
+        return [self.list.item(i).text().strip() for i in range(self.list.count()) if self.list.item(i).text().strip()]
+
+
+class PreferredGroupsDialog(QDialog):
+    """Edit ordered preferred scanlation groups (per-series and/or global default). Highest priority is first."""
+
+    def __init__(self, *, global_groups: Sequence[str] = (), series_groups: Optional[Sequence[str]] = None,
+                 series_title: str = "", suggestions: Sequence[str] = (), parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setWindowTitle("Preferred scanlation groups")
+        self.resize(520, 480 if series_groups is not None else 320)
+        outer = QVBoxLayout(self)
+        outer.setSpacing(12)
+        self.series_editor: Optional[_OrderedGroupEditor] = None
+        if series_groups is not None:
+            heading = f'Preferred groups for "{series_title}" (highest priority first; leave empty to use global default):'
+            self.series_editor = _OrderedGroupEditor(heading, series_groups, suggestions=suggestions, parent=self)
+            outer.addWidget(self.series_editor, 1)
+        self.global_editor = _OrderedGroupEditor(
+            "Global default preferred groups (highest priority first; used for downloads and Duplicates Keep default):",
+            global_groups, suggestions=suggestions if series_groups is None else (), parent=self,
+        )
+        outer.addWidget(self.global_editor, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        outer.addWidget(buttons)
+
+    def series_groups(self) -> List[str]:
+        return self.series_editor.groups() if self.series_editor is not None else []
+
+    def global_groups(self) -> List[str]:
+        return self.global_editor.groups()
+
+
 class ChaptersPanel(QWidget):
     sent = Signal(object)               # a list of DownloadRecord, once Suwayomi has them
     looked_up = Signal(int, object)     # (series id, ChapterLookup or None on failure) - the host's chips
@@ -110,6 +237,7 @@ class ChaptersPanel(QWidget):
         self.lookup: Optional[ChapterLookup] = None
         self._busy = False
         self._combos: Dict[int, QComboBox] = {}
+        self._held_other: Dict[object, List[str]] = {}
         self._loading = False
         self._source_pending: Optional[int] = None  # Change source… asked for this series before its lookup was in
         self._build_ui()
@@ -173,7 +301,7 @@ class ChaptersPanel(QWidget):
         fr.setSpacing(4)
         self.folder_label = label("", wrap=True, selectable=True)
         self.folder_combo = QComboBox()
-        self.folder_combo.currentIndexChanged.connect(self._update_send)
+        self.folder_combo.currentIndexChanged.connect(self._on_folder_changed)
         fr.addWidget(self.folder_label)
         fr.addWidget(self.folder_combo)
         self.folder_row.setVisible(False)
@@ -220,8 +348,11 @@ class ChaptersPanel(QWidget):
         self.group_combo = QComboBox()
         self.group_combo.setMinimumWidth(220)
         self.group_combo.currentIndexChanged.connect(self._on_group_changed)
+        self.btn_preferred_groups = button("Preferred…", link=True,
+                                           tip="Edit ordered preferred scanlation groups for this series and global default")
+        self.btn_preferred_groups.clicked.connect(self.edit_preferred_groups)
         self.group_reason = label("", "muted")
-        pv.addLayout(hbox(label("Group"), self.group_combo, self.group_reason, None, spacing=8))
+        pv.addLayout(hbox(label("Group"), self.group_combo, self.btn_preferred_groups, self.group_reason, None, spacing=8))
         self.table = flat_table("chaptersTable", COLUMNS, select_rows=False)
         self.table.setSortingEnabled(False)
         resizable_columns(self.table, {COL_PICK: 36, COL_CHAPTER: 90, COL_GROUP: 220, COL_TITLE: 360, COL_STATUS: 180})
@@ -230,7 +361,7 @@ class ChaptersPanel(QWidget):
         # be sent, or none
         header = self.table.horizontalHeader()
         self.check_all = QCheckBox(header)
-        self.check_all.setToolTip("Select all: tick every chapter that can be sent (extras included), or none")
+        self.check_all.setToolTip("Select all: tick every chapter that can be sent (one form per chapter, extras included), or none")
         self.check_all.setAccessibleName("Select all")
         self.check_all.clicked.connect(self._check_all_clicked)
         header.sectionResized.connect(lambda *_a: self._place_check_all())
@@ -421,6 +552,7 @@ class ChaptersPanel(QWidget):
             self.btn_other.setVisible(callable(getattr(self._backend, "other_candidates", None)))
             return
         self._before_other = None
+        self._refresh_held_other()
         self._fill_groups(lookup)
         self._fill_rows(lookup.rows)
         self.btn_other.setVisible(callable(getattr(self._backend, "other_candidates", None)))
@@ -514,21 +646,124 @@ class ChaptersPanel(QWidget):
 
     # --- groups and rows ------------------------------------------------------------------------------------
 
+    def _effective_preferred_groups(self) -> List[str]:
+        db = getattr(self._backend, "db", None)
+        fn = getattr(db, "effective_preferred_groups", None)
+        if not callable(fn):
+            return []
+        try:
+            return list(fn(self._series_id))
+        except Exception:  # noqa: BLE001
+            return []
+
+    def edit_preferred_groups(self) -> bool:
+        """Open the ordered preferred scanlation groups dialog for this series and the global default."""
+        db = getattr(self._backend, "db", None)
+        if db is None or not callable(getattr(db, "set_preferred_groups_default", None)):
+            return False
+        sid = self._series_id
+        global_groups = db.preferred_groups_default()
+        series_groups = db.series_preferred_groups(sid) if sid is not None else None
+        suggestions = [g for g in sorted((self.lookup.groups if self.lookup else {}), key=group_key) if g]
+        dialog = PreferredGroupsDialog(global_groups=global_groups, series_groups=series_groups,
+                                       series_title=self._title, suggestions=suggestions, parent=self)
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return False
+            new_global = dialog.global_groups()
+            new_series = dialog.series_groups() if sid is not None else []
+        finally:
+            dialog.deleteLater()
+        self.apply_preferred_groups(new_series, new_global)
+        return True
+
+    def apply_preferred_groups(self, series_groups: Optional[Sequence[str]], global_groups: Sequence[str]) -> None:
+        """Persist ordered preferred groups (per-series + global default) and re-pick rows."""
+        db = getattr(self._backend, "db", None)
+        if db is not None and callable(getattr(db, "set_preferred_groups_default", None)):
+            db.set_preferred_groups_default(global_groups)
+            if self._series_id is not None and series_groups is not None:
+                db.set_series_preferred_groups(self._series_id, series_groups)
+        top = next((str(g).strip() for g in (series_groups or ()) if str(g).strip()), None)
+        setter = getattr(self._backend, "set_series_group", None)
+        if self._series_id is not None and callable(setter):
+            sid, backend = self._series_id, self._backend
+            self._spawn(lambda: setter(sid, top), lambda _r: None, self._show_error)
+        if self.lookup is not None and self.lookup.rows:
+            self._apply_preferred_to_table()
+
+    def _apply_preferred_to_table(self) -> None:
+        pref = self._effective_preferred_groups()
+        if not pref or self.lookup is None:
+            return
+        self._loading = True
+        try:
+            available = [self.group_combo.itemData(i) for i in range(self.group_combo.count())]
+            best_group = preferred_choice(available, pref)
+            if best_group is not None:
+                idx = next((i for i in range(self.group_combo.count())
+                            if group_key(self.group_combo.itemData(i)) == group_key(best_group)), None)
+                if idx is not None:
+                    self.group_combo.setCurrentIndex(idx)
+                    self.group_reason.setText("preferred scanlation group")
+            for r, combo in self._combos.items():
+                if r >= len(self.lookup.rows):
+                    continue
+                row = self.lookup.rows[r]
+                ranked = [(rank, i) for i, ch in enumerate(row.options)
+                          if (rank := preferred_rank(ch.scanlator, pref)) is not None]
+                if ranked:
+                    ranked.sort(key=lambda pair: pair[0])
+                    combo.setCurrentIndex(ranked[0][1])
+        finally:
+            self._loading = False
+        self._update_send()
+
     def _fill_groups(self, lookup: ChapterLookup) -> None:
         self._loading = True
         self.group_combo.clear()
         for group, count in sorted(lookup.groups.items(), key=lambda kv: (-kv[1], group_key(kv[0]))):
             self.group_combo.addItem(f"{_group_name(group)} ({count})", group)
+        pref = self._effective_preferred_groups()
+        picked = preferred_choice([self.group_combo.itemData(i) for i in range(self.group_combo.count())], pref) if pref else None
+        target_group = picked if picked is not None else lookup.group.group
         current = next((i for i in range(self.group_combo.count())
-                        if group_key(self.group_combo.itemData(i)) == group_key(lookup.group.group)), 0)
+                        if group_key(self.group_combo.itemData(i)) == group_key(target_group)), 0)
         self.group_combo.setCurrentIndex(current)
         self.group_combo.setEnabled(self.group_combo.count() > 1)
-        self.group_reason.setText(lookup.group.reason)
+        self.group_reason.setText("preferred scanlation group" if picked is not None else lookup.group.reason)
         self._loading = False
+
+    def _refresh_held_other(self) -> None:
+        db = getattr(self._backend, "db", None)
+        if db is None or self._series_id is None:
+            self._held_other = {}
+            return
+        try:
+            self._held_other = held_in_other_folders(db, self._series_id, self.chosen_target_dir())
+        except Exception:  # noqa: BLE001 - best-effort guard; never breaks the panel
+            self._held_other = {}
+
+    def _held_other_folders(self, row: ChapterRow) -> List[str]:
+        if not self._held_other:
+            return []
+        num = to_decimal(row.number)
+        return list(self._held_other.get(num, ())) if num is not None else []
+
+    def _on_folder_changed(self, *_args) -> None:
+        if not self._loading and self.lookup is not None and self.lookup.match is not None and self.lookup.rows:
+            prev = dict(self._held_other)
+            self._refresh_held_other()
+            if self._held_other != prev:
+                self._fill_rows(self.lookup.rows)
+        self._update_send()
 
     def _status_of(self, row: ChapterRow) -> str:
         if row.in_hand is not None:
             return download_chip(row.in_hand)[0]
+        held_other = self._held_other_folders(row)
+        if held_other:
+            return f"already held in {', '.join(held_other)}"
         if not row.available:
             return f"not on {self.lookup.source_name}" if self.lookup else "not available"
         note = getattr(row, "note", "")
@@ -549,7 +784,8 @@ class ChaptersPanel(QWidget):
         self._combos = {}
         for r, row in enumerate(rows):
             pick = QTableWidgetItem()
-            sendable = row.available and row.in_hand is None
+            held_other = bool(self._held_other_folders(row))
+            sendable = row.available and row.in_hand is None and not held_other
             pick.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable if sendable
                           else Qt.ItemFlag.ItemIsEnabled)
             # an extra (71.5) is offered, not picked for the owner (owner, 2026-10-10)
@@ -561,6 +797,13 @@ class ChaptersPanel(QWidget):
                 combo = QComboBox()
                 for ch in row.options:
                     combo.addItem(_group_name(ch.scanlator), ch.id)
+                pref = self._effective_preferred_groups()
+                if pref:
+                    ranked = [(rank, i) for i, ch in enumerate(row.options)
+                              if (rank := preferred_rank(ch.scanlator, pref)) is not None]
+                    if ranked:
+                        ranked.sort(key=lambda pair: pair[0])
+                        combo.setCurrentIndex(ranked[0][1])
                 combo.currentIndexChanged.connect(lambda _i, rr=r: self._row_group_changed(rr))
                 self.table.setCellWidget(r, COL_GROUP, combo)
                 self._combos[r] = combo
@@ -568,7 +811,8 @@ class ChaptersPanel(QWidget):
             else:
                 self.table.removeCellWidget(r, COL_GROUP)
                 self.table.setItem(r, COL_GROUP, cell(_group_name(row.default.scanlator) if row.default else "-"))
-            self.table.setItem(r, COL_TITLE, cell(row.default.name if row.default else ""))
+            chosen = self.chosen_chapter(r)
+            self.table.setItem(r, COL_TITLE, cell(chosen.name if chosen else (row.default.name if row.default else "")))
         self.table.blockSignals(False)
         self._loading = False
 
@@ -589,6 +833,10 @@ class ChaptersPanel(QWidget):
                 combo.setCurrentIndex(idx)
         self.group_reason.setText("your choice for this series")
         sid, backend = self._series_id, self._backend
+        db = getattr(backend, "db", None)
+        if db is not None and callable(getattr(db, "set_series_preferred_groups", None)) and group:
+            existing = db.series_preferred_groups(sid)
+            db.set_series_preferred_groups(sid, [group, *[g for g in existing if group_key(g) != group_key(group)]])
         setter = getattr(backend, "set_series_group", None)
         if callable(setter):
             self._spawn(lambda: setter(sid, group), lambda _r: None, self._show_error)
@@ -646,9 +894,36 @@ class ChaptersPanel(QWidget):
         if self.lookup is not None and self.lookup.match is not None:
             self._update_subtitle()
 
+    def _sendable_rows(self) -> List[tuple]:
+        out = []
+        for r in range(self.table.rowCount()):
+            item = self.table.item(r, COL_PICK)
+            if item is not None and (item.flags() & Qt.ItemFlag.ItemIsUserCheckable):
+                out.append((r, item))
+        return out
+
     def _sendable_items(self) -> List[QTableWidgetItem]:
-        items = [self.table.item(r, COL_PICK) for r in range(self.table.rowCount())]
-        return [i for i in items if i is not None and i.flags() & Qt.ItemFlag.ItemIsUserCheckable]
+        return [item for _r, item in self._sendable_rows()]
+
+    def _select_all_items(self) -> List[QTableWidgetItem]:
+        """The sendable items Select all ticks together: never both a whole chapter and its split parts."""
+        sendable = self._sendable_rows()
+        if not sendable or self.lookup is None:
+            return [item for _r, item in sendable]
+        numbers = []
+        preferred = []
+        by_row = {}
+        for r, item in sendable:
+            if r < len(self.lookup.rows):
+                row = self.lookup.rows[r]
+                num = to_decimal(row.number)
+                if num is not None:
+                    numbers.append(num)
+                    by_row[r] = num
+                    if not row.extra:
+                        preferred.append(num)
+        allowed = select_all_numbers(numbers, preferred=preferred)
+        return [item for r, item in sendable if r not in by_row or by_row[r] in allowed]
 
     def _place_check_all(self) -> None:
         header = self.table.horizontalHeader()
@@ -661,21 +936,28 @@ class ChaptersPanel(QWidget):
         self._place_check_all()
 
     def _sync_check_all(self) -> None:
-        """Select all follows the ticks: checked when every sendable chapter is ticked, partly when some are."""
-        items = self._sendable_items()
-        ticked = sum(1 for i in items if i.checkState() == Qt.CheckState.Checked)
+        """Select all follows the ticks: checked when every non-conflicting sendable chapter is ticked, partly when
+        some are."""
+        all_items = self._sendable_items()
+        target_items = self._select_all_items()
+        target_ids = {id(i) for i in target_items}
+        ticked_all = sum(1 for i in all_items if i.checkState() == Qt.CheckState.Checked)
+        all_target_ticked = bool(target_items) and all(i.checkState() == Qt.CheckState.Checked for i in target_items)
+        extra_ticked = any(i.checkState() == Qt.CheckState.Checked for i in all_items if id(i) not in target_ids)
         self.check_all.blockSignals(True)
-        self.check_all.setEnabled(bool(items) and not self._busy)
-        self.check_all.setCheckState(Qt.CheckState.Checked if items and ticked == len(items) else
-                                     Qt.CheckState.PartiallyChecked if ticked else Qt.CheckState.Unchecked)
+        self.check_all.setEnabled(bool(all_items) and not self._busy)
+        self.check_all.setCheckState(Qt.CheckState.Checked if all_target_ticked and not extra_ticked else
+                                     Qt.CheckState.PartiallyChecked if ticked_all else Qt.CheckState.Unchecked)
         self.check_all.blockSignals(False)
 
     def _check_all_clicked(self, *_args) -> None:
-        items = self._sendable_items()
-        tick = not (items and all(i.checkState() == Qt.CheckState.Checked for i in items))
+        all_items = self._sendable_items()
+        target_items = self._select_all_items()
+        target_ids = {id(i) for i in target_items}
+        tick = not (target_items and all(i.checkState() == Qt.CheckState.Checked for i in target_items))
         self.table.blockSignals(True)
-        for i in items:
-            i.setCheckState(Qt.CheckState.Checked if tick else Qt.CheckState.Unchecked)
+        for i in all_items:
+            i.setCheckState(Qt.CheckState.Checked if (tick and id(i) in target_ids) else Qt.CheckState.Unchecked)
         self.table.blockSignals(False)
         self._update_send()
 
