@@ -18,10 +18,9 @@ from mangalist.downloads.contracts import (
 )
 from mangalist.services.extensions import compat
 from mangalist.services.extensions.compat import (
-    ExtensionsChapterClient, HostAnswer, HostRefused, HostUnreachable, chapter_number, normalize_host_url,
+    ChapterClientError, ExtensionsChapterClient, HostAnswer, HostRefused, HostUnreachable, chapter_number,
+    normalize_host_url,
 )
-from mangalist.services.suwayomi import GraphQLError, SuwayomiClient, SuwayomiError, UnexpectedResponse, Unreachable
-from mangalist.services.suwayomi.client import chapter_of as suwayomi_chapter_of
 
 from .fake_host import MANGADEX_EN, MANGADEX_PKG, FakeChapter, FakeHost, FakeManga
 
@@ -113,13 +112,10 @@ def test_implements_the_contract_and_the_settings(session):
     assert req["headers"]["User-Agent"].startswith("MangaList/") and req["body"] is None
 
 
-def test_the_one_factory_builds_the_chosen_programs_client(session):
+def test_the_one_factory_builds_the_extension_host_client(session):
     built = chapter_backend.client_from_connection(
         SuwayomiConnection(base_url=BASE, backend=CHAPTER_BACKEND_EXTENSIONS), session=session)
     assert isinstance(built, ExtensionsChapterClient) and built.base_url == BASE
-    other = chapter_backend.client_from_connection(SuwayomiConnection(base_url="http://192.0.2.10:4567"),
-                                                   session=object())
-    assert isinstance(other, SuwayomiClient)
     assert chapter_backend.name_of(SuwayomiConnection(base_url=BASE, backend="extensions")) == "the extension host"
 
 
@@ -164,12 +160,11 @@ def test_chapters_are_the_same_dataclasses_with_exact_numbers(session):
     assert session.requests[-1]["path"] == "/manga/7/chapters" and session.requests[-1]["body"] == {}
 
 
-def test_a_chapter_reads_exactly_as_the_suwayomi_client_reads_it():
-    # the same node, as Suwayomi's GraphQL and as the host's /compat give it
+def test_chapter_of_reads_downloaded_and_is_downloaded():
     node = {"id": 3, "mangaId": 1, "name": "Vol.2 Ch.17.5 - Extra", "chapterNumber": Decimal("17.5"),
             "scanlator": "Alpha Scans", "url": "/c/3", "realUrl": "https://x/c/3", "uploadDate": "1517511232000",
             "sourceOrder": 3}
-    assert compat.chapter_of({**node, "downloaded": True}) == suwayomi_chapter_of({**node, "isDownloaded": True})
+    assert compat.chapter_of({**node, "downloaded": True}) == compat.chapter_of({**node, "isDownloaded": True})
 
 
 @pytest.mark.parametrize("value, expected", [
@@ -208,25 +203,25 @@ def test_the_queue_library_and_delete(session):
     assert session.closed
 
 
-def test_errors_are_the_suwayomi_clients_types(session):
+def test_errors_are_chapter_client_error_subclasses(session):
     session.routes[("GET", "/about")] = ConnectionError("refused")
-    with pytest.raises(Unreachable) as err:
+    with pytest.raises(HostUnreachable) as err:
         make(session).version()
-    assert isinstance(err.value, HostUnreachable) and "extension host could not be reached" in str(err.value)
+    assert isinstance(err.value, ChapterClientError) and "extension host could not be reached" in str(err.value)
     session.routes[("POST", "/manga/9/chapters")] = Resp(502, {"error": "HTTP error 503 (Cloudflare)", "type": "IOException"})
-    with pytest.raises(GraphQLError) as refused:
+    with pytest.raises(HostRefused) as refused:
         make(session).chapters(9)
-    assert isinstance(refused.value, HostRefused) and refused.value.status == 502
+    assert isinstance(refused.value, ChapterClientError) and refused.value.status == 502
     assert str(refused.value) == "Extension host: HTTP error 503 (Cloudflare)" and "Suwayomi" not in str(refused.value)
-    with pytest.raises(HostRefused) as missing:          # an unknown id: 404 (Suwayomi: a GraphQL error)
+    with pytest.raises(HostRefused) as missing:
         make(session).add_to_library(99)
     assert missing.value.status == 404
     session.routes[("POST", "/search")] = Resp(400, {"error": "sourceId is required", "type": "BadRequest"})
-    with pytest.raises(UnexpectedResponse) as bad:
+    with pytest.raises(HostAnswer) as bad:
         make(session).search("", "x")
-    assert isinstance(bad.value, HostAnswer) and bad.value.status == 400 and "sourceId is required" in str(bad.value)
+    assert isinstance(bad.value, ChapterClientError) and bad.value.status == 400 and "sourceId is required" in str(bad.value)
     session.routes[("GET", "/downloads")] = Resp(200, raw=b"<html>not the host</html>")
-    with pytest.raises(SuwayomiError, match="not JSON"):
+    with pytest.raises(ChapterClientError, match="not JSON"):
         make(session).queue()
 
 
@@ -294,4 +289,3 @@ def test_messages_name_the_program_that_answers(text, expected):
     assert chapter_backend.wording(text, True) == expected
     assert chapter_backend.wording(text, False) == text
     assert chapter_backend.is_builtin(ExtensionsChapterClient(base_url=BASE, session=FakeSession({})))
-    assert not chapter_backend.is_builtin(object())

@@ -57,7 +57,7 @@ def test_the_group_is_searchable_once_suwayomi_is_connected(qapp):
     tab, backend = make(qapp)
     tab.show_group(GROUP_CHAPTERS)
     header = tab.tree.topLevelItem(0)
-    assert header.data(0, dt.ROLE_HEADER) == "MISSING CHAPTERS · 1" and header.data(0, dt.ROLE_ASIDE) == "Suwayomi"
+    assert header.data(0, dt.ROLE_HEADER) == "MISSING CHAPTERS · 1" and header.data(0, dt.ROLE_ASIDE) == "Built-in extensions"
     tab.focus(FOLDER)
     settle(qapp, tab)
     assert tab.panels.currentIndex() == dt.PANEL_CHAPTERS
@@ -77,7 +77,7 @@ def test_without_suwayomi_the_group_still_points_to_the_services(qapp):
     backend = FakeChapterBackend(connected=False, series_ids={FOLDER: 4})
     tab, _ = make(qapp, backend)
     tab.show_group(GROUP_CHAPTERS)
-    assert tab.tree.topLevelItem(0).data(0, dt.ROLE_ASIDE) == "needs Suwayomi"
+    assert tab.tree.topLevelItem(0).data(0, dt.ROLE_ASIDE) == "needs extension host"
     tab.focus(FOLDER)
     assert tab.panels.currentIndex() == dt.PANEL_RELEASES and "not set up" in tab.releases.message_text.text()
     assert tab.releases.message_action.text() == "Open Settings" and backend.lookups == []

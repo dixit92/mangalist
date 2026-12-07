@@ -39,7 +39,7 @@ from ...downloads.contracts import (
     SuwayomiSource,
 )
 from ...http_identity import USER_AGENT
-from ..suwayomi.client import NO_CHAPTERS_MESSAGE, GraphQLError, UnexpectedResponse, Unreachable, exact
+from .client import ExtensionHostError
 
 _log = logging.getLogger(__name__)
 
@@ -49,29 +49,51 @@ DEFAULT_TIMEOUT = 30.0
 #: takes up to a minute on its own.
 FETCH_TIMEOUT = 150.0
 NAME = "the extension host"
+NO_CHAPTERS_MESSAGE = "No chapters found"
 
 
-# --- errors (the Suwayomi client's types, so callers' except clauses hold) -----------------------------------------
+# --- errors -----------------------------------------------------------------------------------------------------
 
-class HostUnreachable(Unreachable):
+class ChapterClientError(ExtensionHostError):
+    """Base of every chapter-client error raised by :class:`ExtensionsChapterClient`."""
+
+
+class HostUnreachable(ChapterClientError):
     """The extension host is not running, or not reachable at its address."""
 
 
-class HostAnswer(UnexpectedResponse):
+class HostAnswer(ChapterClientError):
     """An HTTP error other than 404 / 502 (a bad call: 400), or an answer that is not the host's JSON."""
 
     def __init__(self, message: str, status: Optional[int] = None, kind: str = ""):
-        super().__init__(message, status)
+        super().__init__(message)
+        self.status = status
         self.kind = kind
 
 
-class HostRefused(GraphQLError):
+class HostRefused(ChapterClientError):
     """HTTP 404 (an unknown manga, chapter or source) or 502 (the extension or its site failed): the host's message."""
 
     def __init__(self, message: str, status: Optional[int] = None, kind: str = ""):
         super().__init__(message)
         self.status = status
         self.kind = kind
+
+
+def exact(value: Any) -> str:
+    """A number from the answer (a Decimal - the parser's - or an int / str) as an exact decimal string:
+    ``Decimal('10.50')`` -> ``'10.5'``, ``Decimal('1.0')`` -> ``'1'``, ``-1`` stays ``'-1'`` ("no number")."""
+    if isinstance(value, bool) or value is None:
+        return "-1"
+    try:
+        d = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return "-1"
+    if not d.is_finite():
+        return "-1"
+    if d == d.to_integral_value():
+        return str(int(d))
+    return format(d.normalize(), "f")
 
 
 # --- helpers ----------------------------------------------------------------------------------------------------

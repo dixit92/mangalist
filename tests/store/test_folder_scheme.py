@@ -414,3 +414,25 @@ def test_the_english_subtitle_goes_with_the_romajis():
     gaiden = "Made Up Romaji wa Hontou ni Nagai Nagai: Gaiden - Nagai Nagai Monogatari"   # the romaji's is kept...
     assert fs.scheme_name(gaiden, "The Made Up Story - Side Story") == \
         f"{fs.clean_part(gaiden)} [The Made Up Story - Side Story]"                     # ...so the English one is
+
+
+def test_spinoff_does_not_collide_with_main_series_and_prefers_short_name_subtitle():
+    spinoff = "Boku no Kokoro no Yabai Yatsu: Love Comedy ga Hajimaranai"
+    eng = "The Dangers in My Heart: The Romantic Comedy Won't Start"
+    main_key = fs.title_key("Boku no Kokoro no Yabai Yatsu")
+    # Without a short name for the head, the subtitle is kept whole (even if current was already misnamed)
+    assert fs.scheme_name(
+        spinoff, eng, current="Boku no Kokoro no Yabai Yatsu [The Dangers in My Heart]",
+        taken_keys={main_key},
+    ) == "Boku no Kokoro no Yabai Yatsu - Love Comedy ga Hajimaranai [The Dangers in My Heart - The Romantic Comedy Won't Start]"
+    # With an official short name for the main series, prefer "<ShortName> - <Subtitle> [<Localized Title>]"
+    assert fs.scheme_name(
+        spinoff, eng, current="Boku no Kokoro no Yabai Yatsu [The Dangers in My Heart]",
+        taken_keys={main_key}, head_short_names={main_key: "BokuYaba"},
+    ) == "BokuYaba - Love Comedy ga Hajimaranai [The Dangers in My Heart - The Romantic Comedy Won't Start]"
+    # Work-word subtitle also uses the parent's short name when known
+    gaiden = "Boku no Kokoro no Yabai Yatsu: Gaiden - Extra Stories of Youth"
+    assert fs.scheme_name(
+        gaiden, "The Dangers in My Heart: Side Story",
+        head_short_names={main_key: "BokuYaba"},
+    ) == "BokuYaba - Gaiden - Extra Stories of Youth [The Dangers in My Heart - Side Story]"

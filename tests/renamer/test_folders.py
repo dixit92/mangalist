@@ -455,3 +455,34 @@ def test_a_folder_with_an_english_part_keeps_it_cut_when_the_path_is_too_long(db
     lookup = lambda root_, series: (romaji, (), {"mu_id": 10})            # noqa: E731
     s = make(db, title_for=lookup, namer=FakeNamer(overrides={"Ch. 0001.00 [G].cbz": longer})).preview_series(sid)
     assert s.folder_target == f"{romaji} [The Made Up…]"
+
+
+def test_cross_root_spinoff_does_not_collide_with_main_series_and_uses_short_name(db, tmp_path):
+    concluded_dir = tmp_path / "Concluded"
+    ongoing_dir = tmp_path / "Ongoing"
+    concluded_dir.mkdir()
+    ongoing_dir.mkdir()
+    shared_folder = "Boku no Kokoro no Yabai Yatsu [The Dangers in My Heart]"
+    root_main = make_library(db, concluded_dir, {shared_folder: {"Vol. 001 [G].cbz": payload("m1")}})
+    root_spin = make_library(db, ongoing_dir, {shared_folder: {"Ch. 0001.00 [G].cbz": payload("s1")}})
+    main_sid = _sid(db, root_main, shared_folder)
+    spin_sid = _sid(db, root_spin, shared_folder)
+    with db.connect() as con:
+        con.execute("UPDATE series SET mu_id = ? WHERE id = ?", (9143777514, main_sid))
+        con.execute("UPDATE series SET mu_id = ? WHERE id = ?", (4649194586, spin_sid))
+    _official(db, "mu:9143777514", "The Dangers in My Heart")
+    _official(db, "mu:4649194586", "The Dangers in My Heart: The Romantic Comedy Won't Start")
+
+    def lookup(root_, series):
+        if series.id == main_sid:
+            return ("Boku no Kokoro no Yabai Yatsu", ("BokuYaba", "The Dangers in My Heart"), {"mu_id": 9143777514})
+        return ("Boku no Kokoro no Yabai Yatsu: Love Comedy ga Hajimaranai", (), {"mu_id": 4649194586})
+
+    r = make(db, title_for=lookup)
+    main_prev = r.preview_series(main_sid)
+    spin_prev = r.preview_series(spin_sid)
+    assert (main_prev.folder_status, main_prev.folder_target) == (UNCHANGED, shared_folder)
+    assert spin_prev.folder_status == RENAME
+    assert spin_prev.folder_target == (
+        "BokuYaba - Love Comedy ga Hajimaranai [The Dangers in My Heart - The Romantic Comedy Won't Start]"
+    )

@@ -245,7 +245,11 @@ object ChapterArchive {
             ZipOutputStream(tmp.outputStream()).use { zip ->
                 zip.setMethod(ZipOutputStream.DEFLATED)
                 zip.setLevel(Deflater.DEFAULT_COMPRESSION)
-                dir.listDirectoryEntries().filter { Files.isRegularFile(it) && !it.name.endsWith(".tmp") }.sortedBy { it.name }.forEach { f ->
+                dir
+                    .listDirectoryEntries()
+                    .filter { Files.isRegularFile(it) && !it.name.endsWith(".tmp") && !it.name.startsWith(".") }
+                    .sortedBy { it.name }
+                    .forEach { f ->
                     val entry = ZipEntry(f.name)
                     entry.time = 0L
                     zip.putNextEntry(entry)

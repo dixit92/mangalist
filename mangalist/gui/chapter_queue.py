@@ -341,6 +341,11 @@ class ChapterQueueBar(QWidget):
     def open_queue(self) -> Optional[ChapterQueueDialog]:
         if not queue_available(self._backend):
             return None
+        if self.dialog is not None:
+            self.dialog.raise_()
+            self.dialog.activateWindow()
+            self.dialog.load()
+            return self.dialog
         dialog = ChapterQueueDialog(self._backend, self)
         dialog.changed.connect(self.changed)
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)

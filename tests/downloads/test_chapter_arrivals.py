@@ -20,7 +20,16 @@ from mangalist.store.downloads import DownloadLedger
 from .fakes import data, long_ago, scan
 from .suwayomi_fakes import MANGA, MANGADEX, FakeNamer, FakeSuwayomi, chapter
 
-FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "suwayomi"
+SAMPLE_COMICINFO = (
+    b"<?xml version='1.0' encoding='UTF-8' ?>\n"
+    b'<ComicInfo xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">\n'
+    b"  <Title>Vol.1 Ch.1 - Example Title 1</Title>\n"
+    b"  <Series>Example Manga</Series>\n"
+    b"  <Number>1</Number>\n"
+    b"  <Translator>Alpha Scans</Translator>\n"
+    b"  <Web>https://mangadex.org/chapter/00000000-0000-4000-8000-0000000c0001</Web>\n"
+    b"</ComicInfo>\n"
+)
 
 
 @pytest.fixture
@@ -90,7 +99,7 @@ def test_recorded_layout_and_comicinfo(tmp_path):
     cbz = tmp_path / "c.cbz"
     with zipfile.ZipFile(cbz, "w") as zf:
         zf.writestr("001.png", b"x")
-        zf.writestr("ComicInfo.xml", (FIXTURES / "ComicInfo.xml").read_bytes())
+        zf.writestr("ComicInfo.xml", SAMPLE_COMICINFO)
     info = read_comicinfo(str(cbz))
     assert (info.number, info.title, info.series, info.translator) == \
         ("1", "Vol.1 Ch.1 - Example Title 1", "Example Manga", "Alpha Scans")
@@ -137,7 +146,7 @@ def test_waits_while_queued_and_notes_an_error(cledger, sent, suwa, downloads):
     suwa.queued[5] = QueuedChapter(5, "ERROR", 0.0, 3)
     report = run(suwa, cledger, downloads)
     waiting = dict(report.waiting)
-    assert "downloading in Suwayomi (50%)" in waiting[sent[0].id]
+    assert "downloading in the extension host (50%)" in waiting[sent[0].id]
     assert "3 tries" in waiting[sent[1].id] and "3 tries" in cledger.get(sent[1].id).error
     assert cledger.get(sent[1].id).status == S.SENT
 
@@ -147,7 +156,7 @@ def test_gone_from_the_queue_without_a_download_fails(cledger, sent, suwa, downl
     suwa.chapter_list = [c for c in suwa.chapter_list if c.id != 5]      # Suwayomi no longer knows chapter 5
     long_ago(cledger.store, sent[0].id)             # sent an hour ago: it was in the queue, and was taken out
     report = run(suwa, cledger, downloads)
-    assert status(cledger, sent[0]) == S.FAILED and "no longer in Suwayomi's download queue" in \
+    assert status(cledger, sent[0]) == S.FAILED and "no longer in the extension host's download queue" in \
         cledger.get(sent[0].id).error
     assert status(cledger, sent[1]) == S.FAILED and "no longer knows" in cledger.get(sent[1].id).error
     assert len(report.failed) == 2
@@ -158,9 +167,9 @@ def test_a_chapter_just_sent_and_not_in_the_queue_yet_waits(cledger, sent, suwa,
     queued = suwa.queued.pop(4)
     report = run(suwa, cledger, downloads)
     assert status(cledger, sent[0]) == S.SENT and report.failed == []
-    assert dict(report.waiting)[sent[0].id] == "sent; not in Suwayomi's download queue yet"
+    assert dict(report.waiting)[sent[0].id] == "sent; not in the extension host's download queue yet"
     suwa.queued[4] = queued
-    assert "queued in Suwayomi" in dict(run(suwa, cledger, downloads).waiting)[sent[0].id]
+    assert "queued in the extension host" in dict(run(suwa, cledger, downloads).waiting)[sent[0].id]
 
 
 def test_a_library_root_that_is_not_mounted_waits_instead_of_failing(cledger, sent, suwa, downloads, cseries, caplog):
@@ -187,7 +196,7 @@ def test_a_library_root_that_is_not_mounted_waits_instead_of_failing(cledger, se
 def test_suwayomi_down_changes_nothing(cledger, sent, suwa, downloads):
     suwa.unreachable = True
     report = run(suwa, cledger, downloads)
-    assert report.error and "Suwayomi could not be asked" in report.error
+    assert report.error and "The extension host could not be asked" in report.error
     assert all(status(cledger, r) == S.SENT for r in sent)
 
 

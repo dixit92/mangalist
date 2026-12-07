@@ -139,10 +139,10 @@ def test_downloads_off_checks_nothing(w):
     assert result.status == "skipped" and w.suwayomi.calls == []
 
 
-def test_suwayomi_not_set_up_is_skipped_not_failed(w):
-    w.backend.suwayomi.forget_connection()
+def test_suwayomi_not_set_up_is_skipped_not_failed(w, monkeypatch):
+    monkeypatch.setattr(w.backend.suwayomi, "connection", lambda: None)
     result = job(w)(JobContext())
-    assert result.status == "skipped" and result.message == "nothing checked: Suwayomi is not set up"
+    assert result.status == "skipped" and result.message == "nothing checked: The extension host is not set up"
 
 
 def test_a_shutdown_during_the_check_cancels_the_job(w):

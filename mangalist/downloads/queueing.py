@@ -195,7 +195,8 @@ def refresh(client: TorrentClient, ledger, report: Optional[QueueReport] = None)
 
 
 def run_queue(client: TorrentClient, ledger, *, should_stop: Callable[[], bool] = lambda: False,
-              wait: Optional[PackWait] = None) -> QueueReport:
+              wait: Optional[PackWait] = None,
+              fetch_torrent: Optional[Callable[[str], bytes]] = None) -> QueueReport:
     """One queue pass: :func:`refresh`, then hand queued items over in order while they fit (see the module docstring).
     Never raises for the client: a client that cannot be reached is ``report.error``."""
     report = QueueReport()
@@ -228,7 +229,7 @@ def run_queue(client: TorrentClient, ledger, *, should_stop: Callable[[], bool] 
                           place_text(rec.queue_position), why, len(state.queued))
                 break
             try:
-                _hand_over(client, ledger, rec, wait=wait, report=report)
+                _hand_over(client, ledger, rec, wait=wait, report=report, fetch_torrent=fetch_torrent)
             except ClientDown as exc:
                 report.error = str(exc)
                 break
@@ -275,8 +276,31 @@ def candidate_of(rec: DownloadRecord, request: Dict[str, object]) -> NyaaCandida
         covers_missing=tuple(str(v) for v in covers) if isinstance(covers, list) else ())
 
 
+def _fetch_verified_torrent(fetch_torrent: Optional[Callable[[str], bytes]],
+                            candidate: NyaaCandidate) -> Optional[bytes]:
+    """Fetch and verify ``candidate.torrent_url``'s bytes so qBittorrent gets the file directly instead of waiting on
+    its own link fetch. Returns None on any error (caller falls back to adding by link)."""
+    if fetch_torrent is None or not candidate.torrent_url.lower().startswith(("http://", "https://")):
+        return None
+    from ..torrent_files import TorrentError, read_torrent
+
+    try:
+        data = fetch_torrent(candidate.torrent_url)
+        listing = read_torrent(data)
+    except Exception as exc:  # noqa: BLE001 - fall back to link add
+        _log.info("Budget: could not fetch .torrent for %s (%s: %s); adding by link",
+                  candidate.title, type(exc).__name__, exc)
+        return None
+    if candidate.info_hash and not listing.has_hash(candidate.info_hash):
+        _log.warning("Budget: .torrent for %s does not match hash %s; adding by link",
+                     candidate.title, candidate.info_hash)
+        return None
+    return data
+
+
 def _hand_over(client: TorrentClient, ledger, rec: DownloadRecord, *, wait: Optional[PackWait],
-               report: Optional[QueueReport] = None, past_cap: bool = False) -> DownloadRecord:
+               report: Optional[QueueReport] = None, past_cap: bool = False,
+               fetch_torrent: Optional[Callable[[str], bytes]] = None) -> DownloadRecord:
     """Send one QUEUED record now. Raises :class:`ClientDown` (the record is queued again, in its place) or, for
     a send that cannot work, records it FAILED and returns it."""
     request = ledger.request(rec.id)
@@ -291,9 +315,12 @@ def _hand_over(client: TorrentClient, ledger, rec: DownloadRecord, *, wait: Opti
             raise SendRefused("the queued record has no link to the release")
     except (LookupError, SendRefused) as exc:
         return _failed(ledger, rec, f"not sent from the queue: {exc}", report)
+    torrent_bytes = (_fetch_verified_torrent(fetch_torrent, candidate)
+                     if only_missing and hasattr(client, "add_file") else None)
     claimed = ledger.set_status(rec.id, DownloadStatus.SENT, expect=(DownloadStatus.QUEUED,), error=None)
     try:
-        outcome = dispatch(client, candidate, rec.wanted_volumes, save_path, only_missing=only_missing, wait=wait)
+        outcome = dispatch(client, candidate, rec.wanted_volumes, save_path, only_missing=only_missing, wait=wait,
+                           torrent_bytes=torrent_bytes)
     except Exception as exc:  # noqa: BLE001 - sorted below: the client is down, or this send cannot work
         if client_down(exc):
             ledger.set_status(rec.id, DownloadStatus.QUEUED, expect=(DownloadStatus.SENT,), error=None)
@@ -322,7 +349,8 @@ def _failed(ledger, rec: DownloadRecord, why: str, report: Optional[QueueReport]
     return ledger.get(rec.id) or out
 
 
-def send_now(client: TorrentClient, ledger, record_id: int, *, wait: Optional[PackWait] = None) -> DownloadRecord:
+def send_now(client: TorrentClient, ledger, record_id: int, *, wait: Optional[PackWait] = None,
+             fetch_torrent: Optional[Callable[[str], bytes]] = None) -> DownloadRecord:
     """The owner's override: hand one QUEUED record to qBittorrent now, past the cap. Returns the record (SENT, or
     FAILED with the reason); raises :class:`ClientDown` when qBittorrent cannot be reached (it stays queued) and
     :class:`SendRefused` when the record is not queued (any more)."""
@@ -330,7 +358,7 @@ def send_now(client: TorrentClient, ledger, record_id: int, *, wait: Optional[Pa
         rec = ledger.get(record_id)
         if rec is None or rec.status != DownloadStatus.QUEUED:
             raise SendRefused("only a queued download can be sent from the queue")
-        return _hand_over(client, ledger, rec, wait=wait, past_cap=True)
+        return _hand_over(client, ledger, rec, wait=wait, past_cap=True, fetch_torrent=fetch_torrent)
 
 
 def move_to_front(ledger, record_id: int) -> DownloadRecord:

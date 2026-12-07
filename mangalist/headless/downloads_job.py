@@ -185,9 +185,14 @@ def replaced_chapters_step(ledger) -> Optional[str]:
     """After a pass: the chapter files the filed volumes replace (:mod:`mangalist.upgrades`) - moved to the holding
     folder (holding mode, reversible) or recorded for the owner's confirmation (delete mode: never deleted here) - and
     the holding folder's retention purge. Runs before the rescan, so the rescan sees the result. Returns a summary."""
+    from ..downloads.replacing import purge_superseded_expired
     from ..upgrades import after_filing
 
-    return after_filing(ledger.store, ledger).summary() or None
+    superseded = purge_superseded_expired(ledger.store)
+    report = after_filing(ledger.store, ledger)
+    if superseded:
+        report.purged = list(report.purged) + superseded
+    return report.summary() or None
 
 
 def _queue_work(ledger) -> bool:
@@ -218,12 +223,10 @@ class _Merged:
 
 def chapters_pass(ctx: JobContext, ledger, chapter_client_factory=None, namer=None):
     """One chapter arrivals pass when chapter downloads are in progress: ``(report, note)``; ``(None, None)`` when there
-    is nothing to do (or *ledger* keeps no chapter records). *note* says why the pass could not run (no Suwayomi set up).
+    is nothing to do (or *ledger* keeps no chapter records). *note* says why the pass could not run.
 
-    Each record is finished by the program it was sent to (transition audit B2 / C2): the chosen program's records (and
-    those of unknown program, an older build's) first, then the other program's - e.g. a chapter Suwayomi downloaded and
-    MangaList filed just before a switch still has Suwayomi delete its copy. The other program not answering is not an
-    error of the job (it may be stopped on purpose): its records wait, and say so."""
+    Runs against MangaList's built-in extension host. Any historical active records from retired external Suwayomi
+    (``backend == 'suwayomi'``) are left untouched and noted cleanly."""
     from ..downloads.contracts import CHAPTER_BACKEND_EXTENSIONS, CHAPTER_BACKEND_SUWAYOMI, TOOL_SUWAYOMI
 
     for_tool = getattr(ledger, "for_tool", None)
@@ -233,53 +236,40 @@ def chapters_pass(ctx: JobContext, ledger, chapter_client_factory=None, namer=No
     active = list(chapters.active())
     if not active:
         return None, None
-    from ..downloads import chapter_backend
     from ..downloads.arrivals import ArrivalsReport
     from ..downloads.chapter_arrivals import run_chapter_arrivals
     from ..store.downloads import SuwayomiSettings
 
     settings = SuwayomiSettings(ledger.store)
-    chosen = settings.backend()
-    other = CHAPTER_BACKEND_SUWAYOMI if chosen == CHAPTER_BACKEND_EXTENSIONS else CHAPTER_BACKEND_EXTENSIONS
-    merged, notes, ran = ArrivalsReport(), [], False
-    for backend, unknown_too in ((chosen, True), (other, False)):
-        mine = [r for r in active if r.backend == backend or (unknown_too and not r.backend)]
-        if not mine:
-            continue
-        name = chapter_backend.name_of_backend(backend)
-        conn = settings.connection_for(backend)
-        if conn is None or not conn.base_url:
-            _log.info("Downloads: %d chapter download(s) of %s are in progress but it is not set up; skipped",
-                      len(mine), name)
-            notes.append(f"chapters: no {name} connection set up" if backend == chosen
-                         else f"{len(mine)} chapter download(s) of {name} wait: it is not set up")
-            continue
-        client = (chapter_client_factory or _default_chapter_client_factory)(conn)
-        if client is None:
-            notes.append(f"chapters: no {name} client available")
-            continue
-        try:
-            if backend == CHAPTER_BACKEND_EXTENSIONS:
-                from ..downloads import host_identity
+    ext_records = [r for r in active if r.backend != CHAPTER_BACKEND_SUWAYOMI]
+    legacy_records = [r for r in active if r.backend == CHAPTER_BACKEND_SUWAYOMI]
+    if legacy_records:
+        _log.info("Downloads: %d legacy Suwayomi chapter download(s) skipped (external Suwayomi is retired)",
+                  len(legacy_records))
+    if not ext_records:
+        return None, f"{len(legacy_records)} legacy Suwayomi chapter download(s) skipped (external Suwayomi is retired)"
+    conn = settings.connection()
+    if conn is None or not conn.base_url:
+        _log.info("Downloads: %d chapter download(s) are in progress but the extension host is not set up; skipped",
+                  len(ext_records))
+        return None, "chapters: no extension host connection set up"
+    client = (chapter_client_factory or _default_chapter_client_factory)(conn)
+    if client is None:
+        return None, "chapters: no extension host client available"
+    try:
+        from ..downloads import host_identity
 
-                host_identity.check(ledger.store, client)
-            report = run_chapter_arrivals(client, chapters, download_dir=conn.download_dir, namer=namer,
-                                          should_stop=lambda: ctx.stop_requested, unknown_too=unknown_too)
-        finally:
-            close = getattr(client, "close", None)
-            if callable(close):
-                close()
-        ran = True
-        if report.error and backend != chosen:      # e.g. Suwayomi stopped after the switch: its records just wait
-            _log.info("Downloads: %d chapter download(s) of %s wait: %s", len(mine), name, report.error)
-            report.waiting.extend((r.id, report.error) for r in mine)
-            report.checked += len(mine)
-            report.error = None
-        _merge(merged, report)
-        if ctx.stop_requested:
-            raise Cancelled()
-    if not ran:
-        return None, "; ".join(notes) or None
+        host_identity.check(ledger.store, client)
+        report = run_chapter_arrivals(client, chapters, download_dir=conn.download_dir, namer=namer,
+                                      should_stop=lambda: ctx.stop_requested, unknown_too=True)
+    finally:
+        close = getattr(client, "close", None)
+        if callable(close):
+            close()
+    if ctx.stop_requested:
+        raise Cancelled()
+    merged = ArrivalsReport()
+    _merge(merged, report)
     return merged, None
 
 
@@ -335,6 +325,27 @@ def make_downloads_job(open_ledger: Optional[Callable[[], object]] = None,
             _log.warning("Downloads: the after-filing step failed (%s)", type(exc).__name__, exc_info=True)
             return f"after filing: {type(exc).__name__}"
 
+    auth_blocked: Dict[str, Any] = {"key": None, "error": None}
+
+    def _cred_key(conn) -> Tuple[str, str, str]:
+        import hashlib
+
+        url = str(getattr(conn, "base_url", "") or "").strip()
+        user = str(getattr(conn, "username", "") or "")
+        pw = str(getattr(conn, "password", "") or "")
+        return (url, user, hashlib.sha256(pw.encode("utf-8")).hexdigest())
+
+    def _is_auth_error(text: Optional[str]) -> bool:
+        return bool(text) and ("AuthFailed:" in text or "IpBanned:" in text)
+
+    def _default_fetch_torrent() -> Optional[Callable[[str], bytes]]:
+        try:
+            from ..services.nyaa import NyaaClient
+
+            return NyaaClient().torrent
+        except Exception:  # noqa: BLE001
+            return None
+
     def downloads(ctx: JobContext) -> JobResult:
         from ..downloads.arrivals import run_arrivals
         from ..store.downloads import DownloadLedger
@@ -363,6 +374,14 @@ def make_downloads_job(open_ledger: Optional[Callable[[], object]] = None,
                 return _chapters_only(ctx, ledger, chapter_report, chapter_line + "; no qBittorrent connection set up",
                                       mark)
             return JobResult("skipped", "no qBittorrent connection set up")
+        cred = _cred_key(conn)
+        if auth_blocked["key"] == cred:
+            msg = (f"qBittorrent login paused after authentication failure (update credentials in Settings): "
+                   f"{auth_blocked['error']}")
+            _log.warning("Downloads: %s", msg)
+            if chapter_report is not None:
+                return _chapters_only(ctx, ledger, chapter_report, f"{chapter_line}; {msg}", mark)
+            return JobResult("error", msg, {"auth_paused": True})
         client = (client_factory or _default_client_factory)(conn)
         if client is None:
             _log.warning("Downloads: no qBittorrent client available in this build; skipped")
@@ -373,17 +392,32 @@ def make_downloads_job(open_ledger: Optional[Callable[[], object]] = None,
         from ..downloads.arrivals import ArrivalsReport
         from ..downloads.queueing import run_queue
 
-        report = run_arrivals(client, ledger, should_stop=lambda: ctx.stop_requested) if active else ArrivalsReport()
-        if ctx.stop_requested:
-            raise Cancelled()
-        extra = report.summary()
-        extra["failed_records"] = [{"id": i, "why": why} for i, why in report.failed]
-        extra["waiting_records"] = [{"id": i, "why": why} for i, why in report.waiting]
-        if report.error:
-            return JobResult("error", report.error, extra)
-        queue = run_queue(client, ledger, should_stop=lambda: ctx.stop_requested)
-        if ctx.stop_requested:
-            raise Cancelled()
+        try:
+            report = run_arrivals(client, ledger, should_stop=lambda: ctx.stop_requested) if active else ArrivalsReport()
+            if ctx.stop_requested:
+                raise Cancelled()
+            extra = report.summary()
+            extra["failed_records"] = [{"id": i, "why": why} for i, why in report.failed]
+            extra["waiting_records"] = [{"id": i, "why": why} for i, why in report.waiting]
+            if report.error:
+                if _is_auth_error(report.error):
+                    auth_blocked["key"], auth_blocked["error"] = cred, report.error
+                return JobResult("error", report.error, extra)
+            fetch = _default_fetch_torrent() if client_factory is None else None
+            queue = run_queue(client, ledger, should_stop=lambda: ctx.stop_requested, fetch_torrent=fetch)
+            if ctx.stop_requested:
+                raise Cancelled()
+        finally:
+            close = getattr(client, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:  # noqa: BLE001
+                    pass
+        if _is_auth_error(queue.error):
+            auth_blocked["key"], auth_blocked["error"] = cred, queue.error
+        else:
+            auth_blocked["key"], auth_blocked["error"] = None, None
         extra.update(queue.summary())
         extra["queue_failed_records"] = [{"id": i, "why": why} for i, why in queue.failed]
         status = "error" if report.errors or queue.error else "ok"

@@ -417,21 +417,63 @@ def _verdict(db, it: Item, cached: Dict[str, ArchivePages], pillow: bool, pendin
     return _worded(db, it, decision)
 
 
+def _preferred_groups_of(db, series_id: Optional[int]) -> List[str]:
+    fn = getattr(db, "effective_preferred_groups", None)
+    if not callable(fn):
+        return []
+    try:
+        return list(fn(series_id))
+    except Exception:  # noqa: BLE001 - best-effort preference lookup
+        return []
+
+
 def _worded(db, it: Item, d: Decision) -> Verdict:
     """The card's words and the preselected discards for a decision."""
+    from .downloads.usual_group import preferred_rank
+
     n = it.group.number
     by_path = {f.path: f for f in it.group.files}
+    preferred = _preferred_groups_of(db, it.group.series_id)
     if d.kind == VERDICT_WRONG:
         return Verdict(d.kind, f"Wrong chapter: the file {n} holds chapter {d.wrong_as}'s pages - it can go (chapter "
                                f"{n} itself is still missing).", d.evidence, (it.whole.path,))
     if d.kind == VERDICT_COPY:
         part = next(p for p in it.parts if p.number == d.copy_of)
-        later = max((by_path[it.whole.path], by_path[part.path]), key=lambda f: (f.modified, f.path))
+        whole_f, part_f = by_path[it.whole.path], by_path[part.path]
+        if preferred:
+            wr = preferred_rank(whole_f.group, preferred)
+            pr = preferred_rank(part_f.group, preferred)
+            if wr is not None and (pr is None or wr < pr):
+                return Verdict(d.kind, f"Copy: part {d.copy_of} is the whole chapter {n} again - keeping preferred "
+                                       f"group {whole_f.group} (part {d.copy_of} is marked Discard).",
+                               d.evidence, (part_f.path,))
+            if pr is not None and (wr is None or pr < wr):
+                return Verdict(d.kind, f"Copy: part {d.copy_of} is the whole chapter {n} again - keeping preferred "
+                                       f"group {part_f.group} (the whole chapter is marked Discard).",
+                               d.evidence, (whole_f.path,))
+        later = max((whole_f, part_f), key=lambda f: (f.modified, f.path))
         return Verdict(d.kind, f"Copy: part {d.copy_of} is the whole chapter {n} again - one of them can go (the later "
                                "one is marked Discard).", d.evidence, (later.path,))
     if d.kind == VERDICT_PARTS:
         from .downloads.chapter_forms import held_form
 
+        if preferred:
+            whole_f = by_path[it.whole.path]
+            wr = preferred_rank(whole_f.group, preferred)
+            part_ranks = [preferred_rank(by_path[p.path].group, preferred) for p in it.parts]
+            if wr is not None and all(r is None or r > wr for r in part_ranks):
+                discard = tuple(p.path for p in it.parts)
+                said = f"the parts are marked Discard - keeping preferred group {whole_f.group}"
+                return Verdict(d.kind, f"Same pages: the whole chapter {n} is its parts "
+                                       f"{', '.join(p.number for p in it.parts)} - keep one form ({said}).",
+                               d.evidence, discard)
+            if part_ranks and all(r is not None for r in part_ranks) and (wr is None or wr > max(part_ranks)):
+                kept_group = by_path[it.parts[0].path].group or "preferred group"
+                discard = (it.whole.path,)
+                said = f"the whole chapter is marked Discard - keeping preferred group {kept_group}"
+                return Verdict(d.kind, f"Same pages: the whole chapter {n} is its parts "
+                                       f"{', '.join(p.number for p in it.parts)} - keep one form ({said}).",
+                               d.evidence, discard)
         held = _held_numbers(db, it)
         form = held_form(held)
         if form.parts:

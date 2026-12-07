@@ -38,9 +38,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Dict, Iterable, List, Optional, Set
+import os
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
-from ..split_chapters import part_numbers
+from ..split_chapters import MAX_NUMBER, part_numbers, splits_of
 
 #: How many of the series' newest chapters decide its form, and how far back a late part is looked for.
 RECENT = 5
@@ -128,14 +129,22 @@ def choose(listed: Iterable[Decimal], held: Iterable[Decimal], wanted: Iterable[
     out = FormChoice(form=form)
     source_parts = part_numbers(listed)
     held_parts = part_numbers(held)
+    held_splits = splits_of(held)
     candidates = set(wanted)
     for n in wanted:
-        if is_whole(n) and n in listed and form.parts:
+        if is_whole(n) and n in listed and form.parts and n not in held and int(n) not in held_splits.chapters:
             candidates.update(p for p in source_parts.get(int(n), ()) if p not in held)
     take: Set[Decimal] = set()
     for c in candidates:
         n = int(c)
+        if c in held:
+            out.others[c] = f"ch {_plain(c)} is already held"
+            continue
         if is_whole(c):
+            if n in held_splits.chapters:
+                have = ", ".join(_plain(p) for p in held_parts.get(n, ()))
+                out.others[c] = (f"ch {n} is already held in parts ({have})" if have else f"ch {n} is already held")
+                continue
             parts = [p for p in source_parts.get(n, ()) if p in candidates]
             if c not in listed or not parts:
                 take.add(c)                 # one form only (a whole the source lacks: the caller's own rule)
@@ -210,5 +219,118 @@ def _first_part_is_the_whole(number: Decimal, held: Set[Decimal]) -> bool:
     return _tenth(number) == 1 and Decimal(int(number)) in held
 
 
-__all__ = ["FormChoice", "HeldForm", "RECENT", "choose", "held_form", "is_late_part", "is_part", "is_whole",
-           "late_parts", "part_numbers", "recent_chapters"]
+def select_all_numbers(numbers: Iterable[Decimal], preferred: Iterable[Decimal] = ()) -> Set[Decimal]:
+    """The chapter numbers **Select all** may tick together without ever ticking both a whole chapter ``N`` and its
+    split parts ``N.1``, ``N.2`` ... at the same time.
+
+    *numbers*: every sendable chapter number shown in the table.
+    *preferred*: the non-extra numbers (the form :func:`choose` selected for the series).
+
+    A stand-in pair (whole ``N`` + ``N.2`` onwards without ``N.1``, both in *preferred*) is allowed because ``N``
+    stands in for the missing ``N.1``. True extras (e.g. ``42.5`` with no ``42.4``) are not split parts and stay
+    included.
+    """
+    all_nums = {n for n in numbers if n is not None}
+    pref = {n for n in preferred if n is not None}
+    parts_map = part_numbers(all_nums)
+    out = set(all_nums)
+    for n, parts in parts_map.items():
+        whole = Decimal(n)
+        if whole not in all_nums:
+            continue
+        first_tenth = _tenth(parts[0])
+        whole_pref = whole in pref
+        parts_pref = any(p in pref for p in parts)
+        # Stand-in: N + N.2... without N.1, both chosen by chapter_forms
+        if first_tenth == 2 and (whole + Decimal("0.1")) not in all_nums and whole_pref and parts_pref:
+            continue
+        if parts_pref and not whole_pref:
+            out.discard(whole)
+        else:
+            # Whole is preferred, or conflict with no clear preference: keep whole, drop split parts
+            for p in parts:
+                out.discard(p)
+    return out
+
+
+def _folder_label(container: str) -> str:
+    return container if container else "series folder"
+
+
+def _expand_unit_chapters(lo: Optional[Decimal], hi: Optional[Decimal]) -> List[Decimal]:
+    if lo is None:
+        return []
+    if hi is None or hi == lo:
+        return [lo]
+    if lo < hi and (hi - lo) <= MAX_NUMBER and is_whole(lo) and is_whole(hi):
+        return [Decimal(i) for i in range(int(lo), int(hi) + 1)]
+    return [lo, hi]
+
+
+def held_chapters_by_folder(db, series_id: int) -> Dict[Decimal, List[str]]:
+    """Every chapter number held in *series_id* mapped to the sorted relative folder(s) holding it (``""`` for the
+    series root, ``"Chapters"``, ``"Season 01"``, ...). Includes whole chapters covered by held split parts in a
+    folder (e.g. ``2.1`` + ``2.2`` in ``Chapters/`` also counts chapter ``2`` as held in ``Chapters``)."""
+    from .chapters import to_decimal
+    from .placement import locate_series, series_units
+
+    try:
+        series, _root, _series_dir = locate_series(db, series_id)
+    except LookupError:
+        return {}
+    per_folder: Dict[str, Set[Decimal]] = {}
+    ranges_per_folder: Dict[str, List[Tuple[Decimal, Decimal]]] = {}
+    for u in series_units(db, series):
+        if getattr(u, "kind", None) not in ("chapter", "both"):
+            continue
+        rel = (getattr(u, "rel_path", "") or "").replace("\\", "/").strip("/")
+        container = os.path.dirname(rel) if rel else ""
+        lo = to_decimal(getattr(u, "ch_from", None))
+        hi = to_decimal(getattr(u, "ch_to", None))
+        if lo is None:
+            continue
+        if hi is not None and hi != lo:
+            ranges_per_folder.setdefault(container, []).append((lo, hi))
+        per_folder.setdefault(container, set()).update(_expand_unit_chapters(lo, hi))
+    by_number: Dict[Decimal, Set[str]] = {}
+    for container, nums in per_folder.items():
+        splits = splits_of(nums, ranges_per_folder.get(container, ()))
+        covered = set(nums) | {Decimal(c) for c in splits.chapters}
+        for n in covered:
+            by_number.setdefault(n, set()).add(container)
+    return {n: sorted(folders) for n, folders in by_number.items()}
+
+
+def held_in_other_folders(db, series_id: int, target_dir: Optional[str] = None) -> Dict[Decimal, List[str]]:
+    """Chapter numbers already held in another folder of *series_id* (e.g. ``Chapters/`` vs series root, or another
+    season folder), mapped to display folder names. When *target_dir* is None, returns all held chapters with their
+    folder names."""
+    from .placement import locate_series
+
+    by_folder = held_chapters_by_folder(db, series_id)
+    if not by_folder:
+        return {}
+    target_container: Optional[str] = None
+    if target_dir:
+        try:
+            _series, _root, series_dir = locate_series(db, series_id)
+            norm_series = os.path.normcase(os.path.normpath(os.path.abspath(series_dir)))
+            norm_target = os.path.normcase(os.path.normpath(os.path.abspath(target_dir)))
+            if norm_target == norm_series:
+                target_container = ""
+            elif norm_target.startswith(norm_series.rstrip(os.sep) + os.sep):
+                rel = os.path.relpath(os.path.abspath(target_dir), os.path.abspath(series_dir))
+                target_container = rel.replace("\\", "/").strip("/")
+        except LookupError:
+            target_container = None
+    out: Dict[Decimal, List[str]] = {}
+    for num, containers in by_folder.items():
+        others = [c for c in containers if target_container is None or c.casefold() != target_container.casefold()]
+        if others:
+            out[num] = [_folder_label(c) for c in others]
+    return out
+
+
+__all__ = ["FormChoice", "HeldForm", "RECENT", "choose", "held_chapters_by_folder", "held_form",
+           "held_in_other_folders", "is_late_part", "is_part", "is_whole", "late_parts", "part_numbers",
+           "recent_chapters", "select_all_numbers"]

@@ -20,10 +20,11 @@ from __future__ import annotations
 
 import logging
 import re
+import struct
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 _log = logging.getLogger(__name__)
 
@@ -32,7 +33,12 @@ HOST_DB = Path("extension-host") / "host.db"
 META_LAST_VERSION = "backups.last_version"
 AUTO_PREFIX = "auto-"
 KEEP_AUTO = 2
+KEEP_PRE_VERSION = 5
 _LABEL = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
+_PRE_VERSION = re.compile(r"^pre-(\d+(?:\.\d+)+)(.*)$")
+_SCHEMA_TAG = re.compile(r"(?:^|[-_.])schema(\d+)(?:$|[-_.])", re.IGNORECASE)
+_PRE_PREFIXES = ("mangalist-", "extension-host-", "host-")
+_SQLITE_MAGIC = b"SQLite format 3\x00"
 
 
 def _copy(src: Path, dst: Path) -> None:
@@ -89,6 +95,93 @@ def prune_auto(data_dir: Path, keep: int = KEEP_AUTO) -> List[Path]:
     return gone
 
 
+def _read_sqlite_user_version(path: Path) -> Optional[int]:
+    """Read SQLite's ``user_version`` (bytes 60..64 of the database header) without opening SQLite or touching WALs."""
+    try:
+        with path.open("rb") as fh:
+            header = fh.read(64)
+    except OSError:
+        return None
+    if len(header) < 64 or header[:16] != _SQLITE_MAGIC:
+        return None
+    ver = struct.unpack(">I", header[60:64])[0]
+    return ver if ver > 0 else None
+
+
+def _pre_version_entries(folder: Path) -> List[Tuple[Tuple[int, ...], float, str, Optional[int], Optional[int]]]:
+    """Return ``(version_tuple, mtime, label, label_schema, db_schema)`` for every ``pre-<version>*`` snapshot in
+    *folder*, oldest first. Non-version labels such as ``pre-recreate-*`` or ``pre-by-hand`` are ignored."""
+    by_label: Dict[str, float] = {}
+    for prefix in _PRE_PREFIXES:
+        for f in folder.glob(f"{prefix}pre-*.db"):
+            label = f.name[len(prefix):-len(".db")]
+            if not _PRE_VERSION.match(label):
+                continue
+            try:
+                mtime = f.stat().st_mtime
+            except OSError:
+                continue
+            by_label[label] = max(by_label.get(label, 0.0), mtime)
+
+    entries: List[Tuple[Tuple[int, ...], float, str, Optional[int], Optional[int]]] = []
+    for label, mtime in by_label.items():
+        m = _PRE_VERSION.match(label)
+        assert m is not None
+        ver_tuple = tuple(int(part) for part in m.group(1).split("."))
+        sm = _SCHEMA_TAG.search(m.group(2))
+        label_schema = int(sm.group(1)) if sm else None
+        db_file = folder / f"mangalist-{label}.db"
+        db_schema = _read_sqlite_user_version(db_file) if db_file.is_file() else None
+        entries.append((ver_tuple, mtime, label, label_schema, db_schema))
+    entries.sort(key=lambda e: (e[0], e[1], e[2]))
+    return entries
+
+
+def prune_pre_version(data_dir: Path, keep: int = KEEP_PRE_VERSION) -> List[Path]:
+    """Prune ``pre-<version>*`` snapshots (``mangalist-``, ``extension-host-``, and ``host-``), keeping the newest
+    *keep* release snapshots AND the snapshot immediately before each schema version transition (detected from
+    ``-schemaN`` labels or SQLite ``user_version``). Never touches ``pre-recreate-*`` or other hand-named backups."""
+    folder = Path(data_dir) / FOLDER
+    if not folder.is_dir():
+        return []
+    entries = _pre_version_entries(folder)
+    if not entries:
+        return []
+
+    keep_labels: Set[str] = set()
+    if keep > 0:
+        for entry in entries[-keep:]:
+            keep_labels.add(entry[2])
+
+    # Keep the last snapshot of each schema version before a schema transition.
+    prev_label: Optional[str] = None
+    prev_schema: Optional[int] = None
+    last_for_label_schema: Dict[int, str] = {}
+    for _ver, _mtime, label, label_schema, db_schema in entries:
+        schema = label_schema if label_schema is not None else db_schema
+        if label_schema is not None:
+            last_for_label_schema[label_schema] = label
+        if schema is not None:
+            if prev_schema is not None and schema != prev_schema and prev_label is not None:
+                keep_labels.add(prev_label)
+            prev_schema = schema
+            prev_label = label
+    keep_labels.update(last_for_label_schema.values())
+
+    gone: List[Path] = []
+    for _ver, _mtime, label, _ls, _ds in entries:
+        if label in keep_labels:
+            continue
+        for prefix in _PRE_PREFIXES:
+            name = f"{prefix}{label}.db"
+            for suffix in ("", "-wal", "-shm"):
+                f = folder / (name + suffix)
+                if f.exists():
+                    f.unlink()
+                    gone.append(f)
+    return gone
+
+
 def at_version_change(db, data_dir: Path, version: str, *, now: Optional[datetime] = None) -> List[Path]:
     """When MangaList runs *version* for the first time on this data folder: an automatic pair (see the module
     docstring). Returns the files written ([] when the version is the one seen last). The first run ever only notes
@@ -107,6 +200,7 @@ def at_version_change(db, data_dir: Path, version: str, *, now: Optional[datetim
         _log.warning("Backup at the update to %s failed: %s", version, exc)
         return []
     prune_auto(data_dir)
+    prune_pre_version(data_dir)
     return written
 
 
@@ -122,6 +216,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
+    if _PRE_VERSION.match(args[0]):
+        prune_pre_version(paths.data_dir())
     for f in written:
         print(f)
     return 0

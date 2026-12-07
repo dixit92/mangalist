@@ -160,42 +160,6 @@ class QbtSettings:
 
 
 @dataclass(frozen=True)
-class SuwayomiSettingsView:
-    """Suwayomi's connection as Settings edits it. The password is write-only (``has_password``), like qBittorrent's."""
-
-    base_url: str = ""
-    username: str = ""
-    has_password: bool = False
-    download_dir: str = ""              # Suwayomi's downloads folder (the one holding mangas/), as MangaList sees it
-
-
-@dataclass(frozen=True)
-class SuwayomiCheck:
-    """What Test connection learned from Suwayomi."""
-
-    version: str
-    download_as_cbz: bool = True
-    flaresolverr: bool = False
-    flaresolverr_url: str = ""
-    downloads_path: str = ""            # as Suwayomi sees it ('' = its default, <data>/downloads)
-    folder_found: Optional[bool] = None     # the download folder MangaList reads holds a "mangas" folder (None: not set)
-
-    def notes(self) -> list:
-        """Warnings for the owner (empty when all is well)."""
-        out = []
-        if not self.download_as_cbz:
-            out.append("Suwayomi saves chapters as folders of images: turn on \"Download as CBZ\" in Suwayomi's "
-                       "settings (MangaList files CBZ archives only).")
-        if self.folder_found is False:
-            out.append("The download folder has no \"mangas\" folder yet: check it is Suwayomi's downloads folder as "
-                       "MangaList sees it (it appears with the first download).")
-        if not self.flaresolverr:
-            out.append("FlareSolverr is off in Suwayomi: sources behind Cloudflare may fail (set it in Suwayomi's "
-                       "settings, e.g. http://<unraid-ip>:8191).")
-        return out
-
-
-@dataclass(frozen=True)
 class ExtensionHostCheck:
     """What Test connection learned from MangaList's extension host (the "Built-in extensions" chapter backend)."""
 

@@ -492,7 +492,17 @@ def _unreadable(ctx, report: CheckReport, cand: Candidate, source: str, reason: 
 
 
 def _offer_or_send(ctx, report: CheckReport, cand: Candidate, match, lookup, found_text: str) -> None:
-    from .finder import _offer, _send_chapters, _settled, _waits, chapter_pick, is_newer, usual_payload
+    from .finder import (
+        REASON_EARLIER_FAILED,
+        _offer,
+        _reopen_failed_chapters,
+        _send_chapters,
+        _settled,
+        _waits,
+        chapter_pick,
+        is_newer,
+        usual_payload,
+    )
 
     sid, name = cand.series_id, cand.name
     waiting = ctx.store.list(None, sid)
@@ -511,10 +521,11 @@ def _offer_or_send(ctx, report: CheckReport, cand: Candidate, match, lookup, fou
                         newer=True, newer_than=lookup.newer_than, **usual_payload(lookup.group.usual))
     keep.add(pick.pick_key)
     existing = {(f.kind, f.pick_key): f for f in waiting}
+    reopened = _reopen_failed_chapters(ctx, existing, pick)
     if not _settled(existing, pick.kind, pick.pick_key):
         report.with_new += 1
         after = f"after ch {lookup.newer_than}" if lookup.newer_than is not None else "(no chapter held)"
-        reason = _waits(ctx, cand.mode, None)
+        reason = REASON_EARLIER_FAILED if reopened else _waits(ctx, cand.mode, None)
         said: List[str] = []
         if reason is None:
             reason = _send_chapters(ctx, sid, name, pick, match, picks, pick.payload["manga_title"], source_name,

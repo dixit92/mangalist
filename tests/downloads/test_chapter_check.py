@@ -86,7 +86,7 @@ def test_auto_sends_the_chapters_newer_than_the_newest_held_and_nothing_older(db
     assert {r.wanted_chapters for r in lib.backend.chapter_ledger.all_records()} == {("5",), ("6",)}
     line = [r.getMessage() for r in caplog.records if "Series C:" in r.getMessage()]
     assert line == ["Chapter check: Series C: ch. 5-6 from MangaDex (EN) (Alpha Scans) new after ch 4: "
-                    "Sent ch 5-6 to Suwayomi"]
+                    "Sent ch 5-6 to the extension host"]
     again = check(db, lib)                                               # sent before: never again
     assert enqueued(lib) == [[103, 104]] and again.with_new == 0 and again.sent == 0
 
@@ -102,7 +102,7 @@ def test_notify_leaves_a_finding_waiting_in_found(db, lib, caplog):
     assert f.payload["newer"] is True and f.payload["newer_than"] == "4" and f.payload["chapter_ids"] == [103, 104]
     assert "new after ch 4: waits (the series is on Notify)" in caplog.text
     # the owner's Send sends it (no wanted-list gap names these chapters, and still it is not "filled")
-    assert send_finding(db, f.id, backend=lib.backend, wanted=[]) == "Sent ch 5-6 to Suwayomi."
+    assert send_finding(db, f.id, backend=lib.backend, wanted=[]) == "Sent ch 5-6 to the extension host."
     assert enqueued(lib) == [[103, 104]]
 
 
@@ -274,14 +274,14 @@ def test_suwayomi_down_ends_the_run_as_an_error(db, lib):
     saved(lib)
     lib.suwayomi.unreachable = True
     report = check(db, lib)
-    assert report.errors == 1 and report.summary.startswith("nothing checked: Suwayomi did not answer")
+    assert report.errors == 1 and report.summary.startswith("nothing checked: The extension host did not answer")
 
 
-def test_suwayomi_not_set_up_checks_nothing(db, lib):
+def test_suwayomi_not_set_up_checks_nothing(db, lib, monkeypatch):
     saved(lib)
-    lib.backend.suwayomi.forget_connection()
+    monkeypatch.setattr(lib.backend.suwayomi, "connection", lambda: None)
     report = check(db, lib)
-    assert report.errors == 0 and report.summary == "nothing checked: Suwayomi is not set up"
+    assert report.errors == 0 and report.summary == "nothing checked: The extension host is not set up"
 
 
 def test_a_check_does_not_take_the_nyaa_lock_and_waits_for_a_running_find_pass(db, lib):

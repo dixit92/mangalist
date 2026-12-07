@@ -175,24 +175,57 @@ def best_uncertain(candidates: Sequence[NyaaCandidate], skip_hashes: Iterable[st
                  and c.info_hash.lower() not in skip), None)
 
 
-def _uncertain_volume_release(ctx, candidates: Sequence[NyaaCandidate], skip: Set[str],
-                              fills: Sequence[str]) -> Optional[NyaaCandidate]:
-    """:func:`best_uncertain`, passing over a release of bare numbers ("001-051") whose files are all chapters - a
-    chapter pack, not volumes (owner, 2026-10-13). A few tries at most (each reads a .torrent)."""
+def _inspect_uncertain(ctx, candidates: Sequence[NyaaCandidate], skip: Set[str],
+                       fills: Sequence[str]) -> Tuple[Optional[NyaaCandidate], Optional[Any], Set[str]]:
+    """Inspect up to 3 uncertain candidates (titleless volume packs or bare-number releases) via their ``.torrent``
+    file lists to resolve which missing volumes they hold or reject non-matching / non-comic / chapter-only releases.
+    Returns ``(candidate, selection_or_None, rejected_hashes)``:
+    - ``selection`` is a readable :class:`PackSelection` whose files explicitly name volumes covering part of *fills*
+      (ready to send or offer without ``REASON_UNCERTAIN``);
+    - ``selection`` is ``None`` when *candidate*'s file list could not be read or its files name no volumes (caller
+      falls back to offering with ``REASON_UNCERTAIN``);
+    - ``candidate`` is ``None`` when no viable uncertain release remains."""
     passed = set(skip)
+    rejected: Set[str] = set()
     for _ in range(3):
         unsure = best_uncertain(candidates, passed)
-        if unsure is None or not unsure.numbers_only or not _partial_on(ctx):
-            return unsure
+        if unsure is None:
+            return None, None, rejected
+        h = unsure.info_hash.lower()
+        url = getattr(unsure, "torrent_url", "") or ""
+        if not url.lower().startswith(("http://", "https://")):
+            return unsure, None, rejected
         try:
             selection = ctx.backend.inspect_pack(unsure, list(fills))
         except Exception:  # noqa: BLE001 - not readable now: offered as uncertain, as before
-            return unsure
-        if not (getattr(selection, "chapters_only", False) or getattr(selection, "not_comic", False)):
-            return unsure
-        _log.info("Find pass %d: %s: %s - not offered", ctx.run_id, unsure.title, selection.problem)
-        passed.add(unsure.info_hash.lower())
-    return None
+            return unsure, None, rejected
+        if getattr(selection, "refused", False) or getattr(selection, "chapters_only", False) \
+                or getattr(selection, "not_comic", False):
+            _log.info("Find pass %d: %s: %s - not offered", ctx.run_id, unsure.title, selection.problem)
+            passed.add(h)
+            rejected.add(h)
+            continue
+        if not getattr(selection, "readable", False):
+            return unsure, None, rejected
+        if not any(f.volumes for f in selection.files):
+            return unsure, None, rejected
+        absent = {_key(v) for v in selection.not_found}
+        held = tuple(v for v in fills if _key(v) not in absent)
+        if not held:
+            _log.info("Find pass %d: %s: its files hold none of %s - not offered", ctx.run_id, unsure.title,
+                      _text(fills, volumes=True))
+            passed.add(h)
+            rejected.add(h)
+            continue
+        return unsure, selection, rejected
+    return None, None, rejected
+
+
+def _uncertain_volume_release(ctx, candidates: Sequence[NyaaCandidate], skip: Set[str],
+                              fills: Sequence[str]) -> Optional[NyaaCandidate]:
+    """Backwards-compatible wrapper around :func:`_inspect_uncertain` returning only the chosen candidate."""
+    unsure, _sel, _rej = _inspect_uncertain(ctx, candidates, skip, fills)
+    return unsure
 
 
 def retire_filled(db, wanted: "Wanted" = None) -> int:
@@ -478,6 +511,57 @@ def _mark_sent(ctx: _Context, sid: int, pick: _Pick, record_id: Optional[int]) -
     ctx.report.sent += 1
 
 
+REASON_EARLIER_FAILED = "an earlier automatic download failed (Send to retry, or Skip)"
+_REJECTED = object()
+
+
+def _mark_rejected(ctx: _Context, sid: int, pick: _Pick, reason: str) -> None:
+    """Record a qBittorrent-rejected release as SKIPPED so future passes skip it instead of retrying every pass."""
+    found, _fresh = ctx.store.offer(NewFinding(series_id=sid, kind=pick.kind, pick_key=pick.pick_key,
+                                               title=pick.title, fills=pick.fills, size_bytes=pick.size,
+                                               reason=reason, payload=pick.payload), run_id=ctx.run_id)
+    try:
+        ctx.store.set_status(found.id, SKIPPED, expect=(WAITING,))
+    except FindingConflict:
+        pass
+
+
+def _reopen_failed_chapters(ctx: _Context, existing: Dict[Tuple[str, str], Any], pick: _Pick) -> bool:
+    """When a SENT chapter finding's download(s) all failed (none active or filed), reopen it (SENT -> GONE) so the
+    caller can offer it for retry instead of staying silent until the source's chapter list changes."""
+    f = existing.get((pick.kind, pick.pick_key))
+    if f is None or f.status != SENT:
+        return False
+    ledger = getattr(ctx.backend, "chapter_ledger", None)
+    if ledger is None:
+        return False
+    ids = [str(i) for i in (f.payload or {}).get("chapter_ids") or () if isinstance(i, int) and not isinstance(i, bool)]
+    recs = []
+    if f.record_id is not None:
+        r = ledger.get(f.record_id)
+        if r is not None:
+            recs.append(r)
+    if ids:
+        id_set = set(ids)
+        for r in ledger.all_records():
+            if r.series_id == f.series_id and r.info_hash in id_set and all(x.id != r.id for x in recs):
+                recs.append(r)
+    if not recs:
+        return False
+    alive = {DownloadStatus.QUEUED, DownloadStatus.SENT, DownloadStatus.DOWNLOADED,
+             DownloadStatus.FILED, DownloadStatus.REMOVED}
+    if any(r.status in alive for r in recs):
+        return False
+    if not any(r.status == DownloadStatus.FAILED for r in recs):
+        return False
+    try:
+        ctx.store.set_status(f.id, GONE, expect=(SENT,))
+    except FindingConflict:
+        return False
+    existing.pop((pick.kind, pick.pick_key), None)
+    return True
+
+
 def _settled(existing: Dict[Tuple[str, str], Any], kind: str, pick_key: str) -> bool:
     """The owner skipped this pick, or it was sent before: it is never offered or sent again."""
     f = existing.get((kind, pick_key))
@@ -528,13 +612,40 @@ def _volumes(ctx: _Context, sid: int, name: str, mode: str, entries: list) -> bo
         pick = _volume_pick(ctx, candidate, fills, volume_keys)
         if pick is None:
             continue                    # its file list holds none of them after all: they stay to be filled
+        if _send_or_offer_volumes(ctx, sid, name, mode, pick):
+            continue                    # rejected by qBittorrent: skipped for future passes, volumes stay for next pick
         remaining -= {_key(v) for v in pick.fills}
         keep.add(pick.pick_key)
-        _send_or_offer_volumes(ctx, sid, name, mode, pick)
     if remaining:
-        unsure = _uncertain_volume_release(ctx, candidates, skip, [v for v in wanted if _key(v) in remaining])
-        if unsure is not None:
-            fills = tuple(v for v in wanted if _key(v) in remaining)
+        tried_uncertain = set(skip)
+        while remaining:
+            missing_left = [v for v in wanted if _key(v) in remaining]
+            unsure, selection, rejected_hashes = _inspect_uncertain(ctx, candidates, tried_uncertain, missing_left)
+            tried_uncertain |= rejected_hashes
+            if unsure is None:
+                break
+            tried_uncertain.add(unsure.info_hash.lower())
+            if selection is not None:
+                absent = {_key(v) for v in selection.not_found}
+                held = tuple(v for v in missing_left if _key(v) not in absent)
+                partial_on = _partial_on(ctx)
+                only_missing = bool(selection.narrows and partial_on)
+                blocker = None
+                if selection.narrows and not partial_on:
+                    blocker = REASON_PARTIAL_OFF
+                elif selection.whole_reason or selection.unknown_kept:
+                    blocker = REASON_PACK_WHOLE
+                size = (selection.kept_bytes if only_missing else selection.total_bytes) or unsure.size_bytes or None
+                pick = _Pick(_kind(held, volume_keys), f"nyaa:{unsure.info_hash.lower()}", unsure.title, held,
+                             size, {"type": PAYLOAD_NYAA, "candidate": candidate_payload(unsure),
+                                    "wanted": list(held), "only_missing": only_missing},
+                             blocker=blocker)
+                if _send_or_offer_volumes(ctx, sid, name, mode, pick):
+                    continue
+                remaining -= {_key(v) for v in pick.fills}
+                keep.add(pick.pick_key)
+                continue
+            fills = tuple(missing_left)
             pick = _Pick(_kind(fills, volume_keys), f"nyaa:{unsure.info_hash.lower()}", unsure.title, fills,
                          unsure.size_bytes or None, {"type": PAYLOAD_NYAA, "candidate": candidate_payload(unsure),
                                                      "wanted": list(fills), "only_missing": _partial_on(ctx)},
@@ -542,6 +653,7 @@ def _volumes(ctx: _Context, sid: int, name: str, mode: str, entries: list) -> bo
             keep.add(pick.pick_key)
             _offer(ctx, sid, pick, REASON_UNCERTAIN)
             _line(ctx, name, f"{unsure.title} may hold {_text(fills, volumes=True)}: waits ({REASON_UNCERTAIN})")
+            break
     for kind in (KIND_VOLUMES, KIND_UPGRADES):
         ctx.store.retire(sid, kind, keep)
     return True
@@ -602,22 +714,27 @@ def _volume_pick(ctx: _Context, candidate: NyaaCandidate, fills: Tuple[str, ...]
                  size, payload, blocker)
 
 
-def _send_or_offer_volumes(ctx: _Context, sid: int, name: str, mode: str, pick: _Pick) -> None:
+def _send_or_offer_volumes(ctx: _Context, sid: int, name: str, mode: str, pick: _Pick) -> bool:
+    """Send or offer a volume pick. Returns True when qBittorrent rejected the release (caller falls through)."""
     existing = {(f.kind, f.pick_key): f for f in ctx.store.list(None, sid)}
     if _settled(existing, pick.kind, pick.pick_key):
-        return
+        return False
     what = _text(pick.fills, volumes=True)
     reason = _waits(ctx, mode, pick.blocker)
     if reason is None:
         reason = _send_volumes(ctx, sid, name, pick)
+        if reason is _REJECTED:
+            return True
         if reason is None:
-            return
+            return False
     _offer(ctx, sid, pick, reason)
     _line(ctx, name, f"{pick.title} ({what}) waits: {reason}")
+    return False
 
 
-def _send_volumes(ctx: _Context, sid: int, name: str, pick: _Pick) -> Optional[str]:
-    """Send an Auto pick through the budget. Returns None when it went out (sent or queued), else why it waits."""
+def _send_volumes(ctx: _Context, sid: int, name: str, pick: _Pick) -> Any:
+    """Send an Auto pick through the budget. Returns None when it went out (sent or queued), ``_REJECTED`` when
+    qBittorrent rejected the release, else why it waits."""
     from ..gui.downloads_backend import BackendError
     from ..services.qbittorrent.client import TorrentRejected
     from .service import PackSetupError, SendRefused
@@ -639,8 +756,9 @@ def _send_volumes(ctx: _Context, sid: int, name: str, pick: _Pick) -> Optional[s
                                      only_missing=bool(pick.payload.get("only_missing")),
                                      size_bytes=pick.size if pick.payload.get("only_missing") else None)
     except TorrentRejected as exc:
+        _mark_rejected(ctx, sid, pick, f"gone (qBittorrent: {exc})")
         _line(ctx, name, f"{pick.title} is gone (qBittorrent: {exc}); not offered")
-        return None
+        return _REJECTED
     except SendRefused as exc:          # the budget's "bigger than the cap", a torrent already tracked, ...
         return str(exc)
     except (BackendError, PackSetupError) as exc:
@@ -808,8 +926,9 @@ def _chapters(ctx: _Context, sid: int, name: str, mode: str, entries: list) -> b
     manga_title = fetched.manga.title or match.manga.title
     pick = chapter_pick(match, picks, choice.group, source_name, manga_title, **usual_payload(choice.usual))
     keep.add(pick.pick_key)
+    reopened = _reopen_failed_chapters(ctx, existing, pick)
     if not _settled(existing, pick.kind, pick.pick_key):
-        reason = _waits(ctx, mode, None)
+        reason = REASON_EARLIER_FAILED if reopened else _waits(ctx, mode, None)
         if reason is None:
             reason = _send_chapters(ctx, sid, name, pick, match, picks, manga_title, source_name, usual=choice.usual)
         if reason is not None:

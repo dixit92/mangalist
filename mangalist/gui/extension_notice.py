@@ -22,6 +22,7 @@ SECTION_EXTENSIONS = "extensions"
 
 class ExtensionUpdatesBar(QFrame):
     open_requested = Signal()
+    update_all_requested = Signal()
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -32,14 +33,42 @@ class ExtensionUpdatesBar(QFrame):
         lay.setContentsMargins(20, 8, 20, 8)
         lay.setSpacing(10)
         self.text_label = label("", wrap=True)
+        self.update_all_button = button("Update all", tip="Update all extensions with available updates")
+        self.update_all_button.setAccessibleName("Update all")
+        self.update_all_button.clicked.connect(self.update_all_requested)
+        self.update_all_button.setVisible(False)
         self.open_button = button("Open Extensions", tip="Settings > Connected services > Built-in extensions > "
                                                          "Extensions: update them there (Update / Update all)")
         self.open_button.setAccessibleName("Open Extensions")
         self.open_button.clicked.connect(self.open_requested)
         lay.addWidget(self.text_label, 1)
+        lay.addWidget(self.update_all_button)
         lay.addWidget(self.open_button)
         self.check = None
+        self._updating = False
         self.setVisible(False)
+
+    def _style_primary(self, btn, primary: bool) -> None:
+        btn.setProperty("primary", primary)
+        btn.style().unpolish(btn)
+        btn.style().polish(btn)
+
+    def set_updating(self, busy: bool, text: str = "") -> None:
+        self._updating = bool(busy)
+        self.update_all_button.setEnabled(not self._updating)
+        if text:
+            self.text_label.setText(text)
+            set_tone(self.text_label, "")
+            self.setVisible(True)
+
+    def show_result(self, text: str, tone: str, *, has_pending: bool = False) -> None:
+        self.text_label.setText(text)
+        set_tone(self.text_label, tone)
+        self.update_all_button.setVisible(has_pending)
+        self.update_all_button.setEnabled(not self._updating and has_pending)
+        self._style_primary(self.update_all_button, has_pending)
+        self._style_primary(self.open_button, tone == "bad" and not has_pending)
+        self.setVisible(bool(text))
 
     def set_check(self, check) -> None:
         """Show the last check's result (:class:`~mangalist.downloads.extension_updates.UpdateCheck`, or None)."""
@@ -51,9 +80,11 @@ class ExtensionUpdatesBar(QFrame):
         elif text and check is not None and check.updated:
             text += ": " + ", ".join(f"{u.name} {u.new_version}" for u in check.updated[:4])
         self.text_label.setText(text)
+        has_pending = check is not None and bool(check.pending)
         warn = check is not None and bool(check.pending or check.errors)
         set_tone(self.text_label, "warn" if warn else "")
-        self.open_button.setProperty("primary", warn)
-        self.open_button.style().unpolish(self.open_button)
-        self.open_button.style().polish(self.open_button)
+        self.update_all_button.setVisible(has_pending)
+        self.update_all_button.setEnabled(not self._updating and has_pending)
+        self._style_primary(self.update_all_button, has_pending)
+        self._style_primary(self.open_button, warn and not has_pending)
         self.setVisible(bool(text))

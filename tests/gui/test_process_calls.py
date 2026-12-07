@@ -28,9 +28,9 @@ def test_a_subprocess_result_arrives_on_the_ui_thread(qapp, monkeypatch):
         call = start_process_call(process_pool.count_by_folder, ([],), dropped.append, dropped.append,
                                   lambda: finished.append(2))
         call.abandon()
-        wait_until(qapp, lambda: 2 in finished or call._future.cancelled(), 120)
+        wait_until(qapp, lambda: call._future.done(), 120)
         qapp.processEvents()
-        assert dropped == []
+        assert dropped == [] and 2 not in finished
     finally:
         process_pool.shutdown()
 

@@ -294,7 +294,7 @@ class DownloadLedger:
         return self.get(record_id)  # type: ignore[return-value]
 
     def create_chapters(self, series_id: int, chapters: Sequence[SuwayomiChapter], *, source: SuwayomiSource,
-                        manga: SuwayomiManga, target_dir: str, batch: str, backend: str = CHAPTER_BACKEND_SUWAYOMI,
+                        manga: SuwayomiManga, target_dir: str, batch: str, backend: str = CHAPTER_BACKEND_EXTENSIONS,
                         extra: Optional[Dict[str, Any]] = None,
                         extra_for: Optional[Dict[int, Dict[str, Any]]] = None,
                         replacing: Sequence[str] = ()) -> Tuple[List[DownloadRecord], List[str]]:
@@ -319,9 +319,28 @@ class DownloadLedger:
         now = utcnow()
         made: List[int] = []
         skipped: List[str] = []
+        # Pre-stat filed chapter paths on the share BEFORE opening the SQLite write lock (BEGIN IMMEDIATE).
+        prechecked: Dict[str, bool] = {}
+        with self.connect() as rcon:
+            srow = rcon.execute("SELECT r.path AS root, s.rel_path AS rel FROM series s JOIN roots r ON r.id = s.root_id"
+                                " WHERE s.id = ?", (int(series_id),)).fetchone()
+            sdir = os.path.join(srow["root"], *srow["rel"].split("/")) if srow is not None and srow["rel"] else None
+            if sdir is not None:
+                filed_rows = rcon.execute(
+                    "SELECT filed_files FROM ledger WHERE tool = ? AND series_id = ? AND status IN (?, ?)",
+                    (TOOL_SUWAYOMI, int(series_id), DownloadStatus.FILED, DownloadStatus.REMOVED),
+                ).fetchall()
+            else:
+                filed_rows = ()
+        if sdir is not None:
+            for r in filed_rows:
+                for f in _loads(r["filed_files"], []):
+                    p = os.path.join(sdir, *str(f).replace("\\", "/").split("/"))
+                    if p not in prechecked:
+                        prechecked[p] = os.path.isfile(p)
         with self.connect(durable=True) as con:
             con.execute("BEGIN IMMEDIATE")          # the in-hand check and the inserts as one step
-            held, ref_holders = self._chapter_in_hand_details(con, series_id, backend)
+            held, ref_holders = self._chapter_in_hand_details(con, series_id, backend, prechecked=prechecked)
             elsewhere = self._chapters_elsewhere(con, series_id, backend)
             waived = {exact_number(n) for n in replacing} - {None}
             if waived:
@@ -411,7 +430,8 @@ class DownloadLedger:
         return numbers, set(ref_holders)
 
     @staticmethod
-    def _chapter_in_hand_details(con, series_id: int, backend: str) -> Tuple[Set[str], Dict[str, List[Tuple[int, str, Tuple[str, ...]]]]]:
+    def _chapter_in_hand_details(con, series_id: int, backend: str, *,
+                                 prechecked: Optional[Dict[str, bool]] = None) -> Tuple[Set[str], Dict[str, List[Tuple[int, str, Tuple[str, ...]]]]]:
         filed = (DownloadStatus.FILED, DownloadStatus.REMOVED)
         keep = (*TRACKED, DownloadStatus.REMOVED)
         row = con.execute("SELECT r.path AS root, s.rel_path AS rel FROM series s JOIN roots r ON r.id = s.root_id"
@@ -421,7 +441,14 @@ class DownloadLedger:
         def still_there(files) -> bool:
             if series_dir is None:
                 return True                         # cannot look: counted, as before
-            return any(os.path.isfile(os.path.join(series_dir, *str(f).replace("\\", "/").split("/"))) for f in files)
+            for f in files:
+                p = os.path.join(series_dir, *str(f).replace("\\", "/").split("/"))
+                if prechecked is not None and p in prechecked:
+                    if prechecked[p]:
+                        return True
+                elif os.path.isfile(p):
+                    return True
+            return False
 
         numbers: Set[str] = set()
         ref_holders: Dict[str, List[Tuple[int, str, Tuple[str, ...]]]] = {}
@@ -894,22 +921,12 @@ class SuwayomiSettings:
     # --- the backend ---------------------------------------------------------------------------------------------
 
     def backend(self) -> str:
-        """The chosen program. Nothing chosen yet: the built-in extensions (the default since 2026.11.2; owner,
-        2026-11-10) - unless a Suwayomi connection is stored, which is a set-up from when Suwayomi was the default
-        and stays on Suwayomi until the owner switches."""
-        value = self.store.get_setting(SETTING_CHAPTER_BACKEND, None)
-        if value in CHAPTER_BACKENDS:
-            return value
-        return CHAPTER_BACKEND_SUWAYOMI if self.suwayomi_connection() is not None else CHAPTER_BACKEND_EXTENSIONS
-
-    def set_backend(self, backend: str) -> None:
-        if backend not in CHAPTER_BACKENDS:
-            raise ValueError(f"unknown chapter backend {backend!r}")
-        self.store.set_setting(SETTING_CHAPTER_BACKEND, backend)
+        """Always Built-in extensions (external Suwayomi is retired; any legacy setting is ignored)."""
+        return CHAPTER_BACKEND_EXTENSIONS
 
     @property
     def builtin(self) -> bool:
-        return self.backend() == CHAPTER_BACKEND_EXTENSIONS
+        return True
 
     def extension_host(self) -> ExtensionHostConfig:
         data = self.store.get_setting(SETTING_EXTENSION_HOST, None)
@@ -960,42 +977,18 @@ class SuwayomiSettings:
             if path and path != config.downloads_path:
                 self._save_extension_host(replace(config, downloads_path=path))
 
-    def connection(self) -> Optional[SuwayomiConnection]:
-        """The stored connection (with its password, for the client only), or None when none is set up. With the
-        built-in extensions backend: the extension host's (always set up: its default address)."""
-        if self.builtin:
-            host = self.extension_host()
-            return SuwayomiConnection(base_url=host.url, download_dir=host.files_from,
-                                      backend=CHAPTER_BACKEND_EXTENSIONS)
-        return self.suwayomi_connection()
+    def connection(self) -> SuwayomiConnection:
+        """The built-in extension host's connection (always set up: its default address)."""
+        host = self.extension_host()
+        return SuwayomiConnection(base_url=host.url, download_dir=host.files_from,
+                                  backend=CHAPTER_BACKEND_EXTENSIONS)
 
     def connection_for(self, backend: str) -> Optional[SuwayomiConnection]:
-        """The connection of *backend* whichever is chosen: a record or a choice of the other program is finished with
-        its own program (transition audit B2 / C2)."""
-        if backend == CHAPTER_BACKEND_EXTENSIONS:
-            host = self.extension_host()
-            return SuwayomiConnection(base_url=host.url, download_dir=host.files_from,
-                                      backend=CHAPTER_BACKEND_EXTENSIONS)
-        return self.suwayomi_connection()
-
-    def suwayomi_connection(self) -> Optional[SuwayomiConnection]:
-        """Suwayomi's own stored connection, whichever backend is chosen."""
-        data = _loads(self.store.get_meta(META_SUWAYOMI_CONNECTION), {})
-        url = str(data.get("base_url") or "").strip()
-        if not url:
-            return None
-        return SuwayomiConnection(base_url=url, username=str(data.get("username") or ""),
-                                  password=str(data.get("password") or ""),
-                                  download_dir=str(data.get("download_dir") or "").strip())
-
-    def save_connection(self, conn: SuwayomiConnection) -> None:
-        self.store.set_meta(META_SUWAYOMI_CONNECTION, json.dumps(
-            {"base_url": (conn.base_url or "").strip(), "username": conn.username or "",
-             "password": conn.password or "", "download_dir": (conn.download_dir or "").strip(),
-             "updated_at": utcnow()}, ensure_ascii=False))
-
-    def forget_connection(self) -> None:
-        self.store.set_meta(META_SUWAYOMI_CONNECTION, None)
+        """The connection of *backend*: returns the extension host connection for Built-in extensions, None for retired
+        external Suwayomi."""
+        if backend in (CHAPTER_BACKEND_EXTENSIONS, "", None):
+            return self.connection()
+        return None
 
     # --- sources ---------------------------------------------------------------------------------------------
 
@@ -1022,28 +1015,19 @@ class SuwayomiSettings:
     # --- per series ------------------------------------------------------------------------------------------
 
     def _series_key(self, series_id: int, backend: Optional[str] = None) -> str:
-        builtin = self.builtin if backend is None else backend == CHAPTER_BACKEND_EXTENSIONS
-        return f"{META_EXTENSIONS_SERIES if builtin else META_SUWAYOMI_SERIES}{int(series_id)}"
+        return f"{META_EXTENSIONS_SERIES}{int(series_id)}"
 
     def series_choice(self, series_id: int, backend: Optional[str] = None) -> Dict[str, Any]:
         """``{"source_id", "manga_id", "manga_title", "manga_url", "how", "group"}`` as far as known ({} when nothing
         is stored). ``how``: ``mangadex-id`` (found by the MangaDex id MangaPixer links) or ``confirmed`` (a title match
-        the owner confirmed). *backend*: whose (None: the chosen backend's; see the class docstring)."""
-        builtin = self.builtin if backend is None else backend == CHAPTER_BACKEND_EXTENSIONS
-        data = _loads(self.store.get_meta(self._series_key(series_id, backend)), {})
-        if builtin and "group" not in data and "group_cleared" not in data:
+        the owner confirmed). Reads legacy ``suwayomi.series.<id>`` scanlation group if none is stored yet."""
+        data = _loads(self.store.get_meta(self._series_key(series_id)), {})
+        if "group" not in data and "group_cleared" not in data:
             group = _loads(self.store.get_meta(f"{META_SUWAYOMI_SERIES}{int(series_id)}"), {}).get("group")
             if group:
                 data["group"] = group
         data.pop("group_cleared", None)
         return data
-
-    # --- the carry-over from Suwayomi to the built-in extensions (mangalist.services.extensions.carry_over) -------
-
-    def suwayomi_series_choices(self) -> Dict[int, Dict[str, Any]]:
-        """Every series' stored Suwayomi choice (``suwayomi.series.<id>``), whichever backend is chosen: series id ->
-        the stored dict (forgotten / empty ones left out)."""
-        return self._choices(META_SUWAYOMI_SERIES)
 
     def extensions_series_choices(self) -> Dict[int, Dict[str, Any]]:
         """Every series' stored choice on the extension host (``extensions.series.<id>``), as stored."""
@@ -1061,52 +1045,25 @@ class SuwayomiSettings:
                 out[int(tail)] = data
         return out
 
-    def carry_series_choice(self, series_id: int, choice: Dict[str, Any]) -> bool:
-        """Write *choice* as the series' choice on the extension host - only when it has no manga there yet (never
-        overwrites: keys already stored, e.g. a scanlation group picked on the host, are kept). One statement, so a
-        choice made at the same moment elsewhere wins. True when written."""
-        key = f"{META_EXTENSIONS_SERIES}{int(series_id)}"
-        value = json.dumps(dict(choice), ensure_ascii=False)
-        with self.store.connect() as con:
-            cur = con.execute(
-                "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = "
-                "CASE WHEN meta.value IS NULL OR NOT json_valid(meta.value) THEN excluded.value "
-                "WHEN json_type(meta.value) = 'object' THEN json_patch(excluded.value, meta.value) "
-                "ELSE excluded.value END "
-                "WHERE CASE WHEN meta.value IS NULL OR NOT json_valid(meta.value) THEN 1 "
-                "WHEN json_type(meta.value) != 'object' THEN 1 "
-                "ELSE json_extract(meta.value, '$.manga_id') IS NULL END", (key, value))
-            return cur.rowcount > 0
-
     def set_series_choice(self, series_id: int, *, backend: Optional[str] = None, **changes: Any) -> Dict[str, Any]:
-        """Merge *changes* into the series' choices (a value of None forgets that key); the stored result. *backend*:
-        whose choice - the program that answered the lookup (``chapter_backend.backend_of(client)``), so a switch made
-        while a pass or a dialog held the old program's client never files its manga id under the new program's key
-        (transition audit B5); None: the chosen backend's. A choice on the extension host is stamped with the host's
-        database id MangaList knows (``host_instance``, transition audit B4)."""
-        builtin = self.builtin if backend is None else backend == CHAPTER_BACKEND_EXTENSIONS
-        key = self._series_key(series_id, backend)
+        """Merge *changes* into the series' choices on the extension host (a value of None forgets that key); returns
+        the stored result. Stamped with the host's database id MangaList knows (``host_instance``)."""
+        key = self._series_key(series_id)
         data = _loads(self.store.get_meta(key), {})
         for name, value in changes.items():
             if value is None:
                 data.pop(name, None)
-                if name == "group" and builtin:
-                    data["group_cleared"] = True        # the owner cleared it here: Suwayomi's no longer carries over
+                if name == "group":
+                    data["group_cleared"] = True
             else:
                 data[name] = value
                 if name == "group":
                     data.pop("group_cleared", None)
         if "manga_id" in changes:
-            # chosen here now: no longer the other program's choice carried over / back (the carry-back - audit B8 -
-            # takes only what was decided in the program it carries from)
-            for mark in ("carried_from", "carried_back"):
-                if mark not in changes:
-                    data.pop(mark, None)
-        if builtin and "manga_id" in changes:
             instance = self.store.get_meta(META_HOST_INSTANCE)
             if changes["manga_id"] is not None and instance:
                 data["host_instance"] = instance
             elif changes["manga_id"] is None:
                 data.pop("host_instance", None)
         self.store.set_meta(key, json.dumps(data, ensure_ascii=False) if data else None)
-        return self.series_choice(series_id, CHAPTER_BACKEND_EXTENSIONS if builtin else CHAPTER_BACKEND_SUWAYOMI)
+        return self.series_choice(series_id)

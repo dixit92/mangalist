@@ -90,7 +90,7 @@ def test_the_groups_counts_notes_and_rows(qapp):
         assert tab.group_chips[group].isChecked() and tab.count_label.text() == "5 series"
     assert seen[GROUP_VOLUMES] == (["MISSING VOLUMES · 3"], ["Frieren", "Oshi no Ko", "Vinland Saga"], "nyaa")
     assert seen[GROUP_UPGRADES] == (["UPGRADES · 1"], ["Spy x Family"], "nyaa")
-    assert seen[GROUP_CHAPTERS] == (["MISSING CHAPTERS · 1"], ["Example Webcomic"], "needs Suwayomi")
+    assert seen[GROUP_CHAPTERS] == (["MISSING CHAPTERS · 1"], ["Example Webcomic"], "needs extension host")
     tab.show_group(GROUP_VOLUMES)
     frieren = tab._items["/lib/Frieren"]
     assert frieren.data(0, dt.ROLE_SUB) == "Vol. 12-13" and frieren.checkState(0) == Qt.CheckState.Unchecked
@@ -188,7 +188,7 @@ def test_a_series_that_cannot_be_searched_says_why_and_asks_nothing(qapp):
     tab, backend = make(qapp)
     tab.focus("/lib/Example Webcomic")
     assert tab.releases.title_label.text() == "Example Webcomic"
-    assert "Suwayomi" in tab.releases.message_text.text() and tab.releases.subtitle_label.text() == "Wanted: Ch. 41-44"
+    assert "extension host" in tab.releases.message_text.text() and tab.releases.subtitle_label.text() == "Wanted: Ch. 41-44"
     assert tab.releases.message_action.text() == "Open Settings" and not tab.releases.btn_send.isEnabled()
     sections = []
     tab.settings_requested.connect(sections.append)
@@ -247,9 +247,10 @@ def test_bulk_never_sends_anything(qapp):
     tab.find_selected()
     settle(qapp, tab)
     assert backend.sent == [] and not hasattr(tab, "send_all")
-    # the Found view's Send all (automatic downloads) is the owner's own action, asked first - not the bulk search's
+    # the Found view's Send all (automatic downloads) and the extension notice's Update all are not bulk sending
     assert [b.text() for b in tab.findChildren(type(tab.btn_find))
-            if "all" in b.text().lower() and not tab.found.isAncestorOf(b)] == []
+            if "all" in b.text().lower() and not tab.found.isAncestorOf(b)
+            and not tab.extensions_bar.isAncestorOf(b)] == []
 
 
 def test_bulk_skips_what_is_already_searched_and_says_so(qapp):

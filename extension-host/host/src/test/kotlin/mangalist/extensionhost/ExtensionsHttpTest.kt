@@ -157,12 +157,15 @@ class ExtensionsHttpTest {
         files["/v1.jar"] = extensionJar("v1.jar", "1.4.1", JarSource::class.java.name)
         files["/v2.jar"] = extensionJar("v2.jar", "1.4.2", "mangalist.extensionhost.NoSuchSource")
         files["/index.json"] =
-            """{"name": "Test repo", "signingKey": "${TestKey.A.fingerprint}", "extensionList": {"extensions": [${entry(jarPkg, "v2.jar", 2, "1.4.2")}]}}"""
+            """{"name": "Test repo", "signingKey": "${TestKey.A.fingerprint}", "extensionList": {"extensions": [${entry(jarPkg, "v1.jar", 1, "1.4.1")}]}}"""
                 .toByteArray()
-        val (installed, first) = call("POST", "/extensions/install", """{"pkg": "$jarPkg", "apkUrl": "$repoBase/v1.jar"}""")
+        val (installed, first) = call("POST", "/extensions/install", """{"pkg": "$jarPkg"}""")
         assertEquals(200, installed, first.toString())
         val manifest = dir.resolve("extensions/installed.json").readText()
 
+        files["/index.json"] =
+            """{"name": "Test repo", "signingKey": "${TestKey.A.fingerprint}", "extensionList": {"extensions": [${entry(jarPkg, "v2.jar", 2, "1.4.2")}]}}"""
+                .toByteArray()
         val (status, error) = call("POST", "/extensions/update", """{"pkg": "$jarPkg"}""")
         assertEquals(502, status, error.toString())
         assertTrue("NoSuchSource" in error.jsonObject["error"]!!.jsonPrimitive.content, error.toString())
@@ -180,10 +183,14 @@ class ExtensionsHttpTest {
     @Test
     fun `a bad call is answered 400, not as a failed extension`() {
         assertEquals(400, call("POST", "/extensions/install", "{not json").first)
+        assertEquals(400, call("POST", "/extensions/install", """{"apkUrl": "$repoBase/plain.jar"}""").first)
         assertEquals(400, call("POST", "/extensions/uninstall", """{"name": "no pkg"}""").first)
         assertEquals(400, call("POST", "/sources/${source.id}/manga", """["a list"]""").first)
         files["/plain.jar"] = extensionJar("plain.jar", "1.4.1", JarSource::class.java.name, feature = "something.else")
-        val (status, error) = call("POST", "/extensions/install", """{"apkUrl": "$repoBase/plain.jar"}""")
+        files["/index.json"] =
+            """{"name": "Test repo", "signingKey": "${TestKey.A.fingerprint}", "extensionList": {"extensions": [${entry(jarPkg, "plain.jar", 1, "1.4.1")}]}}"""
+                .toByteArray()
+        val (status, error) = call("POST", "/extensions/install", """{"pkg": "$jarPkg"}""")
         assertEquals(400, status, error.toString())
         assertTrue("is not a Tachiyomi / Mihon extension" in error.jsonObject["error"]!!.jsonPrimitive.content, error.toString())
         assertEquals(emptyList(), registry.installed.keys.toList())
@@ -205,6 +212,25 @@ class ExtensionsHttpTest {
         assertEquals(403, raw(listOf("GET /extensions HTTP/1.1", "Host: 127.0.0.1.example.com")))
         for (name in listOf("127.0.0.1", "localhost:${server.port}", "LOCALHOST", "[::1]:${server.port}")) {
             assertEquals(200, raw(listOf("GET /extensions HTTP/1.1", "Host: $name")), name)
+        }
+    }
+
+    @Test
+    fun `a non-loopback bind accepts another valid Host header while still refusing Origin`() {
+        val lan = ApiServer("0.0.0.0", 0, registry, Repo(OkHttpClient()), null, repoUrl)
+        lan.start()
+        try {
+            fun rawLan(head: List<String>): Int =
+                Socket("127.0.0.1", lan.port).use { socket ->
+                    socket.getOutputStream().write(((head + "Connection: close").joinToString("\r\n") + "\r\n\r\n").toByteArray())
+                    socket.getOutputStream().flush()
+                    socket.getInputStream().bufferedReader().readLine().split(' ')[1].toInt()
+                }
+            assertEquals(200, rawLan(listOf("GET /extensions HTTP/1.1", "Host: extension-host:${lan.port}")))
+            assertEquals(200, rawLan(listOf("GET /extensions HTTP/1.1", "Host: 192.168.2.50:${lan.port}")))
+            assertEquals(403, rawLan(listOf("GET /extensions HTTP/1.1", "Host: extension-host:${lan.port}", "Origin: https://example.com")))
+        } finally {
+            lan.stop()
         }
     }
 

@@ -619,3 +619,50 @@ def test_the_library_scope_limits_the_duplicate_files(views, lib, db, tmp_path):
     view.refresh()
     wait_until(views.qapp, lambda: not view._scanning)
     assert len(view.file_groups) == 2
+
+
+def test_preferred_group_keep_default_and_tag_in_duplicates_view(views, lib, db):
+    older_pref = lib.add(S, "Series c001 [Alpha].cbz", size=10, mtime_ns=T0)
+    newer_other = lib.add(S, "Series c001 [Beta].cbz", size=50, mtime_ns=T0 + 5_000_000_000)
+    lib.scan()
+    sid = lib.series_id(S)
+    db.set_preferred_groups_default(["Beta", "Alpha"])
+    db.set_series_preferred_groups(sid, ["Alpha"])
+
+    view = views.scanned()
+    # Per-series preferred [Alpha] beats global [Beta] and beats newer/largest [Beta]
+    assert view.discarded_paths() == [str(newer_other)]
+    assert str(older_pref) not in view.discarded_paths()
+    assert "preferred group" in texts(view)
+
+
+def test_per_series_duplicate_mode_selector_and_auto_cleanup(views, lib, db):
+    old_a = lib.add("Auto Series", "Auto c001.cbz", size=10, mtime_ns=T0)
+    new_a = lib.add("Auto Series", "Auto c001 [2].cbz", size=20, mtime_ns=T0 + 5_000_000_000)
+    old_c = lib.add("Confirm Series", "Confirm c001.cbz", size=10, mtime_ns=T0)
+    new_c = lib.add("Confirm Series", "Confirm c001 [2].cbz", size=20, mtime_ns=T0 + 5_000_000_000)
+    lib.scan()
+    sid_a = lib.series_id("Auto Series")
+    sid_c = lib.series_id("Confirm Series")
+
+    view = views.scanned()
+    # Default global mode is Confirm
+    assert view.default_mode_combo.currentData() == "confirm"
+    combo_a = view.series_mode_combo(sid_a)
+    combo_c = view.series_mode_combo(sid_c)
+    assert combo_a is not None and combo_c is not None
+    assert combo_a.currentData() is None  # Default (Confirm)
+
+    # Switch Auto Series to Auto via the per-series selector
+    combo_a.setCurrentIndex(combo_a.findData("auto"))
+    assert db.series_duplicate_mode(sid_a) == "auto"
+    assert db.effective_duplicate_mode(sid_c) == "confirm"
+
+    # Run auto-cleanup: deletes old_a directly (no holding folder), leaves Confirm Series untouched
+    deleted_events = []
+    view.files_deleted.connect(deleted_events.append)
+    view.run_auto_cleanup()
+    wait_until(views.qapp, lambda: not view._applying and not view._scanning)
+    assert not old_a.exists() and new_a.exists()
+    assert old_c.exists() and new_c.exists()
+    assert deleted_events == [[str(old_a)]]

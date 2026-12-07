@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QCheckBox, QComboBox, QHeaderView, QLabel, QPushBu
 from mangalist import store  # noqa: E402
 from mangalist.downloads.adapter import Backend  # noqa: E402
 from mangalist.gui.extensions_page import ExtensionsPanel, SourcePreferencesPanel  # noqa: E402
-from mangalist.gui.settings_services import NOT_IN_USE, ServicesPage  # noqa: E402
+from mangalist.gui.settings_services import ServicesPage  # noqa: E402
 from mangalist.store.downloads import ExtensionHostConfig  # noqa: E402
 
 from ..services.extensions.fake_host import MANGADEX_EN, MANGADEX_PKG, WEEB_PKG, FakeHost  # noqa: E402
@@ -54,48 +54,23 @@ def texts(widget) -> str:
     return "\n".join(w.text() for w in widget.findChildren(QLabel))
 
 
-def test_the_chooser_switches_backends_and_the_cards_say_which_is_in_use(qapp, db, backend, host):
+def test_the_built_in_extensions_card_shows_info_and_checks_live(qapp, db, backend, host):
     told = []
     page = page_for(backend, db, told)
-    assert page.chooser.isVisibleTo(page) and page.ext_card.isVisibleTo(page)
-    assert page.backend_combo.currentData() == "extensions"      # a fresh install: the built-in extensions
-    assert [page.backend_combo.itemText(i) for i in range(page.backend_combo.count())] == ["Suwayomi",
-                                                                                          "Built-in extensions"]
-    assert page.suwayomi_card.badge.text() == NOT_IN_USE
-    assert page.choose_backend("suwayomi") and page.backend_combo.currentData() == "suwayomi"
-    assert page.ext_card.badge.text() == NOT_IN_USE and host.url in page.ext_card.detail_label.text()
+    assert page.ext_card.isVisibleTo(page)
+    assert host.url in page.ext_card.detail_label.text()
     page.ext_info.click()
-    assert told and told[0][0] == "Built-in extensions" and "Suwayomi" in told[0][1]
-    changed = []
-    page.downloads_changed.connect(lambda: changed.append(1))
-    assert page.choose_backend("extensions")
-    assert backend.chapter_backend() == "extensions" and changed
-    assert page.suwayomi_card.badge.text() == NOT_IN_USE
-    settle(qapp, page)                                          # choosing it tests the host at once
+    assert told and told[0][0] == "Built-in extensions" and "extension host" in told[0][1]
+    assert page.test_extension_host()
+    settle(qapp, page)
     assert page.ext_card.badge.text() == "Connected 0.2.0-fake" and page.ext_card.badge.property("badge") == "ok"
     assert "No extension is installed yet" in page.ext_card.note_label.text()
     assert str(host.downloads_path) in page.ext_card.detail_label.text()
-    assert page.choose_backend("suwayomi") and page.ext_card.badge.text() == NOT_IN_USE
-    assert page.suwayomi_card.badge.text() != NOT_IN_USE
-    page.stop()
-
-
-def test_switching_is_refused_while_chapters_are_in_progress(qapp, db, backend, monkeypatch):
-    backend.set_chapter_backend("suwayomi")                      # chosen (a fresh install is on the built-in extensions)
-    page = page_for(backend, db)
-    from types import SimpleNamespace
-
-    on_way = SimpleNamespace(status="sent", backend="")          # a chapter download still with Suwayomi
-    monkeypatch.setattr(backend.chapter_ledger, "active", lambda: [on_way])
-    assert not page.choose_backend("extensions")
-    assert "Not switched" in page.backend_note.text() and "still in progress with Suwayomi" in page.backend_note.text()
-    assert page.backend_combo.currentData() == "suwayomi" and backend.chapter_backend() == "suwayomi"
     page.stop()
 
 
 def test_the_host_down_is_said_on_its_card(qapp, db, backend):
     backend.save_extension_host(ExtensionHostConfig(url="http://127.0.0.1:9"))
-    backend.set_chapter_backend("extensions")
     page = page_for(backend, db)
     page.on_show()
     settle(qapp, page)

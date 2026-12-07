@@ -158,13 +158,20 @@ def just_sent(rec: DownloadRecord, now: Optional[datetime] = None) -> bool:
     return (now or datetime.now(timezone.utc)) - changed < SENT_GRACE
 
 
-def root_offline(path: str) -> Optional[str]:
-    """Why the library root at *path* looks offline (None: it is there and holds something): not a folder, or an empty
-    one - the mountpoint of a share that is not mounted, as the scanner reads it
-    (:func:`~mangalist.scanner.root_is_empty`). Every series folder below it looks gone then, and none of them is."""
+def root_offline(path: str, db=None, root_id: Optional[int] = None) -> Optional[str]:
+    """Why the library root at *path* looks offline (None: it is there and holds something, or is a truly empty root
+    with no present series known in it): not a folder, or an empty one whose database still knows present series - the
+    mountpoint of a share that is not mounted, as the scanner reads it (:func:`~mangalist.scanner.root_is_empty`).
+    Every series folder below it looks gone then, and none of them is."""
     if not os.path.isdir(path):
         return f"the library root {path} is not there (not mounted?)"
     if root_is_empty(Path(path)):
+        if db is not None and root_id is not None:
+            try:
+                if not any(getattr(s, "status", "present") == "present" for s in db.list_series(root_id)):
+                    return None
+            except Exception:  # noqa: BLE001 - unreadable db: treat as offline rather than failing downloads
+                pass
         return f"the library root {path} is empty (not mounted?)"
     return None
 
@@ -248,6 +255,9 @@ class _Pass:
                 return
             self._fail(rec, gone)
             return
+        if rec.status in (DownloadStatus.SENT, DownloadStatus.DOWNLOADED) and t.transient:
+            self._wait(rec, f"qBittorrent is {t.state}; waiting for it to settle")
+            return
         if rec.status == DownloadStatus.SENT:
             if not t.complete:
                 self._wait(rec, f"downloading ({t.progress:.0%})")
@@ -272,7 +282,7 @@ class _Pass:
             series, root, series_dir = locate_series(self.db, rec.series_id)
         except LookupError as exc:
             return self._fail(rec, f"{exc}; nothing filed")
-        offline = root_offline(root.path)
+        offline = root_offline(root.path, self.db, root.id)
         if offline:                 # every series folder looks gone then: wait for the share, never fail on it
             self._wait(rec, f"{offline}; filed once it is back")
             _log.warning("Arrivals: download %d (%s) not filed yet: %s", rec.id, rec.title, offline)
@@ -484,31 +494,44 @@ class _Pass:
     def _settled_replacement(self, rec: DownloadRecord, out: Optional[DownloadRecord],
                              batch) -> Optional[DownloadRecord]:
         """After a replacement's filing was settled (this pass's plan, or one resumed from an earlier pass). FAILED
-        with nothing filed: its old copies are put back. FAILED with some volumes filed: the batch stays as it is
-        (Restore moves a whole batch back, and the filed volumes have their new copies), and the record says which
-        old copies are in the holding folder with nothing in their place."""
+        with nothing filed: its old copies are put back. FAILED with some volumes filed: undo only the holding steps
+        of the unfiled volumes so their old copies go back from holding instead of staying stranded."""
         if out is None or out.status != DownloadStatus.FAILED or batch is None or batch.status != "held":
             return out
         if not out.filed_files:
             self._put_back(rec, batch)
             return out
-        left = self._held_unreplaced(rec, batch)
-        if not left:
+        from .replacing import restore_unfiled
+
+        filed = self._filed_volumes(rec)
+        restored, left = restore_unfiled(self.journal, batch, filed)
+        if not restored and not left:
             return out
-        why = (f"{out.error}; of your old copies, {', '.join(left)} {'is' if len(left) == 1 else 'are'} still in the "
-               "holding folder with nothing filed in their place (restorable from the Download tab)")
-        _log.warning("Arrivals: download %d (%s): batch %d: %s held, their volumes not filed", rec.id, rec.title,
-                     batch.id, ", ".join(left))
+        parts = [out.error]
+        if restored:
+            parts.append(f"your old copies of the unfiled volumes ({', '.join(restored)}) were put back from holding")
+            _log.info("Arrivals: download %d (%s): batch %d: restored unfiled old copies: %s",
+                      rec.id, rec.title, batch.id, ", ".join(restored))
+        if left:
+            parts.append(f"of your old copies, {', '.join(left)} {'is' if len(left) == 1 else 'are'} still in the "
+                         "holding folder with nothing filed in their place (restorable from the Download tab)")
+            _log.warning("Arrivals: download %d (%s): batch %d: %s held, their volumes not filed", rec.id, rec.title,
+                         batch.id, ", ".join(left))
+        why = "; ".join(parts)
         self.report.failed = [(i, why if i == out.id else w) for i, w in self.report.failed]
         return self.ledger.set_status(out.id, DownloadStatus.FAILED, expect=(DownloadStatus.FAILED,), error=why)
 
-    def _held_unreplaced(self, rec: DownloadRecord, batch) -> List[str]:
-        """The batch's files in the holding folder whose volumes the record's plan did not file."""
+    def _filed_volumes(self, rec: DownloadRecord) -> Set[Decimal]:
         request = self.ledger.request(rec.id)
         hint = release_hint(request.get("title") or rec.title, request.get("vol_from"))
         filed: Set[Decimal] = set()
         for s in self.journal.get_plan(self.ledger.plan_id(rec.id)).done_steps:
             filed |= volumes_of(os.path.basename(s.src), hint)
+        return filed
+
+    def _held_unreplaced(self, rec: DownloadRecord, batch) -> List[str]:
+        """The batch's files in the holding folder whose volumes the record's plan did not file."""
+        filed = self._filed_volumes(rec)
         away = {os.path.normcase(s.src) for s in self.journal.get_plan(batch.plan_id).steps
                 if s.op == "hold" and s.state == "done"} if batch.plan_id is not None else set()
         return [f.rel for f in batch.files if os.path.normcase(os.path.normpath(f.path)) in away

@@ -47,8 +47,18 @@ def test_a_second_process_waits_for_the_lock(tmp_path):
         with scan_lock(path=lock, on_wait=lambda: told.append(1), poll=0.02) as held:
             waited = time.monotonic() - started
     finally:
-        proc.wait(30)
+        _stop_holder(proc)
     assert held and told == [1] and waited >= 0.5
+
+
+def _stop_holder(proc: subprocess.Popen) -> None:
+    if proc.poll() is None:
+        proc.terminate()
+    try:
+        proc.wait(5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(5)
 
 
 def test_the_wait_runs_out_and_the_scan_goes_ahead(tmp_path):
@@ -58,7 +68,7 @@ def test_the_wait_runs_out_and_the_scan_goes_ahead(tmp_path):
         with scan_lock(path=lock, wait=0.2, poll=0.02) as held:
             assert held is False
     finally:
-        proc.wait(30)
+        _stop_holder(proc)
 
 
 def test_the_lock_is_reentrant_on_one_thread_and_shared_between_threads(tmp_path):
@@ -127,4 +137,4 @@ def test_a_wait_ends_when_the_scan_is_stopped(tmp_path):
         with scan_lock(path=lock, wait=0.1, poll=0.02) as held:      # nothing left behind in this process
             assert held is False
     finally:
-        proc.wait(30)
+        _stop_holder(proc)

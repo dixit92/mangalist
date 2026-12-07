@@ -77,22 +77,17 @@ def test_without_the_check_the_old_id_names_another_manga(db, host, ready, monke
     assert lookup.match.manga.id == 1                           # the wrong manga: what the check prevents
 
 
-def test_switching_back_needs_no_impossible_action(db, host, ready):
+def test_cancelling_an_in_progress_chapter_download_works(db, host, ready):
     backend, sid = ready
     host.fail_urls.add("/chapter/c2")
     lookup = backend.chapter_lookup(sid, ("2",), (SERIES,))
     pick = next(c for c in lookup.rows[0].options if c.scanlator == "Alpha Scans")
     (rec,) = backend.send_chapters(sid, lookup.match, [pick], lookup.placement.target_dir, lookup.manga_title,
                                    lookup.source_name).records
-    with pytest.raises(BackendError, match="still in progress with the extension host"):
-        backend.set_chapter_backend(SUW)
-    # the guard's advice works for a chapter that is not stuck (yet)
     assert backend.cancel_chapter_downloads([rec.id]) == 1
-    backend.set_chapter_backend(SUW)
-    assert backend.chapter_backend() == SUW
 
 
-def test_a_filed_record_does_not_hold_the_switch_and_is_finished_by_its_program(db, host, ready, monkeypatch):
+def test_a_filed_record_is_finished_once_host_can_delete_copy(db, host, ready, monkeypatch):
     backend, sid = ready
     host.auto_download = False
     lookup = backend.chapter_lookup(sid, ("2",), (SERIES,))
@@ -112,22 +107,9 @@ def test_a_filed_record_does_not_hold_the_switch_and_is_finished_by_its_program(
     monkeypatch.setattr(host, "_compat", no_delete)
     backend.check_now()
     assert backend.chapter_ledger.get(rec.id).status == S.FILED       # the host did not delete its copy yet
-    backend.set_chapter_backend(SUW)                                   # FILED only: allowed (audit C2)
     monkeypatch.setattr(host, "_compat", real)
-    said = backend.check_now()                                         # Suwayomi is not set up: the host finishes it
+    said = backend.check_now()
     assert backend.chapter_ledger.get(rec.id).status == S.REMOVED, said
-
-
-def test_a_match_found_before_a_switch_is_not_sent_to_the_other_program(db, host, ready):
-    backend, sid = ready
-    lookup = backend.chapter_lookup(sid, ("2",), (SERIES,))
-    pick = lookup.rows[0].options[0]
-    backend.suwayomi.set_backend(SUW)                                   # switched while the panel was open
-    with pytest.raises(BackendError, match="look the series up again"):
-        backend.send_chapters(sid, lookup.match, [pick], lookup.placement.target_dir)
-    with pytest.raises(BackendError, match="look the series up again"):
-        backend.confirm_match(sid, lookup.match)
-    assert backend.suwayomi.series_choice(sid, SUW) == {}
 
 
 def test_the_backend_asks_for_the_hosts_queue(db, host, ready):

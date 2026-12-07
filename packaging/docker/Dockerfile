@@ -146,7 +146,7 @@ LABEL \
     org.opencontainers.image.title="MangaList" \
     org.opencontainers.image.description="A file and folder manager for a manga library, in the browser: what is missing or behind (MangaUpdates, MangaPixer), downloads through qBittorrent and Mihon extensions, one naming scheme." \
     org.opencontainers.image.source="https://github.com/dixit92/MangaList" \
-    org.opencontainers.image.licenses="MIT" \
+    org.opencontainers.image.licenses="MIT AND MPL-2.0 AND Apache-2.0" \
     org.opencontainers.image.version="${DOCKER_IMAGE_VERSION}" \
     net.unraid.docker.webui="https://[IP]:[PORT:5800]/" \
     net.unraid.docker.icon="https://raw.githubusercontent.com/dixit92/MangaList/main/packaging/icons/mangalist-512.png"

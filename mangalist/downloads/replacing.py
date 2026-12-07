@@ -133,4 +133,137 @@ def plan_replacement(files: Sequence[HeldFile], replace: Iterable[Decimal], pick
     return ReplacementPlan(links=links, notes=notes, away=away, replacing=replacing)
 
 
-__all__ = ["HeldFile", "ReplacementPlan", "held_files", "held_volumes_except", "plan_replacement"]
+def restore_unfiled(journal, batch, filed_volumes: Set[Decimal]) -> Tuple[List[str], List[str]]:
+    """For a partly filed replacement, undo only the holding steps of *batch* whose volumes are NOT in *filed_volumes*.
+    Returns ``(restored_rels, still_held_rels)``."""
+    if batch is None or batch.status != "held" or batch.plan_id is None:
+        return [], []
+    plan = journal.get_plan(batch.plan_id)
+    by_src = {_key(s.src): s for s in plan.steps if s.op == "hold" and s.state == "done"}
+    targets: List[Tuple[str, int]] = []
+    for f in batch.files:
+        step = by_src.get(_key(f.path))
+        if step is None:
+            continue
+        fvols = {Decimal(v) for v in f.volume.split(", ") if v}
+        if not fvols <= filed_volumes:
+            targets.append((f.rel, step.seq))
+    if not targets:
+        return [], []
+    after = journal.undo_steps(batch.plan_id, [seq for _rel, seq in targets])
+    state_by_seq = {s.seq: s.state for s in after.steps}
+    restored = [rel for rel, seq in targets if state_by_seq.get(seq) == "undone"]
+    still_held = [rel for rel, seq in targets if state_by_seq.get(seq) != "undone"]
+    return restored, still_held
+
+
+def purge_superseded_expired(db, *, journal=None, now=None) -> List[int]:
+    """Empty expired held batches whose replacing volume(s) were later replaced or discarded, so the purge guard does
+    not warn on every pass forever while still protecting batches whose replacement was never filed."""
+    from datetime import datetime, timezone
+
+    from .. import upgrades
+    from ..store.discards import list_discards
+    from ..store.journal import Journal, MoveFollower
+    from ..store.replacements import ReplacementStore
+
+    when = now if now is not None else datetime.now(timezone.utc)
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    journal = journal if journal is not None else Journal(db)
+    follower = MoveFollower(journal)
+    discards = list_discards(db)
+    roots = [os.path.normpath(r.path) for r in db.list_roots()]
+    purged: List[int] = []
+    for batch in ReplacementStore(db).with_status("held"):
+        if not batch.volume_files:
+            continue
+        try:
+            due = datetime.fromisoformat(batch.purge_after) if batch.purge_after else None
+        except ValueError:
+            due = None
+        if due is None:
+            continue
+        if due.tzinfo is None:
+            due = due.replace(tzinfo=timezone.utc)
+        if due > when:
+            continue
+        since = batch.plan_id if batch.plan_id is not None else follower.last_plan_before(batch.created_at)
+        superseded = False
+        blocked = False
+        for orig_path, size in batch.volume_files:
+            cur = follower.current_path(orig_path, since)
+            top = next((r for r in roots if os.path.normcase(os.path.normpath(cur)).startswith(
+                os.path.normcase(r.rstrip(os.sep)) + os.sep)), None)
+            st = upgrades._plain_below(cur, top) if top is not None else None
+            if st is not None and st.st_size == size:
+                continue
+            if follower.held(orig_path, since) or (discards and follower.discarded(orig_path, since, discards)):
+                superseded = True
+                continue
+            blocked = True
+            break
+        if superseded and not blocked:
+            try:
+                after = upgrades.purge_batch(
+                    db, batch.id, journal=journal,
+                    reason="holding period over (replacing volume was later replaced or discarded)")
+            except Exception:  # noqa: BLE001 - one batch must not stop the others
+                continue
+            if after.status == "purged":
+                purged.append(after.id)
+    return purged
+
+
+def held_volume_sizes(db, series, series_dir: str) -> Dict[str, int]:
+    """Byte sizes of the owner's pure single-volume files in *series*, keyed by normalized volume string (e.g. ``'10'``)."""
+    from ..parsing.model import plain
+
+    sizes: Dict[str, int] = {}
+    for f in held_files(db, series, series_dir):
+        if not f.pure or len(f.volumes) != 1:
+            continue
+        try:
+            st = os.stat(f.path)
+        except OSError:
+            continue
+        if st.st_size > 0:
+            vol = next(iter(f.volumes))
+            sizes[plain(vol)] = st.st_size
+    return sizes
+
+
+def identical_volumes(selection, held_sizes: Dict[str, int]) -> Set[str]:
+    """Volumes in *selection* (a readable :class:`~mangalist.downloads.partial.PackSelection`) whose single-volume
+    archive has the exact same byte size as the owner's held copy in *held_sizes*. Returns normalized volume strings."""
+    from ..parsing.model import plain, to_decimal
+
+    if selection is None or not getattr(selection, "readable", False) or not held_sizes:
+        return set()
+    by_dec: Dict[Decimal, int] = {}
+    for k, sz in held_sizes.items():
+        d = to_decimal(k)
+        if d is not None and isinstance(sz, int) and sz > 0:
+            by_dec[d] = sz
+    if not by_dec:
+        return set()
+    same: Set[str] = set()
+    for f in selection.files:
+        if len(f.volumes) == 1 and f.size > 0:
+            d = to_decimal(f.volumes[0])
+            if d is not None and by_dec.get(d) == f.size:
+                same.add(plain(d))
+    return same
+
+
+__all__ = [
+    "HeldFile",
+    "ReplacementPlan",
+    "held_files",
+    "held_volume_sizes",
+    "held_volumes_except",
+    "identical_volumes",
+    "plan_replacement",
+    "purge_superseded_expired",
+    "restore_unfiled",
+]

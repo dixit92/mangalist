@@ -120,7 +120,7 @@ def test_waiting_chapters_are_sent(db, w):
     w.suwayomi.chapter_list = [chapter(102, "5"), chapter(103, "6")]
     w.entries = wanted(w.series_id, w.folder, chapters=["5", "6"])
     f = found(db, w)
-    assert w.backend.send_finding(f.id) == "Sent ch 5-6 to Suwayomi."
+    assert w.backend.send_finding(f.id) == "Sent ch 5-6 to the extension host."
     assert ("enqueue", [102, 103]) in w.suwayomi.calls and status(db, f) == "sent"
     assert all(r.status == DownloadStatus.SENT for r in w.backend.chapter_ledger.all_records())
 

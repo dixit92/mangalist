@@ -5,6 +5,7 @@ import eu.kanade.tachiyomi.source.online.HttpSource
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -16,7 +17,10 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.nio.file.Path
+import kotlin.io.path.createDirectories
 import kotlin.io.path.exists
+import kotlin.io.path.readText
+import kotlin.io.path.writeText
 
 private val logger = KotlinLogging.logger {}
 
@@ -75,7 +79,8 @@ class Downloader(
     ) {
         @Volatile var progress: Float = 0f
 
-        @Volatile var job: Job? = null
+        var job: Job? = null
+        var cancelled: Boolean = false
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -135,20 +140,27 @@ class Downloader(
                 .mapNotNull { c -> store.manga(c.mangaId)?.let { m -> c to m } }
                 .sortedWith(compareBy({ it.first.mangaId }, { it.first.sourceOrder }))
         var added = false
+        val clearCache = mutableListOf<Int>()
         synchronized(lock) {
             for ((chapter, manga) in chapters) {
                 val existing = queue.firstOrNull { it.chapterId == chapter.id }
                 if (existing == null) {
                     queue += Item(chapter.id, manga.sourceId, QUEUED, 0)
+                    clearCache += chapter.id
                     added = true
                 } else if (existing.state == ERROR) {
                     logger.info { "Chapter ${chapter.id} failed before (${existing.tries} tries): one more try (${tryText(existing.tries + 1)})" }
                     existing.state = QUEUED
                     existing.progress = 0f
+                    clearCache += chapter.id
                     added = true
                 }
             }
             if (added) persist()
+        }
+        // a fresh enqueue or manual retry after ERROR starts without stale cached pages (e.g. after a re-upload)
+        for (chapterId in clearCache) {
+            cacheDir(chapterId).toFile().deleteRecursively()
         }
         if (added) kick()
         return status()
@@ -156,16 +168,19 @@ class Downloader(
 
     /** Take chapters out of the queue (a running download of one is stopped and its pages dropped). */
     fun dequeue(ids: Collection<Int>): QueueStatus {
-        val removed =
+        val toCancel =
             synchronized(lock) {
                 val gone = queue.filter { it.chapterId in ids }
                 queue.removeAll(gone)
+                for (item in gone) {
+                    item.cancelled = true
+                }
                 if (gone.isNotEmpty()) persist()
-                gone
+                gone.map { it.chapterId to it.job }
             }
-        for (item in removed) {
-            item.job?.cancel(CancellationException("dequeued"))
-            cacheDir(item.chapterId).toFile().deleteRecursively()
+        for ((chapterId, job) in toCancel) {
+            job?.cancel(CancellationException("dequeued"))
+            cacheDir(chapterId).toFile().deleteRecursively()
         }
         return status()
     }
@@ -245,18 +260,44 @@ class Downloader(
                             it.progress = 0f
                         }
                     } ?: break
-                val attempt = scope.async { download(item) }
-                item.job = attempt
+                val attempt = scope.async(start = CoroutineStart.LAZY) { download(item) }
+                val cancelledBeforeStart =
+                    synchronized(lock) {
+                        if (item.cancelled) {
+                            true
+                        } else {
+                            item.job = attempt
+                            false
+                        }
+                    }
+                if (cancelledBeforeStart) {
+                    attempt.cancel(CancellationException("dequeued"))
+                    logger.info { "Chapter ${item.chapterId}: download stopped (dequeued)" }
+                    continue
+                }
+                attempt.start()
                 try {
                     val pages = attempt.await()
-                    store.setDownloaded(item.chapterId, true, pages)
-                    synchronized(lock) {
-                        queue.remove(item)
-                        persist()
+                    val completed =
+                        synchronized(lock) {
+                            if (item.cancelled) {
+                                false
+                            } else {
+                                queue.remove(item)
+                                persist()
+                                true
+                            }
+                        }
+                    if (completed) {
+                        store.setDownloaded(item.chapterId, true, pages)
+                        logger.info { "Chapter ${item.chapterId} downloaded ($pages pages)" }
+                    } else {
+                        cacheDir(item.chapterId).toFile().deleteRecursively()
+                        logger.info { "Chapter ${item.chapterId}: download stopped (dequeued)" }
                     }
-                    logger.info { "Chapter ${item.chapterId} downloaded ($pages pages)" }
                 } catch (e: CancellationException) {
                     currentCoroutineContext().ensureActive() // the downloader itself stopped: leave
+                    cacheDir(item.chapterId).toFile().deleteRecursively()
                     logger.info { "Chapter ${item.chapterId}: download stopped (dequeued)" }
                 } catch (e: EmptyChapterException) {
                     logger.warn { "Chapter ${item.chapterId} failed: ${e.message}" }
@@ -266,7 +307,9 @@ class Downloader(
                     val queuedAgain = fail(item, item.tries + 1)
                     if (queuedAgain && retryDelayMs > 0) delay(retryDelayMs)
                 } finally {
-                    item.job = null
+                    synchronized(lock) {
+                        item.job = null
+                    }
                 }
             }
         } finally {
@@ -291,10 +334,11 @@ class Downloader(
         tries: Int,
     ): Boolean =
         synchronized(lock) {
+            if (item.cancelled) return false
             item.tries = tries
             item.state = if (tries >= maxTries) ERROR else QUEUED
             if (item in queue) persist()
-            item.state == QUEUED
+            item.state == QUEUED && item in queue
         }
 
     /** Download one chapter into its CBZ; the number of pages. */
@@ -321,6 +365,15 @@ class Downloader(
         if (ChapterArchive.imageCount(cbz) == pages.size) return pages.size
 
         val dir = cacheDir(item.chapterId)
+        // key the page cache to this chapter's current page list so a re-upload (changed URLs or count) never reuses stale files
+        val pageManifest = pages.joinToString("\n") { "${it.index}\t${it.url}\t${it.imageUrl.orEmpty()}" }
+        val manifestFile = dir.resolve(".pages")
+        val cachedManifest = if (manifestFile.exists()) runCatching { manifestFile.readText() }.getOrNull() else null
+        if (cachedManifest != pageManifest) {
+            dir.toFile().deleteRecursively()
+            dir.createDirectories()
+            manifestFile.writeText(pageManifest)
+        }
         pages.forEachIndexed { index, page ->
             currentCoroutineContext().ensureActive()
             val name = DownloadsLayout.pageName(index, pages.size)

@@ -469,7 +469,15 @@ def match_series_volumes(
         return loaded
 
     if len(cands) <= CANDIDATE_ALL_LIMIT:
-        return match_volumes(hashed_vols, load_cands(range(len(cands))))
+        indices: Iterable[int] = range(len(cands))
+        if hint_spans and target_vols <= set(hint_spans):
+            max_vol = max(target_vols)
+            max_hint_ch = max(hint_spans[v][1] for v in target_vols)
+            indices = [
+                idx for idx, c in enumerate(cands)
+                if not (c.vol_tags and min(c.vol_tags) > max_vol and c.nums[0] > max_hint_ch)
+            ]
+        return match_volumes(hashed_vols, load_cands(indices))
 
     # Large folder: hash seed window first, then expand outward from any matched chapter until misses stop it.
     checked = _seed_indices(cands, target_vols, hint_spans or {})
