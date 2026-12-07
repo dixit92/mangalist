@@ -61,7 +61,7 @@ def test_entries_carry_the_series_id_titles_and_the_nyaa_rule(lib):
     own = got[("Manga/Own Series", "volumes")]
     assert own.findable and own.reason == ""             # a confirmed own match is searched too (owner, 2026-10-15)
     chapters = got[("Manga/Scanlation Chapters", "chapters")]
-    assert not chapters.findable and chapters.reason == "needs Suwayomi" and chapters.gaps == "Ch. 16-20"
+    assert not chapters.findable and chapters.reason == "needs extension host" and chapters.gaps == "Ch. 16-20"
 
 
 def test_downloads_off_says_so(lib):

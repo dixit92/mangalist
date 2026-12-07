@@ -30,10 +30,10 @@ def test_the_gate_keeps_each_programs_state_apart(db):
     from datetime import datetime, timezone
 
     at = datetime(2026, 10, 24, tzinfo=timezone.utc)
-    chapter_gate.save(db, 7, chapter_gate.Kept(2432, "md-uuid", "c1", "x", at))                 # Suwayomi's manga
-    assert chapter_gate.load(db, 7, EXT).suwayomi_manga == 2432          # no host state yet: the shared one ...
+    chapter_gate.save(db, 7, chapter_gate.Kept(2432, "md-uuid", "c1", "x", at), SUW)            # legacy Suwayomi state
+    assert chapter_gate.load(db, 7, EXT).suwayomi_manga == 2432          # no host state yet: falls back to legacy
     chapter_gate.save(db, 7, chapter_gate.Kept(73, "md-uuid", "c1", "x", at), EXT)               # ... until it has one
-    assert chapter_gate.load(db, 7).suwayomi_manga == 2432 and chapter_gate.load(db, 7, EXT).suwayomi_manga == 73
+    assert chapter_gate.load(db, 7).suwayomi_manga == 73 and chapter_gate.load(db, 7, EXT).suwayomi_manga == 73
     assert chapter_gate.load(db, 7, SUW).suwayomi_manga == 2432
 
 

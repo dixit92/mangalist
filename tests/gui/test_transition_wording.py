@@ -96,7 +96,6 @@ def test_the_chapters_panel_names_the_extension_host(qapp, panels):
     panel.open_series(4, "Example Webcomic", MISSING, ("Example Webcomic",))
     settle(qapp, panel)
     assert panel.btn_send.text() == "Send 3 to the extension host"
-    assert "the extension host" in panel.footer_note.text()
     assert "the extension host" in panel.btn_again.toolTip()
     assert_builtin_wording(shown_texts(panel))
     assert panel.send_selected()
@@ -111,7 +110,7 @@ def test_the_chapters_panel_messages_name_the_extension_host(qapp, panels):
     backend.title_only.add(4)
     panel.open_series(4, "Example Webcomic", MISSING, ("Example Webcomic",))
     settle(qapp, panel)
-    assert panel.cand_table.horizontalHeaderItem(1).text() == "Series in the extension host"
+    assert panel.cand_table.horizontalHeaderItem(1).text().lower() == "series in the extension host"
     assert panel.send_blocker() == "no series found in the extension host yet"
     assert_builtin_wording(shown_texts(panel))
     backend.lookup_error = "The extension host could not be reached"

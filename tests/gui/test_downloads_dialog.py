@@ -350,7 +350,7 @@ def test_the_line_under_the_list_retries_every_stuck_row_by_tap(qapp):
     wait_until(qapp, lambda: dlg.table.rowCount() == 2)
     assert dlg.stuck_bar.isVisibleTo(dlg)
     assert dlg.stuck_label.text().startswith("The extension host gave up on a chapter download: Series #7 (")
-    assert STUCK in dlg.stuck_label.toolTip()
+    assert "The extension host could not download it (3 tries)" in dlg.stuck_label.toolTip()
     dlg.btn_retry.click()
     wait_until(qapp, lambda: dlg._call is None and not dlg.stuck_bar.isVisibleTo(dlg))
     assert sorted(backend.retried[0]) == [1, 2]
