@@ -30,16 +30,17 @@ def test_only_the_files_of_wanted_volumes_are_kept():
     assert describe(sel) == "3 of 8 files, 30 MB of 80 MB"
 
 
-def test_a_range_file_is_kept_when_it_holds_a_wanted_volume():
-    sel = choose_files(pack("Series A v01-03.cbz", "Series A v04-06.cbz", "Series A v07.cbz"), ["5", "6"], "volumes")
+def test_a_range_file_is_kept_when_all_its_volumes_are_wanted():
+    sel = choose_files(pack("Series A v01-03.cbz", "Series A v04-06.cbz", "Series A v07.cbz"), ["4", "5", "6"], "volumes")
     assert keeps(sel) == ["Series A v04-06.cbz"] and sel.not_found == ()
 
 
-def test_a_range_that_also_holds_a_volume_the_owner_has_is_kept_and_said_so():
-    sel = choose_files(pack("Series A v01-03.cbz", "Series A v04.cbz"), ["3"], "volumes")
-    assert keeps(sel) == ["Series A v01-03.cbz"]
+def test_a_range_that_also_holds_an_unwanted_volume_is_skipped_like_arrivals():
+    sel = choose_files(pack("Series A v01-03.cbz", "Series A v04.cbz"), ["3", "4"], "volumes")
+    assert keeps(sel) == ["Series A v04.cbz"]
+    assert not sel.files[0].keep
     reason = sel.files[0].reason
-    assert "v3 (wanted)" in reason and "v1, v2" in reason and "nothing wanted is lost" in reason
+    assert "v3 (wanted)" in reason and "v1, v2" in reason and "unwanted volume" in reason
 
 
 def test_volume_numbers_are_exact_decimals_never_floats():

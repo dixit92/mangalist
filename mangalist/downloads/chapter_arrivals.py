@@ -252,6 +252,8 @@ class _ChapterPass:
         self.should_stop = should_stop
         self.report = ArrivalsReport()
         self._volumes: Dict[int, Callable[[Decimal], Optional[Decimal]]] = {}
+        self._moves = None
+        self._discards = None
         from .chapter_backend import backend_of, is_builtin, name_of_backend
 
         self.builtin = is_builtin(client)       # the built-in extension host: its messages name it, not Suwayomi
@@ -337,7 +339,7 @@ class _ChapterPass:
             series, root, series_dir = locate_series(self.db, rec.series_id)
         except LookupError as exc:
             return self._fail(rec, f"{exc}; nothing filed")
-        offline = root_offline(root.path)
+        offline = root_offline(root.path, self.db, root.id)
         if offline:                 # every series folder looks gone then: wait for the share, never fail on it
             note = f"{offline}; filed once it is back"
             self._wait(rec, note)
@@ -684,15 +686,16 @@ class _ChapterPass:
             return "the filed file and the journal disagree"
         for s in done:
             name = posixpath.basename(s.dst.replace(os.sep, "/"))
+            path = self._current_path(s.dst, plan_id)
             try:
-                size = os.stat(s.dst).st_size if os.path.isfile(s.dst) else None
+                size = os.stat(path).st_size if os.path.isfile(path) else None
             except OSError:
                 size = None
             if size is None:
-                from ..store.journal import MoveFollower
-
-                if MoveFollower(self.journal).held(s.dst, plan_id):
+                if self._held(s.dst, plan_id):
                     continue        # the usual group's copy replaced it (held on purpose): the program's copy can go
+                if self._discarded(s.dst, plan_id):
+                    continue        # discarded in Duplicates (or a merge's identical copy): the program's copy can go
                 return f"{name} is no longer in the library"
             if size != s.src_size:
                 return f"{name} in the library is not the filed size"
@@ -701,6 +704,26 @@ class _ChapterPass:
                                       or same_or_inside(root.path, self.download_dir)):
                 return f"Suwayomi's download folder overlaps the library root {root.path}; never deleted there"
         return None
+
+    def _current_path(self, path: str, after_plan: int) -> str:
+        return self._follower().current_path(path, after_plan)
+
+    def _held(self, path: str, after_plan: int) -> bool:
+        return self._follower().held(path, after_plan)
+
+    def _discarded(self, path: str, after_plan: int) -> bool:
+        if self._discards is None:
+            from ..store.discards import list_discards
+
+            self._discards = list_discards(self.db)
+        return bool(self._discards) and self._follower().discarded(path, after_plan, self._discards)
+
+    def _follower(self):
+        if self._moves is None:
+            from ..store.journal import MoveFollower
+
+            self._moves = MoveFollower(self.journal)
+        return self._moves
 
     # --- outcomes ----------------------------------------------------------------------------------------------
 

@@ -38,6 +38,9 @@ STOPPED_COMPLETE_STATES = frozenset({"stoppedUP", "pausedUP"})
 #: ... and "stopped, not finished": what a torrent added stopped (to be configured) shows until it is started.
 STOPPED_DOWNLOADING_STATES = frozenset({"stoppedDL", "pausedDL"})
 
+#: Transient qBittorrent states where files are being moved or hash-checked (wait for next pass, never fail/file).
+TRANSIENT_TORRENT_STATES = frozenset({"moving", "checkingUP", "checkingDL", "checkingResumeData"})
+
 
 def downloads_enabled(env: Optional[Mapping[str, str]] = None) -> bool:
     """True when downloads are switched on (``MANGALIST_DOWNLOADS``; the Unraid container only, for the MVP)."""
@@ -117,6 +120,10 @@ class TorrentInfo:
     @property
     def complete(self) -> bool:
         return self.progress >= 1.0
+
+    @property
+    def transient(self) -> bool:
+        return self.state in TRANSIENT_TORRENT_STATES
 
     @property
     def stopped_complete(self) -> bool:

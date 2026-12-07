@@ -478,6 +478,57 @@ def _mark_sent(ctx: _Context, sid: int, pick: _Pick, record_id: Optional[int]) -
     ctx.report.sent += 1
 
 
+REASON_EARLIER_FAILED = "an earlier automatic download failed (Send to retry, or Skip)"
+_REJECTED = object()
+
+
+def _mark_rejected(ctx: _Context, sid: int, pick: _Pick, reason: str) -> None:
+    """Record a qBittorrent-rejected release as SKIPPED so future passes skip it instead of retrying every pass."""
+    found, _fresh = ctx.store.offer(NewFinding(series_id=sid, kind=pick.kind, pick_key=pick.pick_key,
+                                               title=pick.title, fills=pick.fills, size_bytes=pick.size,
+                                               reason=reason, payload=pick.payload), run_id=ctx.run_id)
+    try:
+        ctx.store.set_status(found.id, SKIPPED, expect=(WAITING,))
+    except FindingConflict:
+        pass
+
+
+def _reopen_failed_chapters(ctx: _Context, existing: Dict[Tuple[str, str], Any], pick: _Pick) -> bool:
+    """When a SENT chapter finding's download(s) all failed (none active or filed), reopen it (SENT -> GONE) so the
+    caller can offer it for retry instead of staying silent until the source's chapter list changes."""
+    f = existing.get((pick.kind, pick.pick_key))
+    if f is None or f.status != SENT:
+        return False
+    ledger = getattr(ctx.backend, "chapter_ledger", None)
+    if ledger is None:
+        return False
+    ids = [str(i) for i in (f.payload or {}).get("chapter_ids") or () if isinstance(i, int) and not isinstance(i, bool)]
+    recs = []
+    if f.record_id is not None:
+        r = ledger.get(f.record_id)
+        if r is not None:
+            recs.append(r)
+    if ids:
+        id_set = set(ids)
+        for r in ledger.all_records():
+            if r.series_id == f.series_id and r.info_hash in id_set and all(x.id != r.id for x in recs):
+                recs.append(r)
+    if not recs:
+        return False
+    alive = {DownloadStatus.QUEUED, DownloadStatus.SENT, DownloadStatus.DOWNLOADED,
+             DownloadStatus.FILED, DownloadStatus.REMOVED}
+    if any(r.status in alive for r in recs):
+        return False
+    if not any(r.status == DownloadStatus.FAILED for r in recs):
+        return False
+    try:
+        ctx.store.set_status(f.id, GONE, expect=(SENT,))
+    except FindingConflict:
+        return False
+    existing.pop((pick.kind, pick.pick_key), None)
+    return True
+
+
 def _settled(existing: Dict[Tuple[str, str], Any], kind: str, pick_key: str) -> bool:
     """The owner skipped this pick, or it was sent before: it is never offered or sent again."""
     f = existing.get((kind, pick_key))
@@ -528,9 +579,10 @@ def _volumes(ctx: _Context, sid: int, name: str, mode: str, entries: list) -> bo
         pick = _volume_pick(ctx, candidate, fills, volume_keys)
         if pick is None:
             continue                    # its file list holds none of them after all: they stay to be filled
+        if _send_or_offer_volumes(ctx, sid, name, mode, pick):
+            continue                    # rejected by qBittorrent: skipped for future passes, volumes stay for next pick
         remaining -= {_key(v) for v in pick.fills}
         keep.add(pick.pick_key)
-        _send_or_offer_volumes(ctx, sid, name, mode, pick)
     if remaining:
         unsure = _uncertain_volume_release(ctx, candidates, skip, [v for v in wanted if _key(v) in remaining])
         if unsure is not None:
@@ -602,22 +654,27 @@ def _volume_pick(ctx: _Context, candidate: NyaaCandidate, fills: Tuple[str, ...]
                  size, payload, blocker)
 
 
-def _send_or_offer_volumes(ctx: _Context, sid: int, name: str, mode: str, pick: _Pick) -> None:
+def _send_or_offer_volumes(ctx: _Context, sid: int, name: str, mode: str, pick: _Pick) -> bool:
+    """Send or offer a volume pick. Returns True when qBittorrent rejected the release (caller falls through)."""
     existing = {(f.kind, f.pick_key): f for f in ctx.store.list(None, sid)}
     if _settled(existing, pick.kind, pick.pick_key):
-        return
+        return False
     what = _text(pick.fills, volumes=True)
     reason = _waits(ctx, mode, pick.blocker)
     if reason is None:
         reason = _send_volumes(ctx, sid, name, pick)
+        if reason is _REJECTED:
+            return True
         if reason is None:
-            return
+            return False
     _offer(ctx, sid, pick, reason)
     _line(ctx, name, f"{pick.title} ({what}) waits: {reason}")
+    return False
 
 
-def _send_volumes(ctx: _Context, sid: int, name: str, pick: _Pick) -> Optional[str]:
-    """Send an Auto pick through the budget. Returns None when it went out (sent or queued), else why it waits."""
+def _send_volumes(ctx: _Context, sid: int, name: str, pick: _Pick) -> Any:
+    """Send an Auto pick through the budget. Returns None when it went out (sent or queued), ``_REJECTED`` when
+    qBittorrent rejected the release, else why it waits."""
     from ..gui.downloads_backend import BackendError
     from ..services.qbittorrent.client import TorrentRejected
     from .service import PackSetupError, SendRefused
@@ -639,8 +696,9 @@ def _send_volumes(ctx: _Context, sid: int, name: str, pick: _Pick) -> Optional[s
                                      only_missing=bool(pick.payload.get("only_missing")),
                                      size_bytes=pick.size if pick.payload.get("only_missing") else None)
     except TorrentRejected as exc:
+        _mark_rejected(ctx, sid, pick, f"gone (qBittorrent: {exc})")
         _line(ctx, name, f"{pick.title} is gone (qBittorrent: {exc}); not offered")
-        return None
+        return _REJECTED
     except SendRefused as exc:          # the budget's "bigger than the cap", a torrent already tracked, ...
         return str(exc)
     except (BackendError, PackSetupError) as exc:
@@ -808,8 +866,9 @@ def _chapters(ctx: _Context, sid: int, name: str, mode: str, entries: list) -> b
     manga_title = fetched.manga.title or match.manga.title
     pick = chapter_pick(match, picks, choice.group, source_name, manga_title, **usual_payload(choice.usual))
     keep.add(pick.pick_key)
+    reopened = _reopen_failed_chapters(ctx, existing, pick)
     if not _settled(existing, pick.kind, pick.pick_key):
-        reason = _waits(ctx, mode, None)
+        reason = REASON_EARLIER_FAILED if reopened else _waits(ctx, mode, None)
         if reason is None:
             reason = _send_chapters(ctx, sid, name, pick, match, picks, manga_title, source_name, usual=choice.usual)
         if reason is not None:

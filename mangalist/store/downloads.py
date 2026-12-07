@@ -319,9 +319,28 @@ class DownloadLedger:
         now = utcnow()
         made: List[int] = []
         skipped: List[str] = []
+        # Pre-stat filed chapter paths on the share BEFORE opening the SQLite write lock (BEGIN IMMEDIATE).
+        prechecked: Dict[str, bool] = {}
+        with self.connect() as rcon:
+            srow = rcon.execute("SELECT r.path AS root, s.rel_path AS rel FROM series s JOIN roots r ON r.id = s.root_id"
+                                " WHERE s.id = ?", (int(series_id),)).fetchone()
+            sdir = os.path.join(srow["root"], *srow["rel"].split("/")) if srow is not None and srow["rel"] else None
+            if sdir is not None:
+                filed_rows = rcon.execute(
+                    "SELECT filed_files FROM ledger WHERE tool = ? AND series_id = ? AND status IN (?, ?)",
+                    (TOOL_SUWAYOMI, int(series_id), DownloadStatus.FILED, DownloadStatus.REMOVED),
+                ).fetchall()
+            else:
+                filed_rows = ()
+        if sdir is not None:
+            for r in filed_rows:
+                for f in _loads(r["filed_files"], []):
+                    p = os.path.join(sdir, *str(f).replace("\\", "/").split("/"))
+                    if p not in prechecked:
+                        prechecked[p] = os.path.isfile(p)
         with self.connect(durable=True) as con:
             con.execute("BEGIN IMMEDIATE")          # the in-hand check and the inserts as one step
-            held, ref_holders = self._chapter_in_hand_details(con, series_id, backend)
+            held, ref_holders = self._chapter_in_hand_details(con, series_id, backend, prechecked=prechecked)
             elsewhere = self._chapters_elsewhere(con, series_id, backend)
             waived = {exact_number(n) for n in replacing} - {None}
             if waived:
@@ -411,7 +430,8 @@ class DownloadLedger:
         return numbers, set(ref_holders)
 
     @staticmethod
-    def _chapter_in_hand_details(con, series_id: int, backend: str) -> Tuple[Set[str], Dict[str, List[Tuple[int, str, Tuple[str, ...]]]]]:
+    def _chapter_in_hand_details(con, series_id: int, backend: str, *,
+                                 prechecked: Optional[Dict[str, bool]] = None) -> Tuple[Set[str], Dict[str, List[Tuple[int, str, Tuple[str, ...]]]]]:
         filed = (DownloadStatus.FILED, DownloadStatus.REMOVED)
         keep = (*TRACKED, DownloadStatus.REMOVED)
         row = con.execute("SELECT r.path AS root, s.rel_path AS rel FROM series s JOIN roots r ON r.id = s.root_id"
@@ -421,7 +441,14 @@ class DownloadLedger:
         def still_there(files) -> bool:
             if series_dir is None:
                 return True                         # cannot look: counted, as before
-            return any(os.path.isfile(os.path.join(series_dir, *str(f).replace("\\", "/").split("/"))) for f in files)
+            for f in files:
+                p = os.path.join(series_dir, *str(f).replace("\\", "/").split("/"))
+                if prechecked is not None and p in prechecked:
+                    if prechecked[p]:
+                        return True
+                elif os.path.isfile(p):
+                    return True
+            return False
 
         numbers: Set[str] = set()
         ref_holders: Dict[str, List[Tuple[int, str, Tuple[str, ...]]]] = {}

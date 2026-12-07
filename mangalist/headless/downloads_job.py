@@ -335,6 +335,27 @@ def make_downloads_job(open_ledger: Optional[Callable[[], object]] = None,
             _log.warning("Downloads: the after-filing step failed (%s)", type(exc).__name__, exc_info=True)
             return f"after filing: {type(exc).__name__}"
 
+    auth_blocked: Dict[str, Any] = {"key": None, "error": None}
+
+    def _cred_key(conn) -> Tuple[str, str, str]:
+        import hashlib
+
+        url = str(getattr(conn, "base_url", "") or "").strip()
+        user = str(getattr(conn, "username", "") or "")
+        pw = str(getattr(conn, "password", "") or "")
+        return (url, user, hashlib.sha256(pw.encode("utf-8")).hexdigest())
+
+    def _is_auth_error(text: Optional[str]) -> bool:
+        return bool(text) and ("AuthFailed:" in text or "IpBanned:" in text)
+
+    def _default_fetch_torrent() -> Optional[Callable[[str], bytes]]:
+        try:
+            from ..services.nyaa import NyaaClient
+
+            return NyaaClient().torrent
+        except Exception:  # noqa: BLE001
+            return None
+
     def downloads(ctx: JobContext) -> JobResult:
         from ..downloads.arrivals import run_arrivals
         from ..store.downloads import DownloadLedger
@@ -363,6 +384,14 @@ def make_downloads_job(open_ledger: Optional[Callable[[], object]] = None,
                 return _chapters_only(ctx, ledger, chapter_report, chapter_line + "; no qBittorrent connection set up",
                                       mark)
             return JobResult("skipped", "no qBittorrent connection set up")
+        cred = _cred_key(conn)
+        if auth_blocked["key"] == cred:
+            msg = (f"qBittorrent login paused after authentication failure (update credentials in Settings): "
+                   f"{auth_blocked['error']}")
+            _log.warning("Downloads: %s", msg)
+            if chapter_report is not None:
+                return _chapters_only(ctx, ledger, chapter_report, f"{chapter_line}; {msg}", mark)
+            return JobResult("error", msg, {"auth_paused": True})
         client = (client_factory or _default_client_factory)(conn)
         if client is None:
             _log.warning("Downloads: no qBittorrent client available in this build; skipped")
@@ -373,17 +402,32 @@ def make_downloads_job(open_ledger: Optional[Callable[[], object]] = None,
         from ..downloads.arrivals import ArrivalsReport
         from ..downloads.queueing import run_queue
 
-        report = run_arrivals(client, ledger, should_stop=lambda: ctx.stop_requested) if active else ArrivalsReport()
-        if ctx.stop_requested:
-            raise Cancelled()
-        extra = report.summary()
-        extra["failed_records"] = [{"id": i, "why": why} for i, why in report.failed]
-        extra["waiting_records"] = [{"id": i, "why": why} for i, why in report.waiting]
-        if report.error:
-            return JobResult("error", report.error, extra)
-        queue = run_queue(client, ledger, should_stop=lambda: ctx.stop_requested)
-        if ctx.stop_requested:
-            raise Cancelled()
+        try:
+            report = run_arrivals(client, ledger, should_stop=lambda: ctx.stop_requested) if active else ArrivalsReport()
+            if ctx.stop_requested:
+                raise Cancelled()
+            extra = report.summary()
+            extra["failed_records"] = [{"id": i, "why": why} for i, why in report.failed]
+            extra["waiting_records"] = [{"id": i, "why": why} for i, why in report.waiting]
+            if report.error:
+                if _is_auth_error(report.error):
+                    auth_blocked["key"], auth_blocked["error"] = cred, report.error
+                return JobResult("error", report.error, extra)
+            fetch = _default_fetch_torrent() if client_factory is None else None
+            queue = run_queue(client, ledger, should_stop=lambda: ctx.stop_requested, fetch_torrent=fetch)
+            if ctx.stop_requested:
+                raise Cancelled()
+        finally:
+            close = getattr(client, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:  # noqa: BLE001
+                    pass
+        if _is_auth_error(queue.error):
+            auth_blocked["key"], auth_blocked["error"] = cred, queue.error
+        else:
+            auth_blocked["key"], auth_blocked["error"] = None, None
         extra.update(queue.summary())
         extra["queue_failed_records"] = [{"id": i, "why": why} for i, why in queue.failed]
         status = "error" if report.errors or queue.error else "ok"

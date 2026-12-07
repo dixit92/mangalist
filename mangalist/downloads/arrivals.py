@@ -158,13 +158,20 @@ def just_sent(rec: DownloadRecord, now: Optional[datetime] = None) -> bool:
     return (now or datetime.now(timezone.utc)) - changed < SENT_GRACE
 
 
-def root_offline(path: str) -> Optional[str]:
-    """Why the library root at *path* looks offline (None: it is there and holds something): not a folder, or an empty
-    one - the mountpoint of a share that is not mounted, as the scanner reads it
-    (:func:`~mangalist.scanner.root_is_empty`). Every series folder below it looks gone then, and none of them is."""
+def root_offline(path: str, db=None, root_id: Optional[int] = None) -> Optional[str]:
+    """Why the library root at *path* looks offline (None: it is there and holds something, or is a truly empty root
+    with no present series known in it): not a folder, or an empty one whose database still knows present series - the
+    mountpoint of a share that is not mounted, as the scanner reads it (:func:`~mangalist.scanner.root_is_empty`).
+    Every series folder below it looks gone then, and none of them is."""
     if not os.path.isdir(path):
         return f"the library root {path} is not there (not mounted?)"
     if root_is_empty(Path(path)):
+        if db is not None and root_id is not None:
+            try:
+                if not any(getattr(s, "status", "present") == "present" for s in db.list_series(root_id)):
+                    return None
+            except Exception:  # noqa: BLE001 - unreadable db: treat as offline rather than failing downloads
+                pass
         return f"the library root {path} is empty (not mounted?)"
     return None
 
@@ -248,6 +255,9 @@ class _Pass:
                 return
             self._fail(rec, gone)
             return
+        if rec.status in (DownloadStatus.SENT, DownloadStatus.DOWNLOADED) and t.transient:
+            self._wait(rec, f"qBittorrent is {t.state}; waiting for it to settle")
+            return
         if rec.status == DownloadStatus.SENT:
             if not t.complete:
                 self._wait(rec, f"downloading ({t.progress:.0%})")
@@ -272,7 +282,7 @@ class _Pass:
             series, root, series_dir = locate_series(self.db, rec.series_id)
         except LookupError as exc:
             return self._fail(rec, f"{exc}; nothing filed")
-        offline = root_offline(root.path)
+        offline = root_offline(root.path, self.db, root.id)
         if offline:                 # every series folder looks gone then: wait for the share, never fail on it
             self._wait(rec, f"{offline}; filed once it is back")
             _log.warning("Arrivals: download %d (%s) not filed yet: %s", rec.id, rec.title, offline)
