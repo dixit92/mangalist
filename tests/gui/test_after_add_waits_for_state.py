@@ -52,3 +52,20 @@ def test_a_series_the_scan_did_not_list_still_opens_its_missing_list():
     win._after_add = ("open", "/lib/Not Scanned", 9)
     MainWindow._run_after_add(win)
     assert missing == ["/lib/Not Scanned"] and win._after_add is None
+
+
+def test_after_add_waits_for_queued_scan_during_another_scan():
+    missing = []
+    model = SimpleNamespace(rowCount=lambda: 0, entry_at=lambda r: None, states_pending=lambda rows: False)
+    win = SimpleNamespace(_after_add=("find", "/lib/New Series", 11), _download_tab=object(),
+                          _model=model, _pending_scan=["root1"], _scan_thread=None,
+                          get_missing=missing.append)
+    MainWindow._run_after_add(win)
+    assert missing == [] and win._after_add is not None
+    # Once the queued scan finishes and populates the row, it opens the panel.
+    win._pending_scan = []
+    win._model = SimpleNamespace(rowCount=lambda: 1,
+                                 entry_at=lambda r: SimpleNamespace(folder="/lib/New Series"),
+                                 states_pending=lambda rows: False)
+    MainWindow._run_after_add(win)
+    assert missing == ["/lib/New Series"] and win._after_add is None

@@ -645,7 +645,9 @@ class MainWindow(QMainWindow):
         self._dupe_file_groups: Optional[int] = None
         self._dupe_focus: Optional[str] = None      # "Review duplicate files": the series the view opens on
         self._dupe_call = None
+        self._dupe_again = False
         self._same_call = None                      # the same series in two folders, being looked for
+        self._same_again = False
         self._creator_call = None                   # the creators of the series, being read from MangaUpdates
         self._creator_stop = False
         self._wanted_series: List[WantedSeries] = []
@@ -896,7 +898,20 @@ class MainWindow(QMainWindow):
 
     def _apply_text_filter(self) -> None:
         self._filter_timer.stop()
+        sel_row = self._current_source_row()
         self._proxy.set_text_filter(self._filter_edit.text())
+        self._keep_selection_after_filter(sel_row)
+
+    def _keep_selection_after_filter(self, source_row: Optional[int]) -> None:
+        """Keep *source_row* selected if it still passes the filter, else sync detail/bulk panels to the new state."""
+        if source_row is not None and 0 <= source_row < self._model.rowCount():
+            proxy_idx = self._proxy.mapFromSource(self._model.index(source_row, 0))
+            if proxy_idx.isValid():
+                sel = self._table.selectionModel()
+                if sel is not None and not sel.isRowSelected(proxy_idx.row(), QModelIndex()):
+                    self._table.selectRow(proxy_idx.row())
+                return
+        self._on_row_changed()
 
     def _focus_search(self) -> None:
         self.show_tab(TAB_LIST)
@@ -948,6 +963,8 @@ class MainWindow(QMainWindow):
             self._volumes.refresh_records()
             self._rebuild_wanted(force=True)
             self._refresh_auto_modes(force=True)            # the default mode may have changed
+            if callable(getattr(self._download_tab, "refresh_source_label", None)):
+                self._download_tab.refresh_source_label()
             if callable(getattr(self._download_tab, "reload_found", None)):
                 self._download_tab.reload_found()
 
@@ -957,6 +974,7 @@ class MainWindow(QMainWindow):
 
     def _on_filter_changed(self, key) -> None:
         """A chip was picked: All, a state, a "More" filter, or Duplicates."""
+        sel_row = self._current_source_row()
         dupes = key == DUPLICATES
         self._proxy.set_state_filter(None if dupes else key)
         self._proxy.set_dupes_only(dupes and self._duplicates_view is None)
@@ -967,6 +985,8 @@ class MainWindow(QMainWindow):
             self._dupe_focus = None
             self._duplicates_view.refresh()
         self._update_page()
+        if not (dupes and self._duplicates_view is not None):
+            self._keep_selection_after_filter(sel_row)
         where = self._scope_note()
         if key is None:
             self._status_label.setText("Showing all entries" + where)
@@ -1218,7 +1238,7 @@ class MainWindow(QMainWindow):
         keys = set()
         if self._rename_call is not None or self._rename_again:
             keys.add("rename")
-        if self._dupe_call is not None:
+        if self._dupe_call is not None or getattr(self, "_dupe_again", False):
             keys.add(DUPLICATES)
         self._list.set_busy_counts(keys)
 
@@ -1778,7 +1798,9 @@ class MainWindow(QMainWindow):
     def _count_same_series(self) -> None:
         """The same series in two folders (mangalist.same_series), off the UI thread: the Duplicates column and chip."""
         if self._same_call is not None:
+            self._same_again = True
             return
+        self._same_again = False
         from .background import start_call
 
         finder, db = lanes.find_same_series_function(), self._db
@@ -1789,6 +1811,9 @@ class MainWindow(QMainWindow):
 
         def finished() -> None:
             self._same_call = None
+            if self._same_again:
+                self._same_again = False
+                self._count_same_series()
 
         self._same_call = start_call(lambda: finder(db), done,
                                      lambda msg: _log.warning("Looking for series in two folders failed: %s", msg),
@@ -1799,7 +1824,10 @@ class MainWindow(QMainWindow):
         self._count_same_series()
         finder = lanes.find_duplicate_files_function()
         if self._dupe_call is not None:
+            self._dupe_again = True
+            self._update_busy_counts()
             return
+        self._dupe_again = False
         from .background import start_call
 
         db = self._db
@@ -1849,6 +1877,9 @@ class MainWindow(QMainWindow):
 
     def _on_duplicate_count_finished(self) -> None:
         self._dupe_call = None
+        if self._dupe_again:
+            self._dupe_again = False
+            self._count_duplicate_files()
         self._update_busy_counts()
 
     # --- The renamer -------------------------------------------------------
@@ -2608,7 +2639,10 @@ class MainWindow(QMainWindow):
         key = os.path.normcase(os.path.normpath(folder))
         rows = [r for r in range(self._model.rowCount())
                 if os.path.normcase(os.path.normpath(str(getattr(self._model.entry_at(r), "folder", "")))) == key]
-        if rows and self._model.states_pending(rows):
+        if not rows:
+            if getattr(self, "_pending_scan", None) or getattr(self, "_scan_thread", None) is not None:
+                return                          # the queued scan for this folder has not finished yet
+        elif self._model.states_pending(rows):
             return                              # its state is on its way
         self._after_add = None
         self.get_missing(folder)

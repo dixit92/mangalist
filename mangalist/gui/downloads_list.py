@@ -157,7 +157,7 @@ class DownloadsList(QWidget):
                                                             "or the built-in extensions) now: file finished downloads, "
                                                             "remove completed torrents and hand queued torrents over "
                                                             "while they fit the download budget - the same check that "
-                                                            "runs every hour on its own")
+                                                            "runs on schedule on its own")
         self.btn_check.clicked.connect(self.check_now)
         # Automatic downloads (2026-10-10): the find pass on request, next to the check - the host runs it and says
         # what it did (set_find_available / set_find_busy / set_note); hidden without a backend that can find.

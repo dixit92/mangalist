@@ -305,6 +305,7 @@ class DownloadTab(QWidget):
             self.panels.setCurrentIndex(PANEL_FOUND)
             self.footer.setVisible(False)
         self._ext_check_call = None
+        self._ext_update_call = None
         if autostart:
             self.downloads.refresh()
             self.refresh_replaced()
@@ -462,6 +463,7 @@ class DownloadTab(QWidget):
         # the built-in extensions' update notice (owner, 2026-10-22): "2 extension updates" - Open Extensions
         self.extensions_bar = ExtensionUpdatesBar()
         self.extensions_bar.open_requested.connect(lambda: self.settings_requested.emit(SECTION_EXTENSIONS))
+        self.extensions_bar.update_all_requested.connect(self.update_all_extensions)
         uv.addWidget(self.extensions_bar)
 
         # The In progress panel's height is the owner's too (owner, 2026-10-09: "should also be resizable").
@@ -509,6 +511,10 @@ class DownloadTab(QWidget):
         if options is None or (options.english and not options.raw) or not (options.english or options.raw):
             return "nyaa · English"
         return "nyaa · Raw" if not options.english else "nyaa · English + Raw"
+
+    def refresh_source_label(self) -> None:
+        """Update the ReleasesPanel's nyaa source label after Settings changes English/Raw."""
+        self.releases.source_label = self._source_label()
 
     # --- the shell's data -------------------------------------------------------------------------------
 
@@ -674,7 +680,9 @@ class DownloadTab(QWidget):
             self._select_found_row()
         elif current in self._items:
             self.tree.blockSignals(True)
-            self.tree.setCurrentItem(self._items[current])
+            item = self._items[current]
+            self.tree.setCurrentItem(item)
+            item.setSelected(True)
             self.tree.blockSignals(False)
         elif current is not None:
             # the series is filtered out or gone: the panel keeps what it shows only while the series exists
@@ -1609,6 +1617,7 @@ class DownloadTab(QWidget):
     def reload_found(self) -> None:
         """Re-read the waiting findings and the last find pass (quick reads) - after a pass, a send or skip, and with
         every downloads reload (the container's scheduled pass adds findings too)."""
+        self.refresh_source_label()
         if not self._automation or self._stopped:
             return
         try:
@@ -1782,6 +1791,8 @@ class DownloadTab(QWidget):
     def refresh_extension_notice(self) -> None:
         """The extension update line from the last stored check (a quick database read; while Built-in extensions is
         chosen)."""
+        if self._ext_update_call is not None:
+            return
         reader = getattr(self._backend, "extension_update_notice", None)
         try:
             check = reader() if callable(reader) else None
@@ -1789,6 +1800,60 @@ class DownloadTab(QWidget):
             _log.debug("Extension update notice: not read", exc_info=True)
             check = None
         self.extensions_bar.set_check(check)
+
+    def update_all_extensions(self) -> bool:
+        """Update every extension currently listed as pending in the update notice, off the UI thread, reporting
+        per-extension failures the same way :meth:`ExtensionsPanel.update_all` does."""
+        check = self.extensions_bar.check
+        pending = list(check.pending) if check is not None else []
+        update_fn = getattr(self._backend, "update_extension", None)
+        if not pending or not callable(update_fn) or self._stopped or self._ext_update_call is not None:
+            return False
+        backend = self._backend
+        self.extensions_bar.set_updating(True, f"Updating {len(pending)} extension(s)...")
+
+        def run():
+            failed = []
+            for p in pending:
+                try:
+                    update_fn(p.pkg)
+                except Exception as exc:  # noqa: BLE001 - the others still update; reported below
+                    failed.append(f"{p.name}: {exc}")
+            updated_check = None
+            check_fn = getattr(backend, "check_extension_updates", None)
+            if callable(check_fn):
+                try:
+                    updated_check = check_fn(auto=False)
+                except Exception:  # noqa: BLE001 - best-effort refresh of stored check
+                    _log.debug("Extension updates: post-update check failed", exc_info=True)
+            return failed, updated_check
+
+        made: list = []
+
+        def done(result) -> None:
+            failed, updated_check = result
+            if updated_check is not None:
+                self.extensions_bar.set_check(updated_check)
+            has_pending = bool(updated_check.pending) if updated_check is not None else bool(failed)
+            if failed:
+                self.extensions_bar.show_result("Not updated: " + "; ".join(failed), "bad", has_pending=has_pending)
+            else:
+                self.extensions_bar.show_result(f"Updated {len(pending)} extension(s).", "ok", has_pending=has_pending)
+
+        def on_error(message: str) -> None:
+            self.extensions_bar.show_result(message, "bad", has_pending=True)
+
+        def finished() -> None:
+            if made and made[0] in self._calls:
+                self._calls.remove(made[0])
+            self._ext_update_call = None
+            if not self._stopped:
+                self.extensions_bar.set_updating(False)
+
+        self._ext_update_call = start_call(run, done, on_error, finished)
+        made.append(self._ext_update_call)
+        self._calls.append(self._ext_update_call)
+        return True
 
     def check_extension_updates_if_due(self) -> bool:
         """The window's check at start: when the stored result is older than the schedule (and Built-in extensions is
@@ -1878,6 +1943,10 @@ class DownloadTab(QWidget):
         for call in list(self._calls):
             call.abandon()
         self._calls.clear()
+        self._running = None
+        self._ext_check_call = None
+        self._ext_update_call = None
+        self._replaced_call = None
         self.releases.stop()
         self.chapters.stop()
         self.found.stop()

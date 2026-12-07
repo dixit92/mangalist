@@ -45,7 +45,7 @@ def test_errors_are_described_without_leaking_unexpected_messages(qapp):
 def test_an_abandoned_call_delivers_nothing_and_cleans_up(qapp):
     release = threading.Event()
     got = []
-    call = start_call(lambda: release.wait(10) or "late", got.append, got.append)
+    call = start_call(lambda: release.wait(10) or "late", got.append, got.append, lambda: got.append("finished"))
     call.abandon()
     release.set()
     wait_until(qapp, lambda: call not in _ACTIVE)

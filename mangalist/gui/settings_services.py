@@ -117,13 +117,27 @@ def _qbt_fields(panel: QbittorrentPanel) -> tuple:
             panel.save_path_edit.text(), panel.remove_check.isChecked())
 
 
+def _mangapixer_mapping_edited(panel: MangaPixerPanel, cache: MangaPixerCache) -> bool:
+    """Whether the root-mapping override row differs from the selected root's stored mapping."""
+    from .mangapixer_dialog import AUTO, NONE
+
+    root_id = panel._selected_root()
+    m = cache.mapping(root_id) if root_id is not None else None
+    if m is None or not m.manual:
+        expected = (AUTO, "", False)
+    else:
+        expected = (m.library_id if m.library_id else NONE, "/".join(m.prefix), bool(m.any_kind))
+    actual = (panel.lib_combo.currentData(), panel.prefix_edit.text().strip(), panel.any_kind_check.isChecked())
+    return actual != expected
+
+
 def _mangapixer_edited(panel: MangaPixerPanel, cache: MangaPixerCache) -> bool:
-    """The connection fields differ from the stored connection (a token typed counts; the root mapping row is applied
-    with its own button and follows the selection: not counted)."""
+    """The connection fields or the root-mapping override row differ from what is stored (a token typed counts)."""
     conn = cache.connection()
     return (panel.url_edit.text().strip() != (conn.base_url or "") or bool(panel.token_edit.text().strip())
             or panel.insecure_check.isChecked() == bool(conn.verify_tls)
-            or panel.ca_edit.text().strip() != (conn.ca_file or ""))
+            or panel.ca_edit.text().strip() != (conn.ca_file or "")
+            or _mangapixer_mapping_edited(panel, cache))
 
 
 class ServicesPage(SectionPage):
@@ -798,7 +812,11 @@ class ServicesPage(SectionPage):
             return "qBittorrent's settings"
         if self.suwayomi_panel is not None and self.suwayomi_panel.has_unsaved_edits():
             return "Suwayomi's settings"
-        if self.host_panel is not None and self.host_panel.has_unsaved_edits():
+        if self.host_panel is not None and (
+            self.host_panel.has_unsaved_edits()
+            or bool(getattr(getattr(self.host_panel, "repos_editor", None), "url_edit", None)
+                    and self.host_panel.repos_editor.url_edit.text().strip())
+        ):
             return "the built-in extensions' settings"
         if self.mp_panel is not None and self._cache is not None and _mangapixer_edited(self.mp_panel, self._cache):
             return "MangaPixer's connection"

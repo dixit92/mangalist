@@ -876,3 +876,46 @@ def test_the_question_has_discard_and_keep_editing_and_keeps_by_default(qapp, mo
     assert ask_discard(None, "qBittorrent's settings") is False             # closed without a click: keep editing
     assert seen == [("Discard the changes to qBittorrent's settings?", ["Discard", "Keep editing"], "Keep editing",
                      "Keep editing")]
+
+
+def test_discard_prompt_covers_mangapixer_mapping_row_and_add_lines(qapp, db, cache, library):
+    db.add_root(str(library), "First")
+    connect_mangapixer(cache)
+
+    # 1. MangaPixer root-mapping override row edited without clicking Apply
+    asked, confirm = asking([False, True])
+    dlg, _ = make(qapp, db, cache, FakeChapterBackend(connected=False), section=SECTION_SERVICES, confirm=confirm)
+    page = dlg.pages[SECTION_SERVICES]
+    page.edit_mangapixer()
+    assert page.unsaved() == ""
+    page.mp_panel.prefix_edit.setText("Manga/Shonen")
+    assert page.unsaved() == "MangaPixer's connection"
+    dlg.reject()
+    assert asked == ["MangaPixer's connection"]
+    dlg.reject()
+
+    # 2. Library RootsEditor "add" exclusion pattern line
+    asked2, confirm2 = asking([False, True])
+    dlg2, _ = make(qapp, db, cache, FakeChapterBackend(connected=False), section=SECTION_LIBRARY, confirm=confirm2)
+    lib_page = dlg2.pages[SECTION_LIBRARY]
+    lib_page.edit_root(0)
+    assert lib_page.unsaved() == ""
+    lib_page.editor.pattern_edit.setText("Extras")
+    assert lib_page.unsaved() == "the library roots"
+    dlg2.reject()
+    assert asked2 == ["the library roots"]
+    dlg2.reject()
+
+    # 3. Built-in extensions repository "add" URL line
+    from mangalist.downloads.adapter import Backend
+
+    asked3, confirm3 = asking([False, True])
+    dlg3, _ = make(qapp, db, cache, Backend(db), section=SECTION_SERVICES, confirm=confirm3)
+    svc_page = dlg3.pages[SECTION_SERVICES]
+    svc_page.edit_extension_host()
+    assert svc_page.host_panel is not None and svc_page.unsaved() == ""
+    svc_page.host_panel.repos_editor.url_edit.setText("https://example.invalid/index.min.json")
+    assert svc_page.unsaved() == "the built-in extensions' settings"
+    dlg3.reject()
+    assert asked3 == ["the built-in extensions' settings"]
+    dlg3.reject()
