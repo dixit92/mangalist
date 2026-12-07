@@ -24,6 +24,7 @@ class ImageServer : AutoCloseable {
     val failures = AtomicInteger(0)
     val requests = AtomicInteger(0)
     val userAgents = ConcurrentHashMap.newKeySet<String>()
+    val bodies = ConcurrentHashMap<String, ByteArray>()
     private val server =
         HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
             createContext("/img/") { ex ->
@@ -33,9 +34,10 @@ class ImageServer : AutoCloseable {
                     failures.decrementAndGet()
                     ex.sendResponseHeaders(500, -1)
                 } else {
+                    val data = bodies[ex.requestURI.path] ?: PNG
                     ex.responseHeaders.add("Content-Type", "image/png")
-                    ex.sendResponseHeaders(200, PNG.size.toLong())
-                    ex.responseBody.use { it.write(PNG) }
+                    ex.sendResponseHeaders(200, data.size.toLong())
+                    ex.responseBody.use { it.write(data) }
                 }
                 ex.close()
             }

@@ -29,6 +29,7 @@ import kotlin.io.path.createDirectories
 import kotlin.io.path.deleteIfExists
 import kotlin.io.path.exists
 import kotlin.io.path.inputStream
+import kotlin.io.path.listDirectoryEntries
 import kotlin.io.path.readText
 import kotlin.io.path.writeText
 
@@ -76,10 +77,12 @@ class ExtensionRegistry(
     }
 
     /**
-     * Load every extension recorded in `installed.json` (one that fails to load is logged and skipped). A file that
-     * cannot be read as that list is moved aside (`installed.json.bad`) and the host starts with no extensions.
+     * Sweep leftover temp files from a hard kill (`new-*.jar`, `installed.json.tmp`) and load every extension
+     * recorded in `installed.json` (one that fails to load is logged and skipped). A file that cannot be read as that
+     * list is moved aside (`installed.json.bad`) and the host starts with no extensions.
      */
     fun loadInstalled() {
+        sweepTempFiles()
         if (!manifest.exists()) return
         val recorded =
             try {
@@ -98,6 +101,23 @@ class ExtensionRegistry(
             }
         }
         logger.info { "Loaded ${installed.size} extension(s), ${sources.size} source(s)" }
+    }
+
+    /** Remove leftover `new-*.jar` and `installed.json.tmp` files left behind by a hard kill mid-install. */
+    private fun sweepTempFiles() {
+        var swept = 0
+        runCatching {
+            val tmp = manifest.resolveSibling(manifest.fileName.toString() + ".tmp")
+            if (Files.isRegularFile(tmp) && tmp.deleteIfExists()) swept++
+        }.onFailure { logger.warn(it) { "Could not sweep ${manifest.fileName}.tmp" } }
+        runCatching {
+            root.listDirectoryEntries("new-*.jar").forEach { stale ->
+                runCatching {
+                    if (Files.isRegularFile(stale) && stale.deleteIfExists()) swept++
+                }.onFailure { logger.warn(it) { "Could not sweep ${stale.fileName}" } }
+            }
+        }.onFailure { logger.warn(it) { "Could not list $root while sweeping temp files" } }
+        if (swept > 0) logger.info { "Swept $swept leftover extension temp file(s)" }
     }
 
     /** Make every installed extension's sources again (new instances; their headers pick up the current User-Agent). */
