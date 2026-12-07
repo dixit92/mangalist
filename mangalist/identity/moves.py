@@ -366,16 +366,26 @@ def pair_after_the_fact(db, *, signer: Optional[Signer] = None, now: Optional[da
                             " mtime_ns = ?", (n.signature, n.id, n.size, n.mtime_ns))
 
     old_count = Counter(o.signature for o in olds)
+    max_unsigned_scan_by_size: Dict[int, int] = {}
+    by_sig_size: Dict[Tuple[str, int], List[Archive]] = defaultdict(list)
+    for n in news:
+        if n.signature is None:
+            prev = max_unsigned_scan_by_size.get(n.size)
+            if prev is None or n.first_seen_scan > prev:
+                max_unsigned_scan_by_size[n.size] = n.first_seen_scan
+        else:
+            by_sig_size[(n.signature, n.size)].append(n)
     decisions = []
     for old in olds:
         if old_count[old.signature] != 1:
             out.ambiguous += 1
             continue
-        if any(n.signature is None and n.size == old.size and n.first_seen_scan > old.last_seen_scan for n in news):
+        max_unsigned = max_unsigned_scan_by_size.get(old.size)
+        if max_unsigned is not None and max_unsigned > old.last_seen_scan:
             out.waiting += 1
             continue
-        eligible = [n for n in news if n.signature == old.signature and n.size == old.size
-                    and n.first_seen_scan > old.last_seen_scan and n.id != old.id]
+        eligible = [n for n in by_sig_size.get((old.signature, old.size), ())
+                    if n.first_seen_scan > old.last_seen_scan and n.id != old.id]
         if len(eligible) == 1:
             decisions.append((old, eligible[0]))
         elif len(eligible) > 1:
