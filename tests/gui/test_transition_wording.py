@@ -114,7 +114,7 @@ def test_the_chapters_panel_messages_name_the_extension_host(qapp, panels):
     assert panel.send_blocker() == "no series found in the extension host yet"
     assert_builtin_wording(shown_texts(panel))
     backend.lookup_error = "The extension host could not be reached"
-    panel.open_series(4, "Example Webcomic", MISSING, ("Example Webcomic",), force=True)
+    panel.open_series(5, "Example Webcomic", MISSING, ("Example Webcomic",))
     settle(qapp, panel)
     assert "The extension host could not be asked" in panel.message_label.text()
     assert_builtin_wording(shown_texts(panel))

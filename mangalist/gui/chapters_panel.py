@@ -1028,11 +1028,11 @@ class ChaptersPanel(QWidget):
         lookup = self.lookup
         assert lookup is not None and lookup.match is not None
         groups = sorted({_group_name(ch.scanlator) for ch in picks})
-        return self._w(f"Send {len(picks)} chapter{'s' if len(picks) != 1 else ''} of \"{self._title}\" to Suwayomi?\n\n"
-                       f"Chapters: {numbers_text([ch.number for ch in picks])}\n"
-                       f"From: {lookup.source_name} ({', '.join(groups)})\n"
-                       f"Filed into: {target_dir}\n\n"
-                       "Suwayomi downloads them; MangaList files each one under its naming scheme at the next check.")
+        return (f"Send {len(picks)} chapter{'s' if len(picks) != 1 else ''} of \"{self._title}\" to the extension host?\n\n"
+                f"Chapters: {numbers_text([ch.number for ch in picks])}\n"
+                f"From: {lookup.source_name} ({', '.join(groups)})\n"
+                f"Filed into: {target_dir}\n\n"
+                "The extension host downloads them; MangaList files each one under its naming scheme at the next check.")
 
     def send_selected(self) -> bool:
         if self.send_blocker() is not None:

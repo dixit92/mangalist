@@ -132,8 +132,8 @@ def test_cancel_works_when_the_program_cannot_be_asked(cledger, sent, suwa, down
     assert cr.cancel(cledger.store, suwa, [sent[0].id]) == 1
     got = cledger.get(sent[0].id)
     assert got.status == S.CANCELLED and "the extension host could not be asked" in got.error and "may still download" in got.error
-    assert cr.cancel(cledger.store, None, [sent[1].id], backend="suwayomi") == 1
-    assert "Suwayomi was not asked" in cledger.get(sent[1].id).error
+    assert cr.cancel(cledger.store, None, [sent[1].id], backend="extensions") == 1
+    assert "the extension host was not asked" in cledger.get(sent[1].id).error
 
 
 def test_the_backend_wraps_retry_and_cancel(db, cledger, sent, suwa, downloads, clock, monkeypatch):
