@@ -118,15 +118,13 @@ def wire(db, series, tmp_path, *, qbittorrent=True, suwayomi=False) -> Wired:
     sid, folder = series
     holder: list = []
     backend = Backend(db, search=search, nyaa_client=nyaa, client_factory=lambda conn: qbt,
-                      chapter_client_factory=lambda conn: fake_suwayomi,
+                      chapter_client_factory=(lambda conn: fake_suwayomi) if suwayomi else (lambda conn: None),
                       wanted=lambda db_, root_ids=None: holder[0].wanted(db_, root_ids))
-    # the chapter program of these tests is the fake Suwayomi, set up or not: chosen, not the fresh-install default
-    backend.suwayomi.set_backend(CHAPTER_BACKEND_SUWAYOMI)
     if qbittorrent:
         backend.ledger.save_connection(QbtConnection("http://qbt.example:8080", "owner", "pw"))
         backend.ledger.set_save_path(str(save))
-    if suwayomi:
-        backend.suwayomi.save_connection(SuwayomiConnection("http://suwayomi.example:4567"))
+    if not suwayomi:
+        backend.suwayomi.connection = lambda: None
     w = Wired(backend, search, nyaa, qbt, fake_suwayomi, sid, folder)
     holder.append(w)
     return w

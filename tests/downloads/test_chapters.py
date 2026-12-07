@@ -265,18 +265,9 @@ def test_chapter_downloads_are_outside_the_budget(db, cledger, cseries):
 
 # --- Suwayomi's settings ---------------------------------------------------------------------------------------------
 
-def test_connection_is_kept_out_of_settings(db):
-    from mangalist import config  # noqa: F401 - config.load() copies every settings key around
-    from mangalist.downloads.contracts import SuwayomiConnection
-
+def test_sources_and_series_choices_in_settings(db):
     store = SuwayomiSettings(db)
-    store.set_backend("suwayomi")           # Suwayomi's own settings: chosen (a fresh install has the host's connection)
-    assert store.connection() is None
-    store.save_connection(SuwayomiConnection("http://suwa:4567", "owner", "pw-secret", "/data/suwayomi/downloads"))
-    conn = store.connection()
-    assert (conn.base_url, conn.username, conn.password, conn.download_dir) == \
-        ("http://suwa:4567", "owner", "pw-secret", "/data/suwayomi/downloads")
-    assert "pw-secret" not in str(db.all_settings())
+    assert store.connection().backend == "extensions"
     assert store.sources() is None
     store.set_sources([MANGADEX.id, WEEB.id, MANGADEX.id, " "])
     assert store.sources() == [MANGADEX.id, WEEB.id]
@@ -284,8 +275,6 @@ def test_connection_is_kept_out_of_settings(db):
                                                                                  "source_id": WEEB.id}
     assert store.set_series_choice(7, group=None) == {"source_id": WEEB.id}
     assert SuwayomiSettings(db).series_choice(7) == {"source_id": WEEB.id}
-    store.forget_connection()
-    assert store.connection() is None
 
 
 def test_the_default_is_mangadex_in_the_owners_languages_not_every_language():

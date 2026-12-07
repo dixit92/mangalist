@@ -413,16 +413,7 @@ class FakeScans:
         return self.answer
 
 
-def suwayomi_chosen(db) -> None:
-    """Suwayomi as the chapter program, chosen (a fresh install is on the built-in extensions): a source without its
-    program's name is stored under the chosen program's key."""
-    from mangalist.store.downloads import SuwayomiSettings
-
-    SuwayomiSettings(db).set_backend("suwayomi")
-
-
 def test_adding_makes_the_folder_the_row_the_confirmed_match_and_the_source(db, root, library):
-    suwayomi_chosen(db)
     info = A.info_from_mu(mu_record(1000), A.mangadex_from_record(md_body(mu="rst")))
     source = A.SourceChoice("5511", "MangaDex (EN)", 77, "Made Up English")
     scans = FakeScans()
@@ -438,7 +429,7 @@ def test_adding_makes_the_folder_the_row_the_confirmed_match_and_the_source(db, 
     assert cached["mu_id"] == 1000 and cached["mu_confirmed"] is True and cached["licensed"] is True
     assert cached["mu_score"] == 0.0 and cached["mu_band"] is None and cached["scan_latest_chapter"] == 42.0
     assert cached["mu_associated"][0] == "Made Up Series"
-    choice = db.get_meta(f"suwayomi.series.{out.series_id}")
+    choice = db.get_meta(f"extensions.series.{out.series_id}")
     assert '"how": "mangadex-id"' in choice and '"manga_id": 77' in choice and '"source_id": "5511"' in choice
     assert scans.calls == [[out.series_id]]
 
@@ -447,7 +438,6 @@ def test_the_next_scan_keeps_the_choices(db, root, library):
     from mangalist.scanner import scan_root
     from mangalist.store.series import seen_from_entries
 
-    suwayomi_chosen(db)
     info = A.info_from_mu(mu_record(1000))
     out = A.add_series(db, root, "Made Up Series", info, source=A.SourceChoice("5511", "MangaDex", 77, "T"))
     entries = scan_root(library, root_id=root.id)
@@ -455,15 +445,14 @@ def test_the_next_scan_keeps_the_choices(db, root, library):
     db.record_scan(root.id, library.resolve(), seen_from_entries(library.resolve(), entries))
     row = db.series_for_folder(out.folder)
     assert row.id == out.series_id and row.mu_id == 1000 and row.mu_confirmed
-    assert db.get_meta(f"suwayomi.series.{out.series_id}") is not None
+    assert db.get_meta(f"extensions.series.{out.series_id}") is not None
 
 
 def test_a_series_without_a_match_records_no_link(db, root):
-    suwayomi_chosen(db)
     info = A.info_from_mangadex(A.mangadex_from_record(md_body(mu=None)))
     out = A.add_series(db, root, "Made Up Series", info, source=A.SourceChoice("5511", "MangaDex", 77, "T"))
     assert mu_cache.load_entry(out.folder) is None
-    assert db.get_meta(f"suwayomi.series.{out.series_id}") is not None
+    assert db.get_meta(f"extensions.series.{out.series_id}") is not None
 
 
 def test_failures_after_the_folder_exists_are_notes_not_errors(db, root, monkeypatch):
@@ -515,9 +504,6 @@ def test_the_source_is_found_by_the_mangadex_id_and_never_written(db):
         def close(self):
             self.closed = True
 
-    SuwayomiSettings(db).set_backend("suwayomi")                  # chosen, and not set up yet
-    assert "not set up" in A.find_mangadex_source(db, UUID, client_factory=lambda c: Client()).note
-    SuwayomiSettings(db).save_connection(SuwayomiConnection(base_url="http://suwayomi.invalid:4567"))
     client = Client()
     out = A.find_mangadex_source(db, UUID, client_factory=lambda c: client)
     assert out.choice == A.SourceChoice("5511", out.choice.source_name, 77, "Made Up English")
@@ -527,15 +513,11 @@ def test_the_source_is_found_by_the_mangadex_id_and_never_written(db):
 
 def test_suwayomi_that_fails_or_lacks_the_series_is_a_note(db):
     from mangalist.downloads.contracts import SuwayomiSource
-    from mangalist.services.suwayomi import SuwayomiError
-    from mangalist.downloads.contracts import SuwayomiConnection
-    from mangalist.store.downloads import SuwayomiSettings
-
-    SuwayomiSettings(db).save_connection(SuwayomiConnection(base_url="http://suwayomi.invalid:4567"))
+    from mangalist.services.extensions.compat import ChapterClientError
 
     class Down:
         def sources(self):
-            raise SuwayomiError("unreachable")
+            raise ChapterClientError("unreachable")
 
     class Empty:
         def sources(self):

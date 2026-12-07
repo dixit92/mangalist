@@ -20,7 +20,16 @@ from mangalist.store.downloads import DownloadLedger
 from .fakes import data, long_ago, scan
 from .suwayomi_fakes import MANGA, MANGADEX, FakeNamer, FakeSuwayomi, chapter
 
-FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "suwayomi"
+SAMPLE_COMICINFO = (
+    b"<?xml version='1.0' encoding='UTF-8' ?>\n"
+    b'<ComicInfo xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">\n'
+    b"  <Title>Vol.1 Ch.1 - Example Title 1</Title>\n"
+    b"  <Series>Example Manga</Series>\n"
+    b"  <Number>1</Number>\n"
+    b"  <Translator>Alpha Scans</Translator>\n"
+    b"  <Web>https://mangadex.org/chapter/00000000-0000-4000-8000-0000000c0001</Web>\n"
+    b"</ComicInfo>\n"
+)
 
 
 @pytest.fixture
@@ -90,7 +99,7 @@ def test_recorded_layout_and_comicinfo(tmp_path):
     cbz = tmp_path / "c.cbz"
     with zipfile.ZipFile(cbz, "w") as zf:
         zf.writestr("001.png", b"x")
-        zf.writestr("ComicInfo.xml", (FIXTURES / "ComicInfo.xml").read_bytes())
+        zf.writestr("ComicInfo.xml", SAMPLE_COMICINFO)
     info = read_comicinfo(str(cbz))
     assert (info.number, info.title, info.series, info.translator) == \
         ("1", "Vol.1 Ch.1 - Example Title 1", "Example Manga", "Alpha Scans")

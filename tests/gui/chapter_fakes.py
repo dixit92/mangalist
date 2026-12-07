@@ -9,8 +9,15 @@ from dataclasses import replace
 from typing import List, Optional
 
 from mangalist.downloads import chapters as chm
-from mangalist.downloads.contracts import TOOL_SUWAYOMI, DownloadRecord, DownloadStatus, Placement
-from mangalist.gui.downloads_backend import BackendError, SuwayomiCheck, SuwayomiSettingsView
+from mangalist.downloads.contracts import (
+    CHAPTER_BACKEND_EXTENSIONS,
+    TOOL_SUWAYOMI,
+    DownloadRecord,
+    DownloadStatus,
+    Placement,
+)
+from mangalist.gui.downloads_backend import BackendError, ExtensionHostCheck
+from mangalist.store.downloads import ExtensionHostConfig
 
 from ..downloads.suwayomi_fakes import MANGA, MANGADEX, WEEB, chapter
 from .conftest import FakeBackend
@@ -45,14 +52,17 @@ def lookup_for(series_id: int, missing, *, match: Optional[chm.MangaMatch] = Non
 class FakeChapterBackend(FakeBackend):
     def __init__(self, *, connected: bool = True, **kw):
         super().__init__(**kw)
-        self.view = (SuwayomiSettingsView(base_url="http://192.0.2.10:4567", username="owner", has_password=True,
-                                          download_dir="/data/appdata/suwayomi/downloads") if connected
-                     else SuwayomiSettingsView())
-        self.suwayomi_saved: List[tuple] = []
-        self.suwayomi_tested: List[tuple] = []
-        self.suwayomi_test_error: Optional[str] = None
-        self.check = SuwayomiCheck(version="v2.4.2366", flaresolverr=True, flaresolverr_url="http://192.0.2.10:8191",
-                                   folder_found=True)
+        self.host_config = (ExtensionHostConfig(url="http://127.0.0.1:4570",
+                                                downloads_path="/data/appdata/extension-host/downloads") if connected
+                            else ExtensionHostConfig(url=""))
+        self.host_saved: List[ExtensionHostConfig] = []
+        self.host_tested: int = 0
+        self.host_test_error: Optional[str] = None
+        self.check = ExtensionHostCheck(version="0.1.0", sources=2, extensions=2,
+                                        downloads_path="/data/appdata/extension-host/downloads",
+                                        files_from="/data/appdata/extension-host/downloads",
+                                        folder_found=True, flaresolverr=True,
+                                        flaresolverr_url="http://192.0.2.10:8191")
         self.installed = [MANGADEX, WEEB]
         self.allowed: Optional[List[str]] = None
         self.sources_error: Optional[str] = None
@@ -72,21 +82,24 @@ class FakeChapterBackend(FakeBackend):
         self.newer_found = ("42", "43")               # Check for new chapters: the source's after the newest held
 
     # --- Settings ---
+    def chapter_backend(self):
+        return CHAPTER_BACKEND_EXTENSIONS
+
     def suwayomi_ready(self):
-        return bool(self.view.base_url)
+        return bool(self.host_config.url)
 
-    def load_suwayomi(self):
-        return self.view
+    def load_extension_host(self):
+        return self.host_config
 
-    def save_suwayomi(self, view, password):
-        self.suwayomi_saved.append((view, password))
-        self.view = replace(view, has_password=view.has_password or bool(password))
+    def save_extension_host(self, config):
+        self.host_saved.append(config)
+        self.host_config = config
 
-    def test_suwayomi(self, view, password):
+    def test_extension_host(self, config=None):
         self.threads.append(threading.get_ident())
-        self.suwayomi_tested.append((view, password))
-        if self.suwayomi_test_error:
-            raise BackendError(self.suwayomi_test_error)
+        self.host_tested += 1
+        if self.host_test_error:
+            raise BackendError(self.host_test_error)
         return self.check
 
     def suwayomi_sources(self):
@@ -164,33 +177,24 @@ class FakeChapterBackend(FakeBackend):
 
 
 def chapter_record(id, series_id, number, *, status=DownloadStatus.SENT, group="Alpha Scans", batch="b1",
-                   source="MangaDex (EN)", error=None) -> DownloadRecord:
+                   source="MangaDex (EN)", error=None, backend=CHAPTER_BACKEND_EXTENSIONS) -> DownloadRecord:
     return DownloadRecord(id=id, series_id=series_id, info_hash=str(id), title=f"Vol.1 Ch.{number} - Example",
                           wanted_volumes=(), target_dir=FOLDER, status=status,
                           created_at="2026-10-10T10:00:00+00:00", updated_at="2026-10-10T10:05:00+00:00", error=error,
-                          tool=TOOL_SUWAYOMI, wanted_chapters=(number,), batch=batch, source=source, group=group)
+                          tool=TOOL_SUWAYOMI, wanted_chapters=(number,), batch=batch, source=source, group=group,
+                          backend=backend)
 
 
 class SwitchableChapterBackend(FakeChapterBackend):
-    """The fake with the chapter backend choice (``chapter_backend`` / ``set_chapter_backend``, refused with ``refuse``)
-    and the program's download queue (``queue_items``; transition fixes, 2026-10-24)."""
+    """Fake chapter backend with download queue support."""
 
-    def __init__(self, key: str = "suwayomi", **kw):
+    def __init__(self, key: str = CHAPTER_BACKEND_EXTENSIONS, **kw):
         super().__init__(**kw)
-        self.key = key
-        self.refuse: Optional[str] = None
+        self.key = CHAPTER_BACKEND_EXTENSIONS
         self.queue_items: list = []
         self.queue_error: Optional[str] = None
-        self.sources_for: dict = {}             # backend key -> the (source, allowed) rows that program answers
+        self.sources_for: dict = {}
         self.source_calls: List[str] = []
-
-    def chapter_backend(self):
-        return self.key
-
-    def set_chapter_backend(self, key):
-        if self.refuse:
-            raise BackendError(self.refuse)
-        self.key = key
 
     def suwayomi_sources(self):
         self.source_calls.append(self.key)

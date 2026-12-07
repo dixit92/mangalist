@@ -88,33 +88,18 @@ def test_the_switch(value, mode):
 
 
 def test_a_fresh_install_runs_the_host(tmp_path, settings):
-    """Nothing chosen is the built-in extensions (the default since 2026.11.2): the host runs from the first tick."""
+    """Built-in extensions is the sole chapter backend: the host runs from the first tick."""
     assert settings.backend() == CHAPTER_BACKEND_EXTENSIONS
     sup, spawned, _clock = make(tmp_path, settings)
     sup.tick()
-    assert len(spawned) == 1 and spawned[0].args[0] == BIN and sup.last_why == "Built-in extensions chosen"
-
-
-def test_runs_only_while_built_in_extensions_are_chosen(tmp_path, settings):
-    settings.set_backend(CHAPTER_BACKEND_SUWAYOMI)
-    sup, spawned, _clock = make(tmp_path, settings)
-    sup.tick()
-    assert spawned == [] and sup.last_why == "chapter downloads go through Suwayomi"
-    settings.set_backend(CHAPTER_BACKEND_EXTENSIONS)
-    sup.tick()
-    assert len(spawned) == 1 and spawned[0].args[0] == BIN
+    assert len(spawned) == 1 and spawned[0].args[0] == BIN and sup.last_why == "Built-in extensions"
     assert (tmp_path / "config" / "extension-host" / "downloads").is_dir()
-    # the folder MangaList files from is known from the start
     assert settings.extension_host().downloads_path == str(tmp_path / "config" / "extension-host" / "downloads")
     sup.tick()
     assert len(spawned) == 1                                   # running: nothing to do
-    settings.set_backend(CHAPTER_BACKEND_SUWAYOMI)
-    sup.tick()
-    assert spawned[0].terminated and sup.process is None
 
 
 def test_a_changed_option_restarts_the_host(tmp_path, settings):
-    settings.set_backend(CHAPTER_BACKEND_EXTENSIONS)
     sup, spawned, _clock = make(tmp_path, settings)
     sup.tick()
     settings.save_extension_host(ExtensionHostConfig(flaresolverr_url="http://192.168.2.50:8191"))
@@ -123,7 +108,6 @@ def test_a_changed_option_restarts_the_host(tmp_path, settings):
 
 
 def test_an_exited_host_is_started_again_with_a_pause_when_it_keeps_failing(tmp_path, settings):
-    settings.set_backend(CHAPTER_BACKEND_EXTENSIONS)
     sup, spawned, clock = make(tmp_path, settings)
     sup.tick()
     spawned[-1].returncode = 1                                 # crashed after a long run: at once
@@ -146,23 +130,20 @@ def test_an_exited_host_is_started_again_with_a_pause_when_it_keeps_failing(tmp_
 def test_always_on_and_off_by_the_switch(tmp_path, settings):
     sup, spawned, _clock = make(tmp_path, settings, env={sv.ENV_SWITCH: "1"})
     sup.tick()
-    assert len(spawned) == 1                                   # Suwayomi chosen, but forced on
+    assert len(spawned) == 1
     sup, spawned, _clock = make(tmp_path, settings, env={sv.ENV_SWITCH: "0"})
-    settings.set_backend(CHAPTER_BACKEND_EXTENSIONS)
     sup.tick()
     assert spawned == []
 
 
-def test_no_database_yet_means_not_running(tmp_path, monkeypatch):
+def test_no_database_yet_does_not_create_one(tmp_path, monkeypatch):
     store.reset_stores()
     monkeypatch.setenv("MANGALIST_DATA_DIR", str(tmp_path / "fresh"))
     want = sv.wanted(tmp_path / "fresh", env={})
-    assert not want.run and not (tmp_path / "fresh" / "mangalist.db").exists()
+    assert want.run and not (tmp_path / "fresh" / "mangalist.db").exists()
 
 
 def test_a_binary_that_cannot_start_waits(tmp_path, settings):
-    settings.set_backend(CHAPTER_BACKEND_EXTENSIONS)
-
     def spawn(args, env=None, **_streams):
         raise FileNotFoundError(args[0])
 
@@ -186,7 +167,6 @@ def test_the_settings_are_read_without_migrating_the_database(tmp_path, monkeypa
     assert sqlite3.connect(db).execute("PRAGMA user_version").fetchone()[0] == 0     # nothing migrated
     store.reset_stores()
     real = SuwayomiSettings(store.get_store(db))
-    real.set_backend(CHAPTER_BACKEND_EXTENSIONS)
     real.save_extension_host(ExtensionHostConfig(url="http://127.0.0.1:4571"))
     mine = sv._open_settings(data)
     assert mine.builtin and mine.extension_host().url == "http://127.0.0.1:4571"
@@ -213,7 +193,6 @@ def test_every_repository_of_the_list_is_passed_and_the_environment_may_name_sev
 
 
 def test_a_changed_repository_list_alone_does_not_restart_the_host(tmp_path, settings):
-    settings.set_backend(CHAPTER_BACKEND_EXTENSIONS)
     sup, spawned, _clock = make(tmp_path, settings)
     sup.tick()
     # added through the host's API from Settings: the running host has it already
@@ -237,46 +216,9 @@ def test_the_host_starts_in_a_utf8_locale(tmp_path):
 
 
 def test_the_supervisor_spawns_the_host_with_the_utf8_environment(tmp_path, settings):
-    settings.set_backend(CHAPTER_BACKEND_EXTENSIONS)
     sup, spawned, _clock = make(tmp_path, settings, env={"LANG": "en_US.UTF-8"})
     sup.tick()
     assert len(spawned) == 1 and spawned[0].env["LC_ALL"] == spawned[0].env["LANG"] == "C.UTF-8"
-
-
-# --- the transition fixes (2026-10-24) -------------------------------------------------------------------------------
-
-def test_on_demand_while_suwayomi_is_chosen_and_stopped_again_after(tmp_path, settings):
-    """Audit C1: the Extensions page, a test or a carry-over asks for the host; 30 minutes after, it stops."""
-    from datetime import datetime, timedelta, timezone
-
-    from mangalist.services.extensions import on_demand
-
-    settings.set_backend(CHAPTER_BACKEND_SUWAYOMI)
-    sup, spawned, _clock = make(tmp_path, settings)
-    sup.tick()
-    assert spawned == []
-    on_demand.request(settings.store)
-    sup.tick()
-    assert len(spawned) == 1 and sup.last_why.startswith("on demand")
-    past = datetime.now(timezone.utc) - timedelta(minutes=on_demand.ON_DEMAND_MINUTES + 1)
-    settings.store.set_meta(on_demand.META_UNTIL, past.isoformat())
-    sup.tick()
-    assert spawned[0].terminated and sup.process is None
-
-
-def test_runs_while_a_chapter_download_of_the_host_is_to_be_finished(tmp_path, settings):
-    """Audit C2: with Suwayomi chosen again, a host record still filed (its copy not deleted) is finished by the host."""
-    with settings.store.connect() as con:
-        con.execute("INSERT INTO ledger (created_at, updated_at, request, tool, status, external_ref, backend)"
-                    " VALUES ('t', 't', '{}', 'suwayomi', 'filed', '5', 'extensions')")
-    settings.set_backend(CHAPTER_BACKEND_SUWAYOMI)
-    sup, spawned, _clock = make(tmp_path, settings)
-    sup.tick()
-    assert len(spawned) == 1 and "1 chapter download(s) of the host" in sup.last_why
-    with settings.store.connect() as con:
-        con.execute("UPDATE ledger SET status = 'removed'")
-    sup.tick()
-    assert spawned[0].terminated
 
 
 def test_the_downloads_folder_on_the_data_share_when_it_is_there(tmp_path, settings):
@@ -287,7 +229,6 @@ def test_the_downloads_folder_on_the_data_share_when_it_is_there(tmp_path, setti
     assert sv.downloads_folder(tmp_path / "config", env) == tmp_path / "config" / "extension-host" / "downloads"
     share.mkdir(parents=True)
     assert sv.downloads_folder(tmp_path / "config", env) == wanted
-    settings.set_backend(CHAPTER_BACKEND_EXTENSIONS)
     sup, spawned, _clock = make(tmp_path, settings, env=env)
     sup.tick()
     args = spawned[0].args
@@ -300,7 +241,6 @@ def test_the_downloads_folder_moves_only_once_the_old_one_holds_no_chapter(tmp_p
     cbz = old / "mangas" / "MangaDex (EN)" / "Title" / "Ch.1.cbz"
     cbz.parent.mkdir(parents=True)
     cbz.write_bytes(b"x")
-    settings.set_backend(CHAPTER_BACKEND_EXTENSIONS)
     settings.learn_downloads_path(str(old))
     (tmp_path / "share").mkdir()
     env = {sv.ENV_DOWNLOADS: str(tmp_path / "share" / "dl")}
@@ -376,7 +316,6 @@ def test_the_settings_folder_is_what_the_host_is_started_with_and_a_change_resta
     share = tmp_path / "share"
     share.mkdir()
     env = {sv.ENV_DOWNLOADS: str(share / "from-env")}
-    settings.set_backend(CHAPTER_BACKEND_EXTENSIONS)
     sup, spawned, _clock = make(tmp_path, settings, env=env)
     sup.tick()
     args = spawned[0].args
@@ -393,7 +332,6 @@ def test_the_settings_folder_is_what_the_host_is_started_with_and_a_change_resta
 def test_an_unusable_settings_folder_is_said_and_the_env_var_is_used(tmp_path, settings):
     share = tmp_path / "share"
     share.mkdir()
-    settings.set_backend(CHAPTER_BACKEND_EXTENSIONS)
     settings.save_extension_host(ExtensionHostConfig(host_downloads=str(tmp_path / "nowhere" / "x" / "dl")))
     want = sv.wanted(tmp_path / "config", env={sv.ENV_DOWNLOADS: str(share / "dl")}, open_settings=lambda: settings)
     assert want.downloads == str(share / "dl") and "do not exist" in want.why

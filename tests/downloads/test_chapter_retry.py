@@ -138,10 +138,7 @@ def test_cancel_works_when_the_program_cannot_be_asked(cledger, sent, suwa, down
 
 def test_the_backend_wraps_retry_and_cancel(db, cledger, sent, suwa, downloads, clock, monkeypatch):
     from mangalist.downloads.adapter import Backend
-    from mangalist.downloads.contracts import SuwayomiConnection
-    from mangalist.store.downloads import SuwayomiSettings
 
-    SuwayomiSettings(db).save_connection(SuwayomiConnection(base_url="http://suwayomi.invalid:4567"))
     give_up(suwa)
     run(suwa, cledger, downloads)
     backend = Backend(db)
@@ -152,7 +149,7 @@ def test_the_backend_wraps_retry_and_cancel(db, cledger, sent, suwa, downloads, 
     assert backend.cancel_chapter_downloads([sent[1].id]) == 1          # queued again, still cancellable
     with pytest.raises(BackendError, match="no longer on its way"):
         backend.cancel_chapter_downloads([sent[1].id])
-    SuwayomiSettings(db).forget_connection()
+    monkeypatch.setattr(backend.suwayomi, "connection", lambda: None)
     with pytest.raises(BackendError, match="not set up"):
         backend.retry_chapter_downloads([sent[0].id])
     assert backend.cancel_chapter_downloads([sent[0].id]) == 1          # cancelled without asking anyone

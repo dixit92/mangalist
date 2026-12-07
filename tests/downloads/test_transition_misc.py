@@ -48,48 +48,19 @@ def test_names_on_windows_for_the_hosts_files():
     assert long_path("\\\\server\\share\\" + "b" * 300, nt=True).startswith("\\\\?\\UNC\\") or os.name != "nt"
 
 
-def test_no_switch_while_a_find_pass_holds_the_programs_client(db):
-    from mangalist.downloads import finder
-    from mangalist.downloads.adapter import Backend
-    from mangalist.gui.downloads_backend import BackendError
-
-    backend = Backend(db)
-    backend.suwayomi.set_backend(SUW)            # a switch needs the other program chosen (a fresh install is on EXT)
-    with finder._PASS:
-        with pytest.raises(BackendError, match="a find pass is running"):
-            backend.set_chapter_backend(EXT)
-    backend.set_chapter_backend(EXT)
-    assert backend.chapter_backend() == EXT
-
-
-def test_the_other_programs_records_wait_without_failing_the_job(db, tmp_path, cseries):
-    """Host chosen; a Suwayomi chapter filed before the switch still waits for Suwayomi to delete its copy, and Suwayomi
-    is stopped: the job says so, and is not an error."""
-    from mangalist.downloads import chapters as chm
+def test_legacy_suwayomi_records_are_skipped_without_failing_the_job(db, tmp_path, cseries):
+    """Historical active ledger records tagged backend='suwayomi' are skipped cleanly without crashing."""
     from mangalist.headless.downloads_job import chapters_pass
     from mangalist.headless.jobs import JobContext
 
     sid, folder = cseries
-    downloads = tmp_path / "suwayomi" / "downloads"
-    (downloads / "mangas").mkdir(parents=True)
-    suwa = FakeSuwayomi(downloads, chapters=[chapter(4, "4")])
     ledger = DownloadLedger(db, tool=TOOL_SUWAYOMI)
-    (rec,) = chm.send_chapters(suwa, ledger, sid, chm.MangaMatch(MANGADEX, MANGA, chm.HOW_MANGADEX), suwa.chapter_list,
-                               str(folder)).records
+    (rec,), _ = ledger.create_chapters(
+        sid, [chapter(4, "4")], source=MANGADEX, manga=MANGA, target_dir=str(folder), batch="b1", backend=SUW)
     assert rec.backend == SUW
-    settings = SuwayomiSettings(db)
-    settings.save_connection(SuwayomiConnection(base_url="http://suwayomi.invalid:4567", download_dir=str(downloads)))
-    settings.set_backend(EXT)
-    suwa.unreachable = True
     asked = []
-
-    def factory(conn):
-        asked.append(conn.backend)
-        return suwa
-
-    report, note = chapters_pass(JobContext(), DownloadLedger(db), chapter_client_factory=factory)
-    assert asked == [SUW] and note is None and report.error is None
-    assert report.waiting and "could not be asked" in report.waiting[0][1]
+    report, note = chapters_pass(JobContext(), DownloadLedger(db), chapter_client_factory=lambda c: asked.append(c))
+    assert asked == [] and report is None and "legacy Suwayomi" in note
     assert ledger.get(rec.id).status == S.SENT
 
 
