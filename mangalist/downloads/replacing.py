@@ -215,11 +215,54 @@ def purge_superseded_expired(db, *, journal=None, now=None) -> List[int]:
     return purged
 
 
+def held_volume_sizes(db, series, series_dir: str) -> Dict[str, int]:
+    """Byte sizes of the owner's pure single-volume files in *series*, keyed by normalized volume string (e.g. ``'10'``)."""
+    from ..parsing.model import plain
+
+    sizes: Dict[str, int] = {}
+    for f in held_files(db, series, series_dir):
+        if not f.pure or len(f.volumes) != 1:
+            continue
+        try:
+            st = os.stat(f.path)
+        except OSError:
+            continue
+        if st.st_size > 0:
+            vol = next(iter(f.volumes))
+            sizes[plain(vol)] = st.st_size
+    return sizes
+
+
+def identical_volumes(selection, held_sizes: Dict[str, int]) -> Set[str]:
+    """Volumes in *selection* (a readable :class:`~mangalist.downloads.partial.PackSelection`) whose single-volume
+    archive has the exact same byte size as the owner's held copy in *held_sizes*. Returns normalized volume strings."""
+    from ..parsing.model import plain, to_decimal
+
+    if selection is None or not getattr(selection, "readable", False) or not held_sizes:
+        return set()
+    by_dec: Dict[Decimal, int] = {}
+    for k, sz in held_sizes.items():
+        d = to_decimal(k)
+        if d is not None and isinstance(sz, int) and sz > 0:
+            by_dec[d] = sz
+    if not by_dec:
+        return set()
+    same: Set[str] = set()
+    for f in selection.files:
+        if len(f.volumes) == 1 and f.size > 0:
+            d = to_decimal(f.volumes[0])
+            if d is not None and by_dec.get(d) == f.size:
+                same.add(plain(d))
+    return same
+
+
 __all__ = [
     "HeldFile",
     "ReplacementPlan",
     "held_files",
+    "held_volume_sizes",
     "held_volumes_except",
+    "identical_volumes",
     "plan_replacement",
     "purge_superseded_expired",
     "restore_unfiled",

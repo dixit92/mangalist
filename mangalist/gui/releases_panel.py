@@ -364,6 +364,8 @@ class ReleasesPanel(QWidget):
         self._usable: List[NyaaCandidate] = []              # ... the main table's
         self._others: List[NyaaCandidate] = []              # ... and the Other releases section's (other=True)
         self._chosen: Dict[str, Tuple[str, ...]] = {}       # an other release's volumes the owner chose, by info hash
+        self._user_chose: Set[str] = set()                  # info hashes whose volumes the owner explicitly edited
+        self._held_sizes: Optional[Dict[str, int]] = None   # lazy cache of held volume byte sizes for current target
         self._others_open = False                           # the section is collapsed by default
         self._open_others_next: Optional[int] = None        # "Search releases...": open it with this series' results
         self._switching = False                             # one selection across the two tables
@@ -663,6 +665,8 @@ class ReleasesPanel(QWidget):
         self._background = []
         self._candidates = []
         self._usable, self._others, self._chosen = [], [], {}
+        self._user_chose = set()
+        self._held_sizes = None
         self._placement = None
         self._placement_error = None
         self._search_state = "idle"
@@ -798,6 +802,7 @@ class ReleasesPanel(QWidget):
         self._others = [c for c in candidates if getattr(c, "other", False)]
         self._candidates = self._usable + self._others
         self._chosen = {c.info_hash: release_volumes(c) for c in self._others}
+        self._user_chose = set()
         self.table.setRowCount(len(self._usable))
         for row, candidate in enumerate(self._usable):
             self._fill_row(row, candidate)
@@ -971,6 +976,7 @@ class ReleasesPanel(QWidget):
         allowed = release_volumes(candidate)
         picked = {to_decimal(v) for v in volumes} - {None}
         self._chosen[candidate.info_hash] = tuple(v for v in allowed if to_decimal(v) in picked)
+        self._user_chose.add(candidate.info_hash)
         key = candidate.info_hash
         self._packs.pop(key, None)
         self._pack_failed.pop(key, None)
@@ -987,11 +993,43 @@ class ReleasesPanel(QWidget):
         held = self.target.held if self.target is not None else ()
         return _among(self.chosen_volumes(candidate), held)
 
+    def _held_volume_sizes(self) -> Dict[str, int]:
+        if self._held_sizes is not None:
+            return self._held_sizes
+        getter = getattr(self._backend, "held_volume_sizes", None)
+        if not callable(getter) or self.target is None:
+            self._held_sizes = {}
+            return self._held_sizes
+        try:
+            self._held_sizes = dict(getter(self.target.series_id) or {})
+        except Exception:  # noqa: BLE001 - best-effort comparison only
+            _log.debug("Releases: held volume sizes could not be read", exc_info=True)
+            self._held_sizes = {}
+        return self._held_sizes
+
+    def identical_volumes_for(self, candidate: NyaaCandidate) -> Set[str]:
+        """Normalized volume strings in *candidate*'s inspected file list that have the exact byte size of the owner's
+        held copy (empty when the file list has not been read or no held sizes match)."""
+        from ..downloads.replacing import identical_volumes
+
+        return identical_volumes(self._packs.get(candidate.info_hash), self._held_volume_sizes())
+
     def _choose_items(self, candidate: NyaaCandidate) -> List[Tuple[str, str]]:
+        from ..parsing.model import plain
+
         held = self.target.held if self.target is not None else ()
         have = set(_among(release_volumes(candidate), held))
-        return [(v, f"{volume_label(v)} - replaces yours" if v in have else f"{volume_label(v)} - new")
-                for v in release_volumes(candidate)]
+        same = self.identical_volumes_for(candidate)
+        items: List[Tuple[str, str]] = []
+        for v in release_volumes(candidate):
+            dv = to_decimal(v)
+            if dv is not None and plain(dv) in same:
+                items.append((v, f"{volume_label(v)} - same as yours"))
+            elif v in have:
+                items.append((v, f"{volume_label(v)} - replaces yours"))
+            else:
+                items.append((v, f"{volume_label(v)} - new"))
+        return items
 
     def _on_choose(self) -> None:
         candidate = self.selected_candidate()
@@ -1285,6 +1323,23 @@ class ReleasesPanel(QWidget):
         self._packs[key] = selection
         if not selection.readable:                          # selecting the release again tries again
             self._pack_failed[key] = selection.problem or "the file list is not available"
+        else:
+            other = next((c for c in self._others if c.info_hash == key), None)
+            if other is not None and key not in self._user_chose:
+                from ..downloads.partial import choose_files, hint_for
+                from ..parsing.model import plain
+
+                same = self.identical_volumes_for(other)
+                if same:
+                    default_vols = tuple(
+                        v for v in release_volumes(other)
+                        if (dv := to_decimal(v)) is None or plain(dv) not in same
+                    )
+                    self._chosen[key] = default_vols
+                    if default_vols:
+                        self._packs[key] = choose_files(
+                            [(f.name, f.size) for f in selection.files], default_vols, hint_for(other))
+                    self._update_other_line()
         self._refill(key)
         self._show_pack()
         self._update_send()

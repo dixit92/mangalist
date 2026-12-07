@@ -260,6 +260,18 @@ class Backend(ExtensionsBackendMixin, FailuresBackendMixin):
             (moved if f.pure and f.volumes <= {Decimal(d) for d in wanted} else kept).append(f.rel)
         return moved, kept
 
+    def held_volume_sizes(self, series_id: int) -> Dict[str, int]:
+        """Byte sizes of the series' pure single-volume files, keyed by normalized volume string (for Choose volumes
+        to recognise volumes identical to the owner's copies)."""
+        from .placement import locate_series
+        from .replacing import held_volume_sizes
+
+        try:
+            series, _root, series_dir = locate_series(self.db, series_id)
+        except LookupError:
+            return {}
+        return held_volume_sizes(self.db, series, series_dir)
+
     # --- partial downloads -----------------------------------------------------------------------------
 
     def partial_default(self) -> bool:
