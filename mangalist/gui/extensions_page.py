@@ -109,8 +109,10 @@ class _Calls:
 
     def start(self, fn, on_done, on_error, on_finished: Optional[Callable[[], None]] = None) -> BackgroundCall:
         made: list = []
+        done = [False]
 
         def finished() -> None:
+            done[0] = True
             if made and made[0] in self.calls:
                 self.calls.remove(made[0])
             if on_finished is not None:
@@ -118,7 +120,8 @@ class _Calls:
 
         call = start_call(fn, on_done, on_error, finished)
         made.append(call)
-        self.calls.append(call)
+        if not done[0]:
+            self.calls.append(call)
         return call
 
     def busy(self) -> bool:
