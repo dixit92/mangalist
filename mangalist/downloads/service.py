@@ -71,10 +71,13 @@ def _find(client: TorrentClient, info_hash: str) -> Optional[TorrentInfo]:
     return None
 
 
-def _add_whole(client: TorrentClient, candidate: NyaaCandidate) -> None:
+def _add_whole(client: TorrentClient, candidate: NyaaCandidate, torrent_bytes: Optional[bytes] = None) -> None:
     """The whole release, started at once (what a send always did before partial downloads)."""
     try:
-        client.add(candidate.torrent_url or candidate.magnet, category=QBITTORRENT_CATEGORY)
+        if torrent_bytes is not None and hasattr(client, "add_file"):
+            client.add_file(torrent_bytes, category=QBITTORRENT_CATEGORY)
+        else:
+            client.add(candidate.torrent_url or candidate.magnet, category=QBITTORRENT_CATEGORY)
     except Exception:
         # Already there? (sent before, but the record was not written - a crash, or an answer MangaList did not
         # understand): a torrent with this hash in MangaList's own category is recorded, not refused.
@@ -124,11 +127,12 @@ def _wait_for_files(client: TorrentClient, info_hash: str, wait: PackWait) -> Se
         wait.sleep(wait.interval)
 
 
-def _add_partial(client: TorrentClient, candidate: NyaaCandidate, wanted: Sequence[str], wait: PackWait) -> PackOutcome:
+def _add_partial(client: TorrentClient, candidate: NyaaCandidate, wanted: Sequence[str], wait: PackWait,
+                 torrent_bytes: Optional[bytes] = None) -> PackOutcome:
     """Add stopped -> read files -> priorities -> verify -> start. Returns what was done."""
     link = candidate.torrent_url
     hint = hint_for(candidate)
-    if not link.lower().startswith(("http://", "https://")):
+    if torrent_bytes is None and not link.lower().startswith(("http://", "https://")):
         _log.info("Partial: %s: no .torrent link (a magnet link has no file list before it has peers); sending the "
                   "whole pack", candidate.title)
         _add_whole(client, candidate)
@@ -139,7 +143,10 @@ def _add_partial(client: TorrentClient, candidate: NyaaCandidate, wanted: Sequen
     added_here = False
     if existing is None:
         try:
-            client.add(link, category=QBITTORRENT_CATEGORY, stopped=True)
+            if torrent_bytes is not None and hasattr(client, "add_file"):
+                client.add_file(torrent_bytes, category=QBITTORRENT_CATEGORY, stopped=True)
+            else:
+                client.add(link, category=QBITTORRENT_CATEGORY, stopped=True)
             added_here = True
             _log.info("Partial: %s: added to qBittorrent stopped", candidate.title)
         except Exception:
@@ -248,13 +255,15 @@ def check_pick(store: DownloadStore, candidate: NyaaCandidate, wanted_volumes: S
 
 
 def dispatch(client: TorrentClient, candidate: NyaaCandidate, wanted_volumes: Sequence[str], save_path: str, *,
-             only_missing: bool = False, wait: Optional[PackWait] = None) -> Optional[PackOutcome]:
+             only_missing: bool = False, wait: Optional[PackWait] = None,
+             torrent_bytes: Optional[bytes] = None) -> Optional[PackOutcome]:
     """Hand a checked pick to qBittorrent (no record is written here). Returns what was done with the pack (None for
     a whole send)."""
     client.ensure_category(QBITTORRENT_CATEGORY, save_path)
     if only_missing:
-        return _add_partial(client, candidate, [str(v) for v in wanted_volumes], wait or PackWait())
-    _add_whole(client, candidate)
+        return _add_partial(client, candidate, [str(v) for v in wanted_volumes], wait or PackWait(),
+                            torrent_bytes=torrent_bytes)
+    _add_whole(client, candidate, torrent_bytes=torrent_bytes)
     return None
 
 

@@ -180,8 +180,9 @@ def _classify(name: str, size: int, wanted: set, hint: Optional[str]) -> FileCho
         texts = tuple(plain(v) for v in sorted(vols))
         mine, other = vols & wanted, vols - wanted
         if mine and other:
-            return FileChoice(name, size, texts, True,
-                              f"holds {_fmt(mine)} (wanted) and {_fmt(other)} (not wanted); kept so nothing wanted is lost")
+            return FileChoice(name, size, texts, False,
+                              f"holds {_fmt(mine)} (wanted) and {_fmt(other)} (not wanted); skipped because it also "
+                              "holds an unwanted volume")
         if mine:
             return FileChoice(name, size, texts, True, f"holds {_fmt(mine)} (wanted)")
         return FileChoice(name, size, texts, False, f"holds {_fmt(vols)}, not wanted")

@@ -114,15 +114,22 @@ def _takes_others(search) -> bool:
 
 class _UploadsKnownTorrents:
     """A TorrentClient whose ``add`` of a ``.torrent`` link uploads the file instead when the backend has read and
-    checked it already (:meth:`Backend.inspect_pack`): qBittorrent then knows the torrent at once, where by link it
-    fetches the file itself after answering - once 87 s, past the 60 s a partial send waits (owner, 2026-10-18).
-    Everything else goes to the client as it is."""
+    checked it already (:meth:`Backend.inspect_pack`), or fetches it on demand for a stopped (partial) add so
+    qBittorrent knows the torrent at once, where by link it fetches the file itself after answering - once 87 s, past
+    the 60 s a partial send waits (owner, 2026-10-18). Everything else goes to the client as it is."""
 
-    def __init__(self, client: Any, files: Dict[str, bytes]):
-        self._client, self._files = client, files
+    def __init__(self, client: Any, files: Dict[str, bytes],
+                 fetch: Optional[Callable[[str], Optional[bytes]]] = None):
+        self._client, self._files, self._fetch = client, files, fetch
 
     def add(self, url: str, *, category: str, stopped: bool = False) -> None:
         data = self._files.get(url)
+        if data is None and stopped and self._fetch is not None and hasattr(self._client, "add_file"):
+            data = self._fetch(url)
+            if data is not None:
+                self._files[url] = data
+                while len(self._files) > 32:
+                    del self._files[next(iter(self._files))]
         if data is not None and hasattr(self._client, "add_file"):
             self._client.add_file(data, category=category, stopped=stopped)
             return
@@ -253,6 +260,18 @@ class Backend(ExtensionsBackendMixin, FailuresBackendMixin):
             (moved if f.pure and f.volumes <= {Decimal(d) for d in wanted} else kept).append(f.rel)
         return moved, kept
 
+    def held_volume_sizes(self, series_id: int) -> Dict[str, int]:
+        """Byte sizes of the series' pure single-volume files, keyed by normalized volume string (for Choose volumes
+        to recognise volumes identical to the owner's copies)."""
+        from .placement import locate_series
+        from .replacing import held_volume_sizes
+
+        try:
+            series, _root, series_dir = locate_series(self.db, series_id)
+        except LookupError:
+            return {}
+        return held_volume_sizes(self.db, series, series_dir)
+
     # --- partial downloads -----------------------------------------------------------------------------
 
     def partial_default(self) -> bool:
@@ -320,6 +339,23 @@ class Backend(ExtensionsBackendMixin, FailuresBackendMixin):
         except (SendRefused, QbtError, PackSetupError) as exc:
             raise BackendError(str(exc)) from None
 
+    def _fetch_torrent_for(self, info_hash: str) -> Callable[[str], Optional[bytes]]:
+        def _fetch(url: str) -> Optional[bytes]:
+            if not url or not url.lower().startswith(("http://", "https://")):
+                return None
+            try:
+                with self._search_lock:
+                    data = self._nyaa().torrent(url)
+                listing = read_torrent(data)
+            except Exception as exc:  # noqa: BLE001 - fall back to link add
+                _log.info("Partial: .torrent fetch before send failed (%s); falling back to link", exc)
+                return None
+            if info_hash and not listing.has_hash(info_hash):
+                _log.warning("Partial: .torrent at %s does not match hash %s; falling back to link", url, info_hash)
+                return None
+            return data
+        return _fetch
+
     def _submit(self, series_id: int, candidate: NyaaCandidate, wanted_volumes: Sequence[str], target_dir: str, *,
                 only_missing: bool = False, over_cap: str = OVER_CAP_QUEUE,
                 size_bytes: Optional[int] = None, replace_volumes: Sequence[str] = ()) -> DownloadRecord:
@@ -331,7 +367,8 @@ class Backend(ExtensionsBackendMixin, FailuresBackendMixin):
         placement = replace(self.placement(series_id), target_dir=target_dir, options=())
         key = candidate.info_hash.lower()
         self._outcomes.pop(key, None)
-        client = _UploadsKnownTorrents(self._client_factory(conn), self._torrent_files)
+        client = _UploadsKnownTorrents(self._client_factory(conn), self._torrent_files,
+                                       fetch=self._fetch_torrent_for(candidate.info_hash))
         try:
             refresh(client, self.ledger)            # the budget with qBittorrent's own sizes, when it answers
         except Exception as exc:  # noqa: BLE001 - the send itself reports an unreachable qBittorrent
@@ -360,7 +397,10 @@ class Backend(ExtensionsBackendMixin, FailuresBackendMixin):
         if conn is None or not conn.base_url:
             raise BackendError("qBittorrent is not set up yet")
         try:
-            return send_now(self._client_factory(conn), self.ledger, record_id)
+            rec = self.ledger.get(record_id)
+            fetch = self._fetch_torrent_for(rec.info_hash) if rec is not None else None
+            client = _UploadsKnownTorrents(self._client_factory(conn), self._torrent_files, fetch=fetch)
+            return send_now(client, self.ledger, record_id)
         except (SendRefused, ClientDown, QbtError) as exc:
             raise BackendError(str(exc)) from None
 

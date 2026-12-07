@@ -238,7 +238,7 @@ def test_a_resumed_filing_that_files_nothing_puts_the_old_copies_back(db, ledger
     assert batch.status == "restored" and all((sdir / name(v)).read_bytes() == OLD[v] for v in "123")
 
 
-def test_a_filing_that_stops_half_way_says_which_old_copies_stay_held(db, ledger, library, holding, monkeypatch):
+def test_a_filing_that_stops_half_way_restores_unfiled_old_copies(db, ledger, library, holding, monkeypatch):
     sid, sdir, qbt, _ = library
     rec = send_collection(ledger, sid, sdir, qbt)
     real = os.link
@@ -254,13 +254,58 @@ def test_a_filing_that_stops_half_way_says_which_old_copies_stay_held(db, ledger
     assert out.status == S.FAILED and sorted(out.filed_files) == [name(v, "New Group") for v in "12"]
     (batch,) = batches(db)
     assert batch.status == "held"                                   # volumes 1 and 2 have their new copies
-    assert not (sdir / name("3")).exists() and not (sdir / name("3", "New Group")).exists()
-    assert f"of your old copies, {name('3')} is still in the holding folder" in out.error
-    assert name("1") not in out.error.split("of your old copies")[1]
+    # Volume 3's old copy was put back from holding via Journal.undo_steps; v1 and v2 stay replaced & held.
+    assert (sdir / name("3")).exists() and not (sdir / name("3", "New Group")).exists()
+    assert not (sdir / name("1")).exists() and (sdir / name("1", "New Group")).exists()
+    assert not (sdir / name("2")).exists() and (sdir / name("2", "New Group")).exists()
+    assert f"your old copies of the unfiled volumes ({name('3')}) were put back from holding" in out.error
     assert report.failed == [(rec.id, out.error)]
-    # ... and the holding period ending does not delete the only copy of volume 3 (nor the others' old copies)
+
+
+def test_journal_undo_steps_undoes_only_selected_steps(db, tmp_path):
+    root = tmp_path / "lib"
+    root.mkdir()
+    src_a, dst_a = root / "a.cbz", root / "a_moved.cbz"
+    src_b, dst_b = root / "b.cbz", root / "b_moved.cbz"
+    src_a.write_bytes(b"aaa")
+    src_b.write_bytes(b"bbb")
+
+    j = Journal(db)
+    plan = j.plan("test", [(str(src_a), str(dst_a)), (str(src_b), str(dst_b))], root_path=str(root))
+    j.apply(plan.id)
+    assert dst_a.exists() and dst_b.exists()
+
+    # Undo only step 1 (b): b moves back, a stays moved, plan stays "applied".
+    after = j.undo_steps(plan.id, [1])
+    assert after.status == "applied"
+    assert src_b.exists() and not dst_b.exists()
+    assert dst_a.exists() and not src_a.exists()
+
+    # Undo remaining step 0 (a): a moves back, no done steps left -> plan becomes "undone".
+    after2 = j.undo_steps(plan.id, [0])
+    assert after2.status == "undone"
+    assert src_a.exists() and not dst_a.exists()
+
+
+def test_purge_superseded_expired_empties_replaced_or_discarded_batch(db, ledger, library, holding):
+    from mangalist.downloads.replacing import purge_superseded_expired
+    from mangalist.store.discards import record_discard
+
+    sid, sdir, qbt, _ = library
+    rec = send_collection(ledger, sid, sdir, qbt)
+    run_arrivals(qbt, ledger)
+    (batch,) = batches(db)
+    assert batch.status == "held"
+
+    # Later the owner discards volume 1's replacing copy (v2 & v3 remain).
+    v1_new = sdir / name("1", "New Group")
+    v1_new.unlink()
+    record_discard(db, str(v1_new))
+
     later = datetime.now(timezone.utc) + timedelta(days=400)
-    assert upgrades.purge_expired(db, now=later) == [] and batches(db)[0].status == "held"
+    # Normal purge_expired would keep it held and warn; purge_superseded_expired recognises the discard and empties it.
+    assert purge_superseded_expired(db, now=later) == [batch.id]
+    assert batches(db)[0].status == "purged"
 
 
 def test_a_pass_that_stops_after_the_hold_resumes_with_the_filing(db, ledger, library, holding, monkeypatch):

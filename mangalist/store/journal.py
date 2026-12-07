@@ -872,6 +872,32 @@ class Journal:
         _log.info("Journal: plan %d (%s) undone", plan_id, plan.reason)
         return self.get_plan(plan_id)
 
+    def undo_steps(self, plan_id: int, step_seqs: Iterable[int], lock: Optional[RootLock] = None) -> Plan:
+        """Undo only the done steps whose ``seq`` is in *step_seqs* (last first). Leaves other done steps intact:
+        if any done steps remain, the plan keeps its prior status; if none remain, the plan becomes ``undone``."""
+        wanted = {int(s) for s in step_seqs}
+        plan = self.get_plan(plan_id)
+        if plan.status not in ("applied", "failed", "interrupted", "undo_failed"):
+            raise PlanStateError(f"plan {plan_id} is {plan.status}; nothing to undo")
+        if not wanted:
+            return plan
+        prior_status = plan.status
+        with self._locked(plan, lock) as held, self._move_batch():
+            self._set_plan(plan_id, "undoing")
+            for step in reversed(plan.steps):
+                if step.state != "done" or step.seq not in wanted:
+                    continue
+                error = self._undo_step(step, held)
+                if error:
+                    _log.warning("Plan %d step %d not undone: %s", plan_id, step.seq + 1, error)
+                    self._set_plan(plan_id, "undo_failed")
+                    return self.get_plan(plan_id)
+            after = self.get_plan(plan_id)
+            still_done = any(s.state == "done" for s in after.steps)
+            self._set_plan(plan_id, prior_status if still_done else "undone")
+        _log.info("Journal: plan %d (%s): undone %d selected step(s)", plan_id, plan.reason, len(wanted))
+        return self.get_plan(plan_id)
+
     def _undo_step(self, step: Step, held: Optional[RootLock]) -> Optional[str]:
         if step.op == "link":
             return self._undo_link(step, held)

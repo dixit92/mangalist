@@ -82,3 +82,29 @@ def test_the_replacement_preview_names_the_files_moved_and_kept(db, library, qbt
     moved, kept = _backend(db, qbt).replacement_preview(sid, ["1", "2"])
     assert moved == ["Series A v01 (Digital).cbz"] and kept == ["Series A v02-03 (Digital).cbz"]
     assert _backend(db, qbt).replacement_preview(sid, ["2", "3"]) == (["Series A v02-03 (Digital).cbz"], [])
+
+
+def test_held_volume_sizes_and_identical_volumes_match_by_exact_byte_size(db, library, qbt):
+    from mangalist.downloads.partial import choose_files
+    from mangalist.downloads.replacing import identical_volumes
+
+    v1_path = library / "Series A" / "Series A v01 (Digital).cbz"
+    v2_path = library / "Series A" / "Series A v02 (Digital).cbz"
+    v2_path.write_bytes(b"x" * 2048)
+    root = db.add_root(str(library), "Manga")
+    scan(db)
+    sid = db.get_series(root.id, "Series A").id
+    sizes = _backend(db, qbt).held_volume_sizes(sid)
+    assert sizes == {"1": v1_path.stat().st_size, "2": 2048}
+
+    # v01 is larger (real upgrade), v02 has exact same byte size ("same as yours"), v03 is new.
+    sel = choose_files(
+        [
+            ("Pack/Series A v01.cbz", v1_path.stat().st_size * 2),
+            ("Pack/Series A v02.cbz", 2048),
+            ("Pack/Series A v03.cbz", 4096),
+        ],
+        ["1", "2", "3"],
+        "volumes",
+    )
+    assert identical_volumes(sel, sizes) == {"2"}
