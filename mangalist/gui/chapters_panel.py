@@ -40,7 +40,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..downloads.chapters import HOW_MANGADEX, ChapterLookup, ChapterRow, MangaMatch, group_key
+from ..downloads.chapter_forms import held_in_other_folders, select_all_numbers
+from ..downloads.chapters import HOW_MANGADEX, ChapterLookup, ChapterRow, MangaMatch, group_key, to_decimal
 from ..downloads.contracts import DownloadRecord, SuwayomiChapter
 from .background import BackgroundCall, start_call
 from .chapter_words import is_builtin, reword
@@ -110,6 +111,7 @@ class ChaptersPanel(QWidget):
         self.lookup: Optional[ChapterLookup] = None
         self._busy = False
         self._combos: Dict[int, QComboBox] = {}
+        self._held_other: Dict[object, List[str]] = {}
         self._loading = False
         self._source_pending: Optional[int] = None  # Change source… asked for this series before its lookup was in
         self._build_ui()
@@ -173,7 +175,7 @@ class ChaptersPanel(QWidget):
         fr.setSpacing(4)
         self.folder_label = label("", wrap=True, selectable=True)
         self.folder_combo = QComboBox()
-        self.folder_combo.currentIndexChanged.connect(self._update_send)
+        self.folder_combo.currentIndexChanged.connect(self._on_folder_changed)
         fr.addWidget(self.folder_label)
         fr.addWidget(self.folder_combo)
         self.folder_row.setVisible(False)
@@ -230,7 +232,7 @@ class ChaptersPanel(QWidget):
         # be sent, or none
         header = self.table.horizontalHeader()
         self.check_all = QCheckBox(header)
-        self.check_all.setToolTip("Select all: tick every chapter that can be sent (extras included), or none")
+        self.check_all.setToolTip("Select all: tick every chapter that can be sent (one form per chapter, extras included), or none")
         self.check_all.setAccessibleName("Select all")
         self.check_all.clicked.connect(self._check_all_clicked)
         header.sectionResized.connect(lambda *_a: self._place_check_all())
@@ -421,6 +423,7 @@ class ChaptersPanel(QWidget):
             self.btn_other.setVisible(callable(getattr(self._backend, "other_candidates", None)))
             return
         self._before_other = None
+        self._refresh_held_other()
         self._fill_groups(lookup)
         self._fill_rows(lookup.rows)
         self.btn_other.setVisible(callable(getattr(self._backend, "other_candidates", None)))
@@ -526,9 +529,36 @@ class ChaptersPanel(QWidget):
         self.group_reason.setText(lookup.group.reason)
         self._loading = False
 
+    def _refresh_held_other(self) -> None:
+        db = getattr(self._backend, "db", None)
+        if db is None or self._series_id is None:
+            self._held_other = {}
+            return
+        try:
+            self._held_other = held_in_other_folders(db, self._series_id, self.chosen_target_dir())
+        except Exception:  # noqa: BLE001 - best-effort guard; never breaks the panel
+            self._held_other = {}
+
+    def _held_other_folders(self, row: ChapterRow) -> List[str]:
+        if not self._held_other:
+            return []
+        num = to_decimal(row.number)
+        return list(self._held_other.get(num, ())) if num is not None else []
+
+    def _on_folder_changed(self, *_args) -> None:
+        if not self._loading and self.lookup is not None and self.lookup.match is not None and self.lookup.rows:
+            prev = dict(self._held_other)
+            self._refresh_held_other()
+            if self._held_other != prev:
+                self._fill_rows(self.lookup.rows)
+        self._update_send()
+
     def _status_of(self, row: ChapterRow) -> str:
         if row.in_hand is not None:
             return download_chip(row.in_hand)[0]
+        held_other = self._held_other_folders(row)
+        if held_other:
+            return f"already held in {', '.join(held_other)}"
         if not row.available:
             return f"not on {self.lookup.source_name}" if self.lookup else "not available"
         note = getattr(row, "note", "")
@@ -549,7 +579,8 @@ class ChaptersPanel(QWidget):
         self._combos = {}
         for r, row in enumerate(rows):
             pick = QTableWidgetItem()
-            sendable = row.available and row.in_hand is None
+            held_other = bool(self._held_other_folders(row))
+            sendable = row.available and row.in_hand is None and not held_other
             pick.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable if sendable
                           else Qt.ItemFlag.ItemIsEnabled)
             # an extra (71.5) is offered, not picked for the owner (owner, 2026-10-10)
@@ -646,9 +677,36 @@ class ChaptersPanel(QWidget):
         if self.lookup is not None and self.lookup.match is not None:
             self._update_subtitle()
 
+    def _sendable_rows(self) -> List[tuple]:
+        out = []
+        for r in range(self.table.rowCount()):
+            item = self.table.item(r, COL_PICK)
+            if item is not None and (item.flags() & Qt.ItemFlag.ItemIsUserCheckable):
+                out.append((r, item))
+        return out
+
     def _sendable_items(self) -> List[QTableWidgetItem]:
-        items = [self.table.item(r, COL_PICK) for r in range(self.table.rowCount())]
-        return [i for i in items if i is not None and i.flags() & Qt.ItemFlag.ItemIsUserCheckable]
+        return [item for _r, item in self._sendable_rows()]
+
+    def _select_all_items(self) -> List[QTableWidgetItem]:
+        """The sendable items Select all ticks together: never both a whole chapter and its split parts."""
+        sendable = self._sendable_rows()
+        if not sendable or self.lookup is None:
+            return [item for _r, item in sendable]
+        numbers = []
+        preferred = []
+        by_row = {}
+        for r, item in sendable:
+            if r < len(self.lookup.rows):
+                row = self.lookup.rows[r]
+                num = to_decimal(row.number)
+                if num is not None:
+                    numbers.append(num)
+                    by_row[r] = num
+                    if not row.extra:
+                        preferred.append(num)
+        allowed = select_all_numbers(numbers, preferred=preferred)
+        return [item for r, item in sendable if r not in by_row or by_row[r] in allowed]
 
     def _place_check_all(self) -> None:
         header = self.table.horizontalHeader()
@@ -661,21 +719,28 @@ class ChaptersPanel(QWidget):
         self._place_check_all()
 
     def _sync_check_all(self) -> None:
-        """Select all follows the ticks: checked when every sendable chapter is ticked, partly when some are."""
-        items = self._sendable_items()
-        ticked = sum(1 for i in items if i.checkState() == Qt.CheckState.Checked)
+        """Select all follows the ticks: checked when every non-conflicting sendable chapter is ticked, partly when
+        some are."""
+        all_items = self._sendable_items()
+        target_items = self._select_all_items()
+        target_ids = {id(i) for i in target_items}
+        ticked_all = sum(1 for i in all_items if i.checkState() == Qt.CheckState.Checked)
+        all_target_ticked = bool(target_items) and all(i.checkState() == Qt.CheckState.Checked for i in target_items)
+        extra_ticked = any(i.checkState() == Qt.CheckState.Checked for i in all_items if id(i) not in target_ids)
         self.check_all.blockSignals(True)
-        self.check_all.setEnabled(bool(items) and not self._busy)
-        self.check_all.setCheckState(Qt.CheckState.Checked if items and ticked == len(items) else
-                                     Qt.CheckState.PartiallyChecked if ticked else Qt.CheckState.Unchecked)
+        self.check_all.setEnabled(bool(all_items) and not self._busy)
+        self.check_all.setCheckState(Qt.CheckState.Checked if all_target_ticked and not extra_ticked else
+                                     Qt.CheckState.PartiallyChecked if ticked_all else Qt.CheckState.Unchecked)
         self.check_all.blockSignals(False)
 
     def _check_all_clicked(self, *_args) -> None:
-        items = self._sendable_items()
-        tick = not (items and all(i.checkState() == Qt.CheckState.Checked for i in items))
+        all_items = self._sendable_items()
+        target_items = self._select_all_items()
+        target_ids = {id(i) for i in target_items}
+        tick = not (target_items and all(i.checkState() == Qt.CheckState.Checked for i in target_items))
         self.table.blockSignals(True)
-        for i in items:
-            i.setCheckState(Qt.CheckState.Checked if tick else Qt.CheckState.Unchecked)
+        for i in all_items:
+            i.setCheckState(Qt.CheckState.Checked if (tick and id(i) in target_ids) else Qt.CheckState.Unchecked)
         self.table.blockSignals(False)
         self._update_send()
 
