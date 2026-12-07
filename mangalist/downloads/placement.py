@@ -182,6 +182,18 @@ def series_units(db, series) -> List:
 
     units = list(db.list_units(series.id))
     prefix = series.rel_path.rstrip("/") + "/"
+    connect = getattr(db, "connect", None)
+    if callable(connect):
+        with connect() as con:
+            nested = con.execute(
+                "SELECT id, rel_path FROM series WHERE root_id = ? AND status = 'present' AND id != ?"
+                " AND substr(rel_path, 1, ?) = ?",
+                (series.root_id, series.id, len(prefix), prefix),
+            ).fetchall()
+        for row in nested:
+            sub = row["rel_path"][len(prefix):]
+            units.extend(replace(u, rel_path=f"{sub}/{u.rel_path}") for u in db.list_units(row["id"]))
+        return units
     for other in db.list_series(series.root_id):
         if other.id == series.id or other.status != "present" or not other.rel_path.startswith(prefix):
             continue

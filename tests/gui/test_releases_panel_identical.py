@@ -47,7 +47,7 @@ def test_choose_volumes_marks_byte_identical_as_same_as_yours_and_unticks_by_def
     )
     backend = _BackendStub({"1": 1000, "2": 2000})
     panel = ReleasesPanel(backend)
-    panel._reset(VolumeTarget(series_id=1, title="Series A", titles=("Series A",), missing=(), held=("1", "2")))
+    panel._reset(VolumeTarget(series_id=1, title="Series A", titles=("Series A",), folder="/tmp/Series A", missing=(), held=("1", "2")))
     panel._on_results([cand])
     assert panel.chosen_volumes(cand) == ("1", "2", "3")
 
