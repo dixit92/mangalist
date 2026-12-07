@@ -279,8 +279,12 @@ def test_the_window_asks_for_spinners_while_the_long_counts_run(qapp):
     win._rename_call = None
     win._rename_again = True                            # a recount is queued behind the running one
     MainWindow._update_busy_counts(win)
+    win._dupe_call = None
+    win._dupe_again = True                              # a duplicate recount is queued behind the running one
+    MainWindow._update_busy_counts(win)
     assert busy_keys[0] == set() and busy_keys[1] == {"rename"} and busy_keys[2] == {"rename", DUPLICATES}
     assert busy_keys[3] == {"rename", DUPLICATES}
+    assert busy_keys[4] == {"rename", DUPLICATES}
 
 
 def test_the_download_tab_and_its_badge_wait_with_spinners_for_the_states(qapp):

@@ -1238,7 +1238,7 @@ class MainWindow(QMainWindow):
         keys = set()
         if self._rename_call is not None or self._rename_again:
             keys.add("rename")
-        if self._dupe_call is not None or self._dupe_again:
+        if self._dupe_call is not None or getattr(self, "_dupe_again", False):
             keys.add(DUPLICATES)
         self._list.set_busy_counts(keys)
 
