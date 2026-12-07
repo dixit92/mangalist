@@ -156,10 +156,7 @@ def test_the_library_and_the_name_are_the_owners_to_pick(qapp, dialogs, libs):
 
 
 def test_a_mangadex_link_asks_suwayomi_and_passes_the_source_on(qapp, dialogs, libs):
-    from mangalist.store.downloads import SuwayomiSettings
-
     db, roots, base = libs
-    SuwayomiSettings(db).set_backend("suwayomi")                 # chosen (a fresh install is on the built-in extensions)
     md = core.mangadex_from_record({"data": {"id": UUID, "attributes": {
         "title": {"ja-ro": "Made Up Series"}, "altTitles": [{"en": "Made Up English"}], "links": {"mu": "rs"}}}})
     choice = core.SourceChoice("5511", "MangaDex (EN)", 77, "Made Up English")
@@ -175,7 +172,7 @@ def test_a_mangadex_link_asks_suwayomi_and_passes_the_source_on(qapp, dialogs, l
     wait_until(qapp, lambda: dlg.outcome is not None)
     assert backend.added[0][3] == choice
     series = dlg.outcome.series_id
-    assert '"manga_id": 77' in db.get_meta(f"suwayomi.series.{series}")
+    assert '"manga_id": 77' in db.get_meta(f"extensions.series.{series}")
 
 
 def test_a_mangadex_series_without_a_mangaupdates_page_can_be_picked_or_added_bare(qapp, dialogs, libs):

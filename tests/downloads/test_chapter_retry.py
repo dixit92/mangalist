@@ -51,7 +51,7 @@ def test_a_stuck_chapter_is_retried_every_6_h_at_most_3_times(cledger, sent, suw
         assert enqueues(suwa)[-1] == [5] and len(enqueues(suwa)) == before + n
         got = cledger.get(rec.id)
         assert got.status == S.SENT and not cr.is_stuck(got)   # back in Suwayomi's queue: nothing to offer
-        assert f"MangaList retried it in Suwayomi ({n} of 3)" in got.error
+        assert f"MangaList retried it in the extension host ({n} of 3)" in got.error
         give_up(suwa, tries=3 + n)                               # ... and Suwayomi gives up again
         clock["t"] += timedelta(hours=1)
         run(suwa, cledger, downloads)
@@ -104,7 +104,7 @@ def test_retry_by_hand_requeues_now_and_starts_the_automatic_retries_over(cledge
     assert cr.retry(cledger.store, suwa, [sent[0].id, sent[1].id]) == 1     # only the stuck one
     assert enqueues(suwa)[n:] == [[5]]
     got = cledger.get(sent[1].id)
-    assert got.status == S.SENT and got.error == "retried by you; waiting for Suwayomi" and not cr.is_stuck(got)
+    assert got.status == S.SENT and got.error == "retried by you; waiting for the extension host" and not cr.is_stuck(got)
     assert cr.load(cledger.store, sent[1].id) is None
     with pytest.raises(cr.RetryRefused):
         cr.retry(cledger.store, suwa, [sent[1].id])                         # queued again: nothing stuck
@@ -116,7 +116,7 @@ def test_cancel_takes_it_out_of_suwayomis_queue_and_cancels_the_record(cledger, 
     assert cr.cancel(cledger.store, suwa, [sent[1].id]) == 1
     assert ("dequeue", [5]) in suwa.calls and 5 not in suwa.queued
     got = cledger.get(sent[1].id)
-    assert got.status == S.CANCELLED and got.error.startswith("cancelled by you (Suwayomi could not download it")
+    assert got.status == S.CANCELLED and got.error.startswith("cancelled by you (The extension host could not download it")
     assert cr.load(cledger.store, sent[1].id) is None
     # transition audit B1: any chapter download still on its way can be cancelled, stuck or not
     assert not cr.is_stuck(cledger.get(sent[0].id)) and cr.can_cancel(cledger.get(sent[0].id))
@@ -131,7 +131,7 @@ def test_cancel_works_when_the_program_cannot_be_asked(cledger, sent, suwa, down
     suwa.unreachable = True
     assert cr.cancel(cledger.store, suwa, [sent[0].id]) == 1
     got = cledger.get(sent[0].id)
-    assert got.status == S.CANCELLED and "Suwayomi could not be asked" in got.error and "may still download" in got.error
+    assert got.status == S.CANCELLED and "The extension host could not be asked" in got.error and "may still download" in got.error
     assert cr.cancel(cledger.store, None, [sent[1].id], backend="suwayomi") == 1
     assert "Suwayomi was not asked" in cledger.get(sent[1].id).error
 

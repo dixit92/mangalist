@@ -105,8 +105,9 @@ def test_the_host_database_id_is_adopted_then_compared(db):
 
 
 def test_the_program_of_a_client():
-    assert backend_of(Host("x")) == EXT and backend_of(FakeSuwayomi()) == SUW and backend_of(object()) == SUW
-    assert name_of_backend(EXT) == "the extension host" and name_of_backend("") == "Suwayomi"
+    assert backend_of(Host("x")) == EXT and backend_of(FakeSuwayomi()) == EXT and backend_of(object()) == EXT
+    assert name_of_backend(EXT) == "the extension host" and name_of_backend("") == "the extension host"
+    assert name_of_backend(SUW) == "Suwayomi"
 
 
 def test_the_image_runs_everything_in_a_utf8_locale_and_downloads_onto_the_data_share():

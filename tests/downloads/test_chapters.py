@@ -200,7 +200,7 @@ def test_send_records_first_then_enqueues(cledger, cseries):
     assert rec.batch and out.records[1].batch == rec.batch
     req = cledger.request(rec.id)
     assert req["manga_title"] == "Example Manga" and req["chapter_name"] == "Vol.1 Ch.4 - Example Title 4"
-    assert "Sent ch 4-5 to Suwayomi" in out.text()
+    assert "Sent ch 4-5 to the extension host" in out.text()
     again = chm.send_chapters(fake, cledger, sid, match, fake.chapter_list, str(folder))     # in hand: skipped
     assert again.records == [] and len(again.skipped) == 2
     assert cledger.chapters_in_hand(sid) == {"4", "5"}

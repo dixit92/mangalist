@@ -49,7 +49,6 @@ def host(tmp_path):
 def backend(db, host):
     b = Backend(db)
     b.save_extension_host(ExtensionHostConfig(url=host.url))
-    b.set_chapter_backend(CHAPTER_BACKEND_EXTENSIONS)
     return b
 
 
@@ -181,10 +180,6 @@ def test_the_built_in_extensions_card_says_what_the_last_check_found_and_checks_
         assert page.check_extension_updates()
         settle(qapp, page)
         assert page.extension_updates_text().startswith("Extensions up to date (1 installed)")
-        # Suwayomi chosen: no notice
-        backend.set_chapter_backend("suwayomi")
-        page.refresh()
-        assert page.extension_updates_text() == ""
     finally:
         page.stop()
 
@@ -206,10 +201,6 @@ def test_the_download_tab_says_how_many_updates_wait_and_opens_the_extensions(qa
         backend.check_extension_updates()
         tab.refresh_extension_notice()
         assert bar.text_label.text() == "2 extensions updated automatically: MangaDex 1.4.200, Weeb Example 1.4.3"
-        # Suwayomi chosen: hidden
-        backend.set_chapter_backend("suwayomi")
-        tab.refresh_extension_notice()
-        assert not bar.isVisibleTo(tab)
     finally:
         tab.stop()
         tab.deleteLater()

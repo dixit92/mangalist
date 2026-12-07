@@ -158,17 +158,16 @@ class Kept:
 def _key(series_id: int, backend: Optional[str] = None) -> str:
     """The kept state's key: one per program (transition audit B9 - the manga id it names is the program's own, so a
     switch back and forth keeps each program's state instead of fetching every MangaDex series again)."""
-    if backend == "extensions":
+    if backend != "suwayomi":
         return f"{META_PREFIX}extensions.{int(series_id)}"
     return f"{META_PREFIX}{int(series_id)}"
 
 
 def load(db, series_id: int, backend: Optional[str] = None) -> Optional[Kept]:
-    """The series' kept state for *backend*'s manga. The extension host's falls back to the state kept before there was
-    one per program (its manga id is compared with the match anyway, so another program's never counts)."""
+    """The series' kept state for *backend*'s manga. Falls back to the legacy key before per-program keys existed."""
     raw = db.get_meta(_key(series_id, backend))
-    if raw is None and backend == "extensions":
-        raw = db.get_meta(_key(series_id))
+    if raw is None and backend != "suwayomi":
+        raw = db.get_meta(_key(series_id, "suwayomi"))
     try:
         data = json.loads(raw or "null")
     except (TypeError, ValueError):

@@ -312,8 +312,9 @@ def test_a_stuck_chapter_row_offers_retry_and_cancel_in_its_menu(qapp):
     wait_until(qapp, lambda: dlg.table.rowCount() == 2)
     stuck_row = next(r for r in range(2) if "50" in dlg.table.item(r, 1).text())
     # downloading normally: Cancel only (transition audit B1: every chapter on its way can be cancelled)
-    assert _menu_on(dlg, 1 - stuck_row) == {"Retry in Suwayomi": False, "Cancel download…": True}
-    assert _menu_on(dlg, stuck_row, pick="Retry in Suwayomi") == {"Retry in Suwayomi": True, "Cancel download…": True}
+    assert _menu_on(dlg, 1 - stuck_row) == {"Retry in the extension host": False, "Cancel download…": True}
+    assert _menu_on(dlg, stuck_row, pick="Retry in the extension host") == {
+        "Retry in the extension host": True, "Cancel download…": True}
     wait_until(qapp, lambda: dlg._call is None and not dlg.stuck_bar.isVisibleTo(dlg))
     assert sorted(backend.retried[0]) == [1, 2] and threading.get_ident() not in backend.threads
     assert dlg.status_label.text().startswith("Retried: Series #7")
@@ -348,7 +349,7 @@ def test_the_line_under_the_list_retries_every_stuck_row_by_tap(qapp):
     dlg = DownloadsList(backend)
     wait_until(qapp, lambda: dlg.table.rowCount() == 2)
     assert dlg.stuck_bar.isVisibleTo(dlg)
-    assert dlg.stuck_label.text().startswith("Suwayomi gave up on a chapter download: Series #7 (")
+    assert dlg.stuck_label.text().startswith("The extension host gave up on a chapter download: Series #7 (")
     assert STUCK in dlg.stuck_label.toolTip()
     dlg.btn_retry.click()
     wait_until(qapp, lambda: dlg._call is None and not dlg.stuck_bar.isVisibleTo(dlg))

@@ -108,7 +108,7 @@ def test_the_scheduled_check_says_why_in_its_log_line(parts, db, caplog):
     check(db, parts, "auto")
     (line,) = [r.getMessage() for r in caplog.records if "Series W:" in r.getMessage()]
     assert line == ("Chapter check: Series W: ch. 38, 38.2, 39.1 from MangaDex (EN) (unofficial) new after ch 37.2: "
-                    "Sent ch 38, 38.2, 39.1 to Suwayomi; ch 38 stands in for the missing part 38.1 (the source lists "
+                    "Sent ch 38, 38.2, 39.1 to the extension host; ch 38 stands in for the missing part 38.1 (the source lists "
                     "ch 38 from 38.2)")
 
 

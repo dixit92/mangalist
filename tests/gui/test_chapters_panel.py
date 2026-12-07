@@ -91,7 +91,7 @@ def test_a_mangadex_match_lists_the_missing_chapters_with_their_groups(qapp):
     assert panel.group_combo.currentData() == "Alpha Scans" and panel.group_combo.isEnabled()
     assert "the most of these chapters" in panel.group_reason.text()
     assert "not on MangaDex (EN): ch 44" in panel.subtitle_label.text()
-    assert panel.btn_send.isEnabled() and panel.btn_send.text() == "Send 3 to Suwayomi"
+    assert panel.btn_send.isEnabled() and panel.btn_send.text() == "Send 3 to the extension host"
     assert [c.id for c in panel.picks()] == [41, 42, 43]
 
 
@@ -108,7 +108,7 @@ def test_changing_the_group_repicks_the_rows_and_is_remembered(qapp):
     combo = panel.table.cellWidget(1, cp.COL_GROUP)
     combo.setCurrentIndex(next(i for i in range(combo.count()) if combo.itemText(i) == "Alpha Scans"))
     panel.table.item(0, cp.COL_PICK).setCheckState(Qt.CheckState.Unchecked)
-    assert [c.id for c in panel.picks()] == [42, 43] and panel.btn_send.text() == "Send 2 to Suwayomi"
+    assert [c.id for c in panel.picks()] == [42, 43] and panel.btn_send.text() == "Send 2 to the extension host"
 
 
 def test_send_asks_first_then_sends_off_the_ui_thread_and_looks_up_again(qapp):
@@ -124,7 +124,7 @@ def test_send_asks_first_then_sends_off_the_ui_thread_and_looks_up_again(qapp):
     assert sid == 4 and match.how == chm.HOW_MANGADEX and target == FOLDER and source == "MangaDex (EN)"
     assert [p[0] for p in picks] == [41, 42, 43]
     assert sent and len(sent[0]) == 3
-    assert "Sent ch 41-43 to Suwayomi" in panel.status_label.text()
+    assert "Sent ch 41-43 to the extension host" in panel.status_label.text()
     # Looked up again: the sent chapters show how they stand and cannot be sent again.
     assert len(backend.lookups) == 2
     assert [row[0] for row in table(panel)] == [False, False, False, False]
@@ -151,7 +151,7 @@ def test_a_title_match_is_confirmed_before_any_chapter_is_listed(qapp):
     assert panel.cand_table.rowCount() == 2 and panel.cand_table.item(0, 1).text() == "Example Webcomic"
     assert "MangaPixer links no MangaDex id" in panel.match_label.text()
     assert not panel.btn_confirm.isEnabled() and not panel.btn_send.isEnabled()
-    assert panel.send_blocker() == "no series found in Suwayomi yet"
+    assert panel.send_blocker() == "no series found in the extension host yet"
     panel.cand_table.selectRow(0)
     assert panel.btn_confirm.isEnabled() and panel.confirm_selected()
     settle(qapp, panel)
@@ -350,7 +350,7 @@ def test_select_all_ticks_every_sendable_chapter_or_none(qapp):
     assert panel.picks() == [] and panel.check_all.checkState() == Qt.CheckState.Unchecked
     assert not panel.btn_send.isEnabled()
     panel.check_all.click()
-    assert [c.id for c in panel.picks()] == [41, 42, 43] and panel.btn_send.text() == "Send 3 to Suwayomi"
+    assert [c.id for c in panel.picks()] == [41, 42, 43] and panel.btn_send.text() == "Send 3 to the extension host"
     assert not (panel.table.item(3, cp.COL_PICK).flags() & Qt.ItemFlag.ItemIsUserCheckable)   # 44: not on the source
     panel.table.item(0, cp.COL_PICK).setCheckState(Qt.CheckState.Unchecked)
     assert panel.check_all.checkState() == Qt.CheckState.PartiallyChecked
