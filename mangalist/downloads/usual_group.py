@@ -123,11 +123,46 @@ def _today(now: Optional[datetime] = None) -> date:
 
 # --- which group is usual --------------------------------------------------------------------------------------
 
+def preferred_rank(group: Optional[str], preferred: Optional[Sequence[str]]) -> Optional[int]:
+    """0-based priority index of *group* in the ordered *preferred* list (using :func:`same_group`), or None."""
+    if not group or not preferred:
+        return None
+    for idx, pref in enumerate(preferred):
+        if pref and same_group(group, pref):
+            return idx
+    return None
+
+
+def preferred_choice(candidates: Sequence[Optional[str]], preferred: Optional[Sequence[str]]) -> Optional[str]:
+    """The highest-ranked candidate in *candidates* matching *preferred*, or None when none match."""
+    if not preferred:
+        return None
+    best: Optional[Tuple[int, str]] = None
+    for cand in candidates:
+        if not cand:
+            continue
+        rank = preferred_rank(cand, preferred)
+        if rank is not None and (best is None or rank < best[0]):
+            best = (rank, cand)
+    return best[1] if best is not None else None
+
+
 def usual_of(held: Mapping[Decimal, Sequence[str]], missing: Sequence[Decimal],
-             stored: Optional[str] = None) -> Optional[str]:
-    """The series' usual group for chapters *missing* (see the module docstring): the owner's choice for the series
-    (*stored*), else the group the folder's chapter files use around the first of them; None when there is none."""
-    if stored and stored.strip():
+             stored: Optional[Any] = None, *, preferred: Optional[Sequence[str]] = None) -> Optional[str]:
+    """The series' usual group for chapters *missing* (see the module docstring): the highest-priority group from
+    *preferred* (ordered list) or *stored* (single group name or ordered list), else the group the folder's chapter
+    files use around the first of them; None when there is none."""
+    if preferred:
+        for g in preferred:
+            text = str(g or "").strip()
+            if text:
+                return text
+    if isinstance(stored, (list, tuple)):
+        for g in stored:
+            text = str(g or "").strip()
+            if text:
+                return text
+    elif isinstance(stored, str) and stored.strip():
         return stored.strip()
     if not held or not missing:
         return None
@@ -141,9 +176,14 @@ def usual_of(held: Mapping[Decimal, Sequence[str]], missing: Sequence[Decimal],
     return usual_group({n: list(gs) for n, gs in held.items()}, min(missing), [*groups, None])
 
 
-def provisional(scanlator: Optional[str], usual: Optional[str]) -> bool:
-    """A chapter from *scanlator* is provisional: the series has a usual group and it is another one
+def provisional(scanlator: Optional[str], usual: Optional[str], *,
+                preferred: Optional[Sequence[str]] = None) -> bool:
+    """A chapter from *scanlator* is provisional: when *preferred* is given, any group other than the #1 preferred
+    group is provisional; otherwise the series has a *usual* group and *scanlator* is another one
     (:func:`same_group`)."""
+    cleaned = [str(g or "").strip() for g in (preferred or ()) if str(g or "").strip()]
+    if cleaned:
+        return preferred_rank(scanlator, cleaned) != 0
     return bool(usual and _key(usual)) and not same_group(scanlator, usual)
 
 
@@ -258,15 +298,17 @@ def old_copy(ledger, journal, record_id: int, root: str) -> Optional[str]:
 
 
 def usual_copies(chapters: Sequence[SuwayomiChapter], watch: Sequence[Watched], *, source_id: str,
-                 queued_ids: Sequence[int] = ()) -> Tuple[List[Tuple[Watched, SuwayomiChapter]], List[str]]:
+                 queued_ids: Sequence[int] = (),
+                 preferred: Optional[Sequence[str]] = None) -> Tuple[List[Tuple[Watched, SuwayomiChapter]], List[str]]:
     """(the usual group's copies the source lists for the watched chapters, what is said of the others): the same
-    chapter number from the usual group (its latest upload) on the watched chapters' own source, not in the download
-    queue. A usual group's copy in another form (parts for a whole chapter, a whole for parts) is not taken: see the
-    module docstring."""
+    chapter number from the usual group (or a higher-ranked group in *preferred*) on the watched chapters' own source,
+    not in the download queue. A usual group's copy in another form (parts for a whole chapter, a whole for parts) is
+    not taken: see the module docstring."""
     from .chapters import _per_group, to_decimal
 
     per = _per_group(chapters)
     queued = {int(q) for q in queued_ids}
+    pref_list = [str(g or "").strip() for g in (preferred or ()) if str(g or "").strip()]
     pairs: List[Tuple[Watched, SuwayomiChapter]] = []
     notes: List[str] = []
     for w in watch:
@@ -275,7 +317,20 @@ def usual_copies(chapters: Sequence[SuwayomiChapter], watch: Sequence[Watched], 
         number = to_decimal(w.number)
         if number is None:
             continue
-        copy = next((ch for ch in per.get(number, {}).values() if same_group(ch.scanlator, w.usual)), None)
+        copy = None
+        if pref_list:
+            cur_rank = preferred_rank(w.group, pref_list)
+            limit = cur_rank if cur_rank is not None else len(pref_list)
+            better: List[Tuple[int, SuwayomiChapter]] = []
+            for ch in per.get(number, {}).values():
+                r = preferred_rank(ch.scanlator, pref_list)
+                if r is not None and r < limit:
+                    better.append((r, ch))
+            if better:
+                better.sort(key=lambda pair: pair[0])
+                copy = better[0][1]
+        if copy is None:
+            copy = next((ch for ch in per.get(number, {}).values() if same_group(ch.scanlator, w.usual)), None)
         if copy is not None:
             if w.status == DownloadStatus.FILED and w.external_ref and str(copy.id) == w.external_ref:
                 notes.append(f"ch {w.number}: waiting for the previous copy to be removed from the download folder")
@@ -345,5 +400,5 @@ def note_text(request: Mapping[str, Any], status: str) -> str:
 
 
 __all__ = ["KEY_REPLACED_BY", "KEY_REPLACES", "KEY_REPLACES_GROUP", "KEY_UNTIL", "KEY_USUAL", "MAX_TRIES", "WATCH_DAYS",
-           "Watched", "extra_for", "note_text", "old_copy", "provisional", "same_group", "send_usual_copies",
-           "usual_copies", "usual_of", "watched"]
+           "Watched", "extra_for", "note_text", "old_copy", "preferred_choice", "preferred_rank", "provisional",
+           "same_group", "send_usual_copies", "usual_copies", "usual_of", "watched"]

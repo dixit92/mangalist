@@ -55,7 +55,7 @@ import os
 import re
 import stat
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -411,9 +411,25 @@ def format_time(iso: str) -> str:
 
 # --- the default choice ----------------------------------------------------------------------------------
 
-def default_keep(group: DuplicateGroup) -> DuplicateFile:
-    """The file to keep by default: one from the series' usual group when the copies differ by group (the newest of
-    those), else the newest of the number, the largest of equally new ones (then by path, so it is stable)."""
+def preferred_file_rank(file: DuplicateFile, preferred_groups: Optional[Sequence[str]]) -> Optional[int]:
+    """0-based priority index of *file*'s scanlation group in *preferred_groups*, or None."""
+    if not preferred_groups or not file.group:
+        return None
+    from .downloads.usual_group import preferred_rank
+
+    return preferred_rank(file.group, preferred_groups)
+
+
+def default_keep(group: DuplicateGroup, preferred_groups: Optional[Sequence[str]] = None) -> DuplicateFile:
+    """The file to keep by default: the highest-ranked group in *preferred_groups* when any copy matches (the newest
+    of those), else one from the series' usual group when the copies differ by group (the newest of those), else the
+    newest of the number, the largest of equally new ones (then by path, so it is stable)."""
+    if preferred_groups:
+        ranked = [(r, f) for f in group.files if (r := preferred_file_rank(f, preferred_groups)) is not None]
+        if ranked:
+            best_rank = min(r for r, _f in ranked)
+            best_files = [f for r, f in ranked if r == best_rank]
+            return max(best_files, key=lambda f: (f.modified, f.size, f.path))
     usual = (group.usual_group or "").strip().casefold()
     if usual:
         same = [f for f in group.files if (f.group or "").strip().casefold() == usual]
@@ -622,3 +638,152 @@ def _take(root_dir: str) -> Tuple[Optional[RootLock], str]:
     except LockError as exc:
         return None, f"the root is busy (a scan or a filing holds its lock): {exc}"
     return lock, ""
+
+
+# --- automatic per-series duplicate rule (Backlog row 12; owner 2026-10-08: direct delete, no holding folder) -----
+
+@dataclass
+class AutoRemoveReport:
+    """Result of :func:`auto_remove_duplicates`."""
+
+    deleted: List[DiscardOutcome] = field(default_factory=list)
+    refused: List[DiscardOutcome] = field(default_factory=list)
+    planned: List[Tuple[DuplicateGroup, Tuple[str, ...]]] = field(default_factory=list)
+    skipped: List[Tuple[DuplicateGroup, str]] = field(default_factory=list)
+
+
+def auto_keep_winner(group: DuplicateGroup,
+                     preferred_groups: Optional[Sequence[str]] = None) -> Tuple[Optional[DuplicateFile], str]:
+    """Choose the single file to keep for an automatic duplicate removal, or ``(None, reason)`` when uncertain.
+
+    A winner is clear when:
+    1. *preferred_groups* ranks one file strictly above at least one other file;
+    2. ``group.usual_group`` distinguishes the series' group from another copy;
+    3. all copies share the same scanlation group (or have no conflicting named groups), in which case
+       :func:`default_keep` (newest, then largest) picks the winner.
+
+    When copies come from two different scanlation groups and neither *preferred_groups* nor ``group.usual_group``
+    picks a winner, returns ``(None, ...)`` so nothing is auto-deleted.
+    """
+    if len(group.files) < 2:
+        return None, "fewer than two files"
+    if preferred_groups:
+        ranks = [preferred_file_rank(f, preferred_groups) for f in group.files]
+        matched = [(r, f) for r, f in zip(ranks, group.files) if r is not None]
+        if matched:
+            best_rank = min(r for r, _f in matched)
+            if any(r != best_rank for r in ranks):
+                best_files = [f for r, f in matched if r == best_rank]
+                return max(best_files, key=lambda f: (f.modified, f.size, f.path)), "preferred scanlation group"
+    usual = (group.usual_group or "").strip().casefold()
+    if usual:
+        same = [f for f in group.files if (f.group or "").strip().casefold() == usual]
+        if same and len(same) < len(group.files):
+            return max(same, key=lambda f: (f.modified, f.size, f.path)), "series' usual group"
+    named = {(f.group or "").strip().casefold() for f in group.files if (f.group or "").strip()}
+    if len(named) > 1:
+        return None, "different scanlation groups with no preferred or usual group"
+    return default_keep(group, preferred_groups=preferred_groups), "newest/largest copy"
+
+
+def _effective_mode(db, series_id: Optional[int]) -> str:
+    fn = getattr(db, "effective_duplicate_mode", None)
+    if callable(fn):
+        return fn(series_id)
+    return "confirm"
+
+
+def _effective_preferred(db, series_id: Optional[int]) -> List[str]:
+    fn = getattr(db, "effective_preferred_groups", None)
+    if callable(fn):
+        return list(fn(series_id))
+    return []
+
+
+def auto_remove_duplicates(db, *, root_ids: Optional[Collection[int]] = None,
+                           series_ids: Optional[Collection[int]] = None,
+                           include_overlaps: bool = True,
+                           dry_run: bool = False) -> AutoRemoveReport:
+    """Automatically delete clear duplicate files for series whose effective duplicate mode is ``'auto'``.
+
+    Safety guards:
+    - Series in ``'off'`` or ``'confirm'`` mode are never touched.
+    - Direct delete through :func:`discard_duplicates` (no holding folder, under ``.mangalist.lock``, keeping at
+      least one copy of every number).
+    - Split chapters (e.g. ``2.1 + 2.2``) are never treated as duplicates.
+    - Exact duplicates require a clear winner (:func:`auto_keep_winner`): two different scanlation groups with no
+      preferred or usual group are skipped.
+    - Whole-and-parts overlaps (when *include_overlaps* is True) are auto-deleted ONLY when their cached content
+      verdict is ``whole = parts`` or ``copy`` (never ``undecided``, ``distinct``, ``wrong chapter``, hidden, or
+      dismissed).
+    """
+    from .store.settings import DUPLICATE_MODE_AUTO
+
+    report = AutoRemoveReport()
+    wanted_series = set(series_ids) if series_ids is not None else None
+
+    for group in find_duplicate_files(db, root_ids=root_ids):
+        if wanted_series is not None and group.series_id not in wanted_series:
+            continue
+        mode = _effective_mode(db, group.series_id)
+        if mode != DUPLICATE_MODE_AUTO:
+            report.skipped.append((group, f"series duplicate mode is {mode}"))
+            continue
+        preferred = _effective_preferred(db, group.series_id)
+        winner, reason = auto_keep_winner(group, preferred_groups=preferred)
+        if winner is None:
+            report.skipped.append((group, reason))
+            continue
+        discards = tuple(f.path for f in group.files if f.path != winner.path)
+        if discards:
+            report.planned.append((group, discards))
+
+    if include_overlaps:
+        from .duplicate_verdicts import (
+            VERDICT_COPY,
+            VERDICT_PARTS,
+            VERDICT_WRONG,
+            item_key,
+            judge,
+        )
+
+        overlaps = find_whole_and_parts(db, root_ids=root_ids, stand_ins=True)
+        auto_overlaps = []
+        for g in overlaps:
+            if wanted_series is not None and g.series_id not in wanted_series:
+                continue
+            mode = _effective_mode(db, g.series_id)
+            if mode != DUPLICATE_MODE_AUTO:
+                report.skipped.append((g, f"series duplicate mode is {mode}"))
+                continue
+            auto_overlaps.append(g)
+        if auto_overlaps:
+            judgement = judge(db, auto_overlaps)
+            for g in auto_overlaps:
+                v = judgement.verdicts.get(item_key(g))
+                if v is None:
+                    report.skipped.append((g, "no content verdict"))
+                    continue
+                if v.dismissed or v.hidden:
+                    report.skipped.append((g, f"hidden ({v.hidden_why})"))
+                    continue
+                if v.kind == VERDICT_WRONG:
+                    report.skipped.append((g, "wrong chapter verdict requires manual review"))
+                    continue
+                if v.kind not in (VERDICT_PARTS, VERDICT_COPY):
+                    report.skipped.append((g, f"verdict is {v.kind} (not safe for auto-delete)"))
+                    continue
+                if not v.discard or len(set(v.discard)) >= len(g.files):
+                    report.skipped.append((g, "no safe discard selection"))
+                    continue
+                report.planned.append((g, tuple(v.discard)))
+
+    if dry_run or not report.planned:
+        return report
+
+    outcomes = discard_duplicates(db, report.planned)
+    for outcome in outcomes:
+        (report.deleted if outcome.deleted else report.refused).append(outcome)
+    _log.info("Auto-duplicates: deleted %d, refused %d, skipped %d group(s)",
+              len(report.deleted), len(report.refused), len(report.skipped))
+    return report

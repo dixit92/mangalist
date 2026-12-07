@@ -450,3 +450,34 @@ def test_chapters_held_in_other_folder_are_not_offered_or_sent(qapp, tmp_path):
     panel.check_all.click()
     panel.check_all.click()
     assert "42" not in [c.number for c in panel.picks()]
+
+
+def test_preferred_groups_dialog_and_panel_apply(qapp, tmp_path):
+    from mangalist.store import Store
+
+    dlg = cp.PreferredGroupsDialog(global_groups=["Global A", "Global B"], series_groups=["Alpha Scans"],
+                                   series_title="Example Webcomic", suggestions=["Alpha Scans", "Beta Group"])
+    try:
+        assert dlg.series_editor.add_group("Beta Group")
+        assert dlg.series_groups() == ["Alpha Scans", "Beta Group"]
+        assert dlg.series_editor.move_group(1, -1)
+        assert dlg.series_groups() == ["Beta Group", "Alpha Scans"]
+        assert dlg.global_editor.add_group("Global C")
+        assert dlg.global_groups() == ["Global A", "Global B", "Global C"]
+        assert dlg.global_editor.remove_group(1)
+        assert dlg.global_groups() == ["Global A", "Global C"]
+    finally:
+        dlg.deleteLater()
+
+    db = Store(tmp_path / "app.db", import_legacy=False)
+    backend = FakeChapterBackend()
+    backend.db = db
+    panel, _, _ = make(qapp, backend)
+    open_series(qapp, panel, sid=4)
+    panel.apply_preferred_groups(["Beta Group", "Alpha Scans"], ["Global A"])
+    settle(qapp, panel)
+    assert db.series_preferred_groups(4) == ["Beta Group", "Alpha Scans"]
+    assert db.preferred_groups_default() == ["Global A"]
+    assert backend.groups_set[-1] == (4, "Beta Group")
+    # Ch 42 has both Alpha Scans and Beta Group -> Beta Group is now chosen
+    assert [c.id for c in panel.picks()] == [41, 142, 43]

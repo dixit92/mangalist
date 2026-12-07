@@ -401,3 +401,30 @@ def test_in_place_update_waits_while_provisional_record_is_still_filed(db, lib):
     pairs, notes = ug.usual_copies(lib.suwayomi.chapter_list, [w], source_id=MANGADEX.id)
     assert pairs == [] and any("waiting for the previous copy" in n for n in notes)
     assert check(db, lib).usual == 0
+
+
+def test_ordered_preferred_groups_rank_provisional_and_upgrade():
+    prefs = ["Top Scans", "Mid Scans", "Low Scans"]
+    assert ug.preferred_rank("top scans", prefs) == 0
+    assert ug.preferred_rank("Mid Scans", prefs) == 1
+    assert ug.preferred_rank("Unknown", prefs) is None
+    assert ug.preferred_choice(["Unknown", "Low Scans", "Mid Scans"], prefs) == "Mid Scans"
+
+    # usual_of supports ordered list via preferred= or stored=[...]
+    assert ug.usual_of({}, [D(1)], preferred=prefs) == "Top Scans"
+    assert ug.usual_of({}, [D(1)], stored=["Mid Scans", "Low Scans"]) == "Mid Scans"
+
+    # Only #1 preferred is non-provisional; #2 and unknown are provisional
+    assert not ug.provisional("Top Scans", None, preferred=prefs)
+    assert ug.provisional("Mid Scans", None, preferred=prefs)
+    assert ug.provisional("Unknown", None, preferred=prefs)
+
+    # usual_copies picks the highest-ranked available upgrade strictly better than w.group
+    w = ug.Watched(1, "4", "Low Scans", "Top Scans", MANGADEX.id, "/tmp/c4.cbz", "2099-01-01")
+    chs = [chapter(10, "4", "Mid Scans"), chapter(11, "4", "Low Scans")]
+    pairs, _notes = ug.usual_copies(chs, [w], source_id=MANGADEX.id, preferred=prefs)
+    assert len(pairs) == 1 and pairs[0][1].scanlator == "Mid Scans"
+    # When Top Scans also releases, Top Scans wins over Mid Scans
+    chs.append(chapter(12, "4", "Top Scans"))
+    pairs2, _notes2 = ug.usual_copies(chs, [w], source_id=MANGADEX.id, preferred=prefs)
+    assert len(pairs2) == 1 and pairs2[0][1].scanlator == "Top Scans"
