@@ -1253,6 +1253,7 @@ class Renamer:
         self._manual: Dict[str, FileUnits] = {}         # path -> what the owner says it holds (this session)
         self._deleted: Set[str] = set()                 # paths deleted from the window before the rescan removes their units
         self._english: Optional[Dict[str, Any]] = None  # the official English titles cache (read once per dry run)
+        self._library_heads: Optional[Tuple[Dict[str, Set[Tuple[int, Optional[int]]]], Dict[str, str]]] = None
 
     def set_file_units(self, path: str, units: Optional[FileUnits]) -> None:
         """What *path* holds, as the owner says (None forgets it): the next preview names it by these numbers. Kept for
@@ -1366,13 +1367,84 @@ class Renamer:
         return titles_for(rel.rsplit("/", 1)[-1], romaji, alts, top_level="/" not in rel,
                           official=getattr(entry, "english", None), english=getattr(entry, "mangadex_english", None))
 
+    def _library_head_index(self) -> Tuple[Dict[str, Set[Tuple[int, Optional[int]]]], Dict[str, str]]:
+        """Cross-root index of every present series's romaji head keys -> owning ``(series_id, mu_id)`` pairs, and
+        each series's official short name (keyed by ``title_key(clean_part(romaji))``) so a spinoff whose subtitle
+        follows ``:`` never collapses onto its main series and can prefer ``<ShortName> - <Subtitle>``."""
+        if self._library_heads is not None:
+            return self._library_heads
+        from .english_titles import SeriesRef
+        from .folder_scheme import clean_part, parse_folder, short_name_candidates, title_key
+
+        owners: Dict[str, Set[Tuple[int, Optional[int]]]] = {}
+        short_names: Dict[str, str] = {}
+        list_roots = getattr(self.db, "list_roots", None)
+        list_series = getattr(self.db, "list_series", None)
+        if not callable(list_roots) or not callable(list_series):
+            self._library_heads = (owners, short_names)
+            return self._library_heads
+        eng_cache = self.english_cache()
+        try:
+            roots = list_roots()
+        except Exception:  # noqa: BLE001
+            roots = ()
+        for r in roots:
+            try:
+                series_list = list_series(r.id)
+            except Exception:  # noqa: BLE001
+                continue
+            for s in series_list:
+                if getattr(s, "status", "present") != "present":
+                    continue
+                sid = int(getattr(s, "id", 0) or 0)
+                mu_id = getattr(s, "mu_id", None)
+                ident = (sid, mu_id)
+                romaji, alts, ids = self._record(r, s)
+                if romaji:
+                    rk = title_key(clean_part(romaji))
+                    if rk:
+                        owners.setdefault(rk, set()).add(ident)
+                    ref = SeriesRef.of(romaji, ids)
+                    entry = eng_cache.get(ref.key) if ref is not None else None
+                    cands = short_name_candidates(romaji, getattr(entry, "english", None), alts)
+                    if cands:
+                        sc = clean_part(cands[0])
+                        if sc:
+                            if rk and rk not in short_names:
+                                short_names[rk] = sc
+                            sk = title_key(sc)
+                            if sk:
+                                owners.setdefault(sk, set()).add(ident)
+                else:
+                    rel = getattr(s, "rel_path", "") or ""
+                    fk = title_key(clean_part(parse_folder(rel.rsplit("/", 1)[-1])[0])) if rel else ""
+                    if fk:
+                        owners.setdefault(fk, set()).add(ident)
+        self._library_heads = (owners, short_names)
+        return self._library_heads
+
+    def _other_series_heads(self, series) -> Tuple[Set[str], Dict[str, str]]:
+        """``(taken_keys, head_short_names)`` for *series* excluding *series* itself (and any other entry sharing its
+        MangaUpdates id)."""
+        owners, short_names = self._library_head_index()
+        sid = int(getattr(series, "id", 0) or 0)
+        mu_id = getattr(series, "mu_id", None)
+        taken: Set[str] = set()
+        for key, idents in owners.items():
+            if any(oid != sid and (mu_id is None or omu != mu_id) for oid, omu in idents):
+                taken.add(key)
+        return taken, short_names
+
     def scheme_folder_name(self, root, series, fits=None, max_chars: Optional[int] = None, *,
                            _record: Optional[Tuple[Optional[str], Tuple[str, ...], Dict[str, Any]]] = None
                            ) -> Optional[str]:
         """The scheme's name ``<romaji> [<English>]`` for the series' folder (None: no record title); *max_chars*: the
         room the path limit leaves for the name (:func:`mangalist.folder_scheme.name_room`, answer 85)."""
         titles = self.series_titles(root, series, _record=_record)
-        return titles.name(fits, max_chars) if titles is not None else None
+        if titles is None:
+            return None
+        taken, short_names = self._other_series_heads(series)
+        return titles.name(fits, max_chars, taken_keys=taken, head_short_names=short_names)
 
     def english_refs(self, root_ids: Optional[Sequence[int]] = None, series_ids: Optional[Sequence[int]] = None
                      ) -> List[Any]:
@@ -1405,6 +1477,7 @@ class Renamer:
         refs = self.english_refs() if refs is None else refs
         report = fill(self.db, refs, should_stop=should_stop, **fetchers)
         self._english = None
+        self._library_heads = None
         return report
 
     def series_title(self, root, series, *,
@@ -1635,6 +1708,7 @@ class Renamer:
         if root is None:
             raise LookupError(f"the library of series {series_id} is no longer configured")
         self._english = None                            # official English titles found since the last look
+        self._library_heads = None
         preview = self._preview(root, series, self.files_of(root, series), self.limits(),
                                 prefixes=skip_prefixes(self.db))
         self._log_preview([preview], f"series {preview.title!r}")
@@ -1693,6 +1767,7 @@ class Renamer:
             roots = [r for r in roots if r.enforce_naming != ENFORCE_OFF]
         dry = DryRun()
         self._english = None                            # official English titles found since the last look
+        self._library_heads = None
         todo = []
         for root in roots:
             for series in self.db.list_series(root.id):
