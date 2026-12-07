@@ -247,3 +247,35 @@ def test_the_settings_dialog_opens_on_the_extensions_page(qapp, db, backend, hos
     finally:
         dlg.done(0)
         dlg.deleteLater()
+
+
+def test_the_download_tab_update_all_updates_pending_and_reports_per_extension_failures(qapp, db, backend, host):
+    stored_check(db, host, **{MANGADEX_PKG: "1.4.199", WEEB_PKG: "1.4.1"})
+    tab = DownloadTab(backend, confirm=lambda p, t: True, refresh_ms=0, search_delay_ms=0, autostart=False)
+    try:
+        tab.refresh_extension_notice()
+        bar = tab.extensions_bar
+        assert bar.isVisibleTo(tab)
+        assert bar.update_all_button.isVisibleTo(bar) and bar.update_all_button.isEnabled()
+
+        # Partial failure: one fails, the other succeeds -> per-extension failure report.
+        host.update_errors[WEEB_PKG] = "signature mismatch"
+        bar.update_all_button.click()
+        wait_until(qapp, lambda: tab._ext_update_call is None)
+        assert host.installed[MANGADEX_PKG] == "1.4.200"
+        assert host.installed[WEEB_PKG] == "1.4.1"
+        assert bar.text_label.text().startswith("Not updated: Weeb Example:")
+        assert bar.text_label.property("tone") == "bad"
+        assert bar.isVisibleTo(tab) and bar.update_all_button.isVisibleTo(bar)
+
+        # Retry once unblocked -> succeeds and reports count.
+        host.update_errors.clear()
+        bar.update_all_button.click()
+        wait_until(qapp, lambda: tab._ext_update_call is None)
+        assert host.installed[WEEB_PKG] == "1.4.3"
+        assert bar.text_label.text() == "Updated 1 extension(s)."
+        assert bar.text_label.property("tone") == "ok"
+        assert not bar.update_all_button.isVisibleTo(bar)
+    finally:
+        tab.stop()
+        tab.deleteLater()
