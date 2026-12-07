@@ -62,9 +62,6 @@ def make_extension_updates(open_db: Optional[Callable[[], Any]] = None,
 
             db = get_store()
         settings = SuwayomiSettings(db)
-        if not settings.builtin:
-            _log.info("Extension updates: chapter downloads go through Suwayomi; nothing checked")
-            return JobResult("skipped", "Built-in extensions is not chosen for chapter downloads")
         url = settings.extension_host().url
         client = client_factory(url) if client_factory is not None else ExtensionHostClient(url, timeout=300.0)
         try:

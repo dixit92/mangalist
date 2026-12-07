@@ -163,24 +163,14 @@ def wanted(data_dir: Path, *, env: Optional[Mapping[str, str]] = None, open_sett
     """Read the switch and MangaList's settings: should the host run, and how."""
     from ...store.downloads import ExtensionHostConfig
 
-    from .on_demand import is_wanted
-
     mode = switch(env)
     if mode == "off":
         return Wanted(False, why=f"{ENV_SWITCH}=0")
-    config, chosen = ExtensionHostConfig(), False
+    config = ExtensionHostConfig()
     settings = open_settings() if open_settings is not None else _open_settings(data_dir)
-    why = "always on" if mode == "on" else "Built-in extensions chosen"
+    why = "always on" if mode == "on" else "Built-in extensions"
     if settings is not None:
-        config, chosen = settings.extension_host(), settings.builtin
-    if mode == "auto" and not chosen:
-        on_way = host_records(settings.store) if settings is not None else 0
-        if settings is not None and _safe(lambda: is_wanted(settings.store)):
-            why = "on demand (Suwayomi is chosen; asked for by the Extensions page, a test or a carry-over)"
-        elif on_way:
-            why = f"Suwayomi is chosen, but {on_way} chapter download(s) of the host are still to be finished"
-        else:
-            return Wanted(False, why="chapter downloads go through Suwayomi")
+        config = settings.extension_host()
     downloads = downloads_folder(data_dir, env, config.host_downloads)
     if config.host_downloads and usable_folder(config.host_downloads) is None:
         why += (f"; the Host downloads folder in Settings ({config.host_downloads}) and its parent folder do not exist - "
@@ -293,7 +283,7 @@ def _open_settings(data_dir: Path):
         return None
     settings = SuwayomiSettings(_SettingsOnly(db))
     try:
-        settings.backend()
+        settings.extension_host()
     except Exception:  # noqa: BLE001 - the window or the runner is still creating it: next poll
         _log.info("Extension host: MangaList's settings could not be read yet (%s)", db)
         return None

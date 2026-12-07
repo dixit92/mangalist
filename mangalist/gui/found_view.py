@@ -119,10 +119,10 @@ PART_REASON = "reason"          # tooltip only: why it waits
 PART_STATUS = "status"          # tooltip only: the status chip
 
 SEND_TIP = ("Send it now: a torrent goes to qBittorrent (or waits in the queue past the download budget), chapters to "
-            "Suwayomi (Enter on the selected row)")
+            "the extension host (Enter on the selected row)")
 SKIP_TIP = "Do not get it: it leaves the list and is not offered again (Delete on the selected row)"
-SOURCE_TIP = ("Open the series in Missing chapters to pick where its chapters come from: MangaDex or your other Suwayomi "
-              "sources. Remembered for the series")
+SOURCE_TIP = ("Open the series in Missing chapters to pick where its chapters come from: MangaDex or your other "
+              "chapter sources. Remembered for the series")
 MORE_TIP = ("This series: Show in To get (its other releases or chapters), Show in List, Open folder, Automatic "
             "downloads, Skip all of its findings")
 CHANGE_SOURCE_TEXT = "Change source…"
