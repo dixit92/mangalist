@@ -8,7 +8,7 @@ image (`packaging/docker/Dockerfile`) and offered in Settings as "Built-in exten
 A small JVM program: it reads an extension repository (keiyoushi's `index.json` by default - the one MangaList's
 Suwayomi uses), installs extensions (keiyoushi's ready JVM jar, or an APK converted with dex2jar), loads their sources
 and answers a local JSON API. Underneath it uses Suwayomi's Android compatibility layer and Tachiyomi source API,
-vendored under `vendor/suwayomi` (MPL-2.0; provenance and changes in `vendor/suwayomi/README.md`) - but no Suwayomi
+vendored under `vendor/suwayomi` (MPL-2.0 and Apache-2.0; provenance and changes in `vendor/suwayomi/README.md`) - but no Suwayomi
 server, database, GraphQL or web UI. MangaList's client is `mangalist/services/extensions`.
 
 ## Build and run
@@ -62,7 +62,7 @@ Binds `127.0.0.1` by default and has **no login** - keep it on localhost (in Man
 
 So that a web page open in a browser on the same machine cannot call it, every request is screened first: one with an
 `Origin` header is refused (403), one whose `Host` is not `127.0.0.1`, `localhost` or `[::1]` (with or without a port)
-is refused (403), and a `POST` / `DELETE` body must be sent as `Content-Type: application/json` (else 415).
+is refused (403) when bound to loopback, and a `POST` / `DELETE` body must be sent as `Content-Type: application/json` (else 415).
 
 | Call | Answer |
 | --- | --- |

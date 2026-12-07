@@ -19,6 +19,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonPrimitive
 import suwayomi.tachidesk.server.serverConfig
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.URLDecoder
 import java.util.concurrent.Executors
@@ -115,7 +116,6 @@ data class InstallRequest(
     val pkg: String? = null,
     /** The repository's index, one of the host's list (default: the first one listing [pkg]). */
     val repo: String? = null,
-    val apkUrl: String? = null,
     /** "jar" (default: keiyoushi's ready jar when the index has one) or "apk" (convert the APK with dex2jar). */
     val format: String = "jar",
     /** How long to wait for a chapter of its sources that is downloading, when it is installed (else HTTP 409). */
@@ -152,7 +152,7 @@ class HttpError(
  * - `GET  /health`
  * - `GET  /repos`, `POST /repos {url}`, `DELETE /repos {url}` - the repository list ([RepoList])
  * - `GET  /repo[?url=<index url>]` - every listed repository's extensions (or one repository's), each with its `repo`
- * - `GET  /extensions`, `POST /extensions/install {pkg[, repo][, format: jar|apk] | apkUrl}`,
+ * - `GET  /extensions`, `POST /extensions/install {pkg[, repo][, format: jar|apk][, waitSeconds]}`,
  *   `POST /extensions/update {pkg[, waitSeconds]}`, `POST /extensions/uninstall {pkg[, waitSeconds]}`
  * - `GET  /sources`
  * - `GET  /sources/{id}/popular?page=1`, `GET /sources/{id}/latest?page=1`, `GET /sources/{id}/search?q=..&page=1`
@@ -181,6 +181,7 @@ class ApiServer(
             explicitNulls = true
         }
     private val localHost = Regex("""(127\.0\.0\.1|localhost|\[::1])(:\d+)?""", RegexOption.IGNORE_CASE)
+    private val loopbackOnly: Boolean = isLoopbackBind(bind)
     private lateinit var server: HttpServer
 
     val port: Int
@@ -246,22 +247,19 @@ class ApiServer(
                 method == "GET" && path == "/extensions" -> reply(ex, json.encodeToJsonElement(extensions()))
                 method == "POST" && path == "/extensions/install" -> {
                     val req = request<InstallRequest>(ex)
+                    val pkg = req.pkg?.trim()?.takeIf { it.isNotEmpty() } ?: throw HttpError(400, "give pkg")
                     val repoUrl =
                         req.repo?.trim()?.takeIf { it.isNotEmpty() }
-                            ?: req.pkg?.let { pkg -> repos.urls().firstOrNull { u -> runCatching { repos.index(u) }.getOrNull()?.extensions?.any { it.pkg == pkg } == true } }
+                            ?: repos.urls().firstOrNull { u -> runCatching { repos.index(u) }.getOrNull()?.extensions?.any { it.pkg == pkg } == true }
                             ?: repos.first()
                             ?: throw HttpError(400, "the host has no repository: add one first")
                     if (repoUrl !in repos) throw HttpError(400, "$repoUrl is not in the repository list: add it first")
                     val index = repos.index(repoUrl, fresh = true)
-                    val url =
-                        req.apkUrl ?: run {
-                            val pkg = req.pkg ?: throw HttpError(400, "give pkg (with repo) or apkUrl")
-                            val entry =
-                                index.extensions.firstOrNull { it.pkg == pkg }
-                                    ?: throw HttpError(404, "$pkg is not in ${index.name} ($repoUrl)")
-                            if (req.format == "apk") entry.apkUrl else entry.jarUrl ?: entry.apkUrl
-                        }
-                    val current = req.pkg?.let { registry.installed[it] }
+                    val entry =
+                        index.extensions.firstOrNull { it.pkg == pkg }
+                            ?: throw HttpError(404, "$pkg is not in ${index.name} ($repoUrl)")
+                    val url = if (req.format == "apk") entry.apkUrl else entry.jarUrl ?: entry.apkUrl
+                    val current = registry.installed[pkg]
                     if (current != null) {
                         val from = current.repo ?: defaultRepo
                         if (from != repoUrl) {
@@ -528,8 +526,9 @@ class ApiServer(
 
     /**
      * The API has no login, so a web page open in a browser on this machine must not be able to call it: a request
-     * with an `Origin` (a page's script or form), one that names another host (a DNS name pointed at 127.0.0.1) and a
-     * body that is not sent as JSON (what a page can post without the browser asking first) are refused.
+     * with an `Origin` (a page's script or form), one that names another host when bound to loopback (a DNS name
+     * pointed at 127.0.0.1) and a body that is not sent as JSON (what a page can post without the browser asking
+     * first) are refused.
      */
     private fun screen(
         ex: HttpExchange,
@@ -538,7 +537,7 @@ class ApiServer(
         val headers = ex.requestHeaders
         if (headers.getFirst("Origin") != null) throw HttpError(403, "requests from a web page are not accepted")
         val host = headers.getFirst("Host")
-        if (host != null && !localHost.matches(host.trim())) {
+        if (loopbackOnly && host != null && !localHost.matches(host.trim())) {
             throw HttpError(403, "this API answers only as 127.0.0.1, localhost or [::1], not as $host")
         }
         val hasBody = (headers.getFirst("Content-Length")?.toLongOrNull() ?: 0) > 0 || headers.containsKey("Transfer-Encoding")
@@ -547,6 +546,13 @@ class ApiServer(
         ) {
             throw HttpError(415, "send the body as Content-Type: application/json")
         }
+    }
+
+    private fun isLoopbackBind(addr: String): Boolean {
+        val b = addr.trim().removePrefix("[").removeSuffix("]")
+        if (b.isEmpty()) return false
+        if (b.equals("localhost", ignoreCase = true) || b == "127.0.0.1" || b == "::1") return true
+        return runCatching { InetAddress.getByName(b).isLoopbackAddress }.getOrDefault(false)
     }
 
     private fun body(ex: HttpExchange): String = ex.requestBody.use { String(it.readBytes(), Charsets.UTF_8) }

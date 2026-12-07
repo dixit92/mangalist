@@ -1,8 +1,11 @@
 # Vendored from Suwayomi-Server
 
 Source: https://github.com/Suwayomi/Suwayomi-Server, tag **v2.4.2366** (commit `40bc5da57820324ed0ae724cbbc020cc4673b594`), copied 2026-10-21.
-License: **MPL-2.0** (`LICENSE` here). Every file under this folder stays under the MPL-2.0, including the changes
-listed below; MangaList's own code (`../../host/src/main/kotlin/mangalist`) is not covered by it.
+License: **MPL-2.0** (`LICENSE` here) for Suwayomi-Server's own files, and **Apache-2.0** for the upstream
+Android Open Source Project / AndroidX / `com.squareup.duktape` / `org.json` / `libcore` / `dalvik` and
+Tachiyomi-derived files under `AndroidCompat/src/main/java/` and `tachiyomi/` that carry Apache-2.0 headers.
+Every file under this folder keeps its upstream license, including the changes listed below; MangaList's own code
+(`../../host/src/main/kotlin/mangalist`) is MIT-licensed and not covered by MPL-2.0.
 
 ## What is here
 

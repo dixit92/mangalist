@@ -3,10 +3,13 @@ package mangalist.extensionhost
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 import java.util.zip.ZipFile
+import kotlin.io.path.createDirectories
 import kotlin.io.path.createTempDirectory
 import kotlin.io.path.exists
 import kotlin.io.path.listDirectoryEntries
 import kotlin.io.path.name
+import kotlin.io.path.writeBytes
+import kotlin.io.path.writeText
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -262,5 +265,75 @@ class DownloaderTest {
         assertTrue(ran)
         waitFor(what = "the held chapter") { downloader.status().queue.isEmpty() } // released: it goes on
         assertTrue(store.chapter(c1.id)!!.downloaded)
+    }
+
+    @Test
+    fun `re-uploaded chapter does not reuse stale cached pages by file name`() {
+        val c1 = chapters().getValue("/c/1")
+        // stale cache from an earlier 3-page upload (with an old manifest and an extra 003.png), picked up on restore/retry
+        val cache = dir.resolve("cache").resolve(c1.id.toString()).createDirectories()
+        val stale = PNG + "STALE".toByteArray()
+        val fresh = PNG + "FRESH".toByteArray()
+        cache.resolve("001.png").writeBytes(stale)
+        cache.resolve("002.png").writeBytes(stale)
+        cache.resolve("003.png").writeBytes(stale)
+        cache.resolve(".pages").writeText("0\t\t${images.base}/img/old-0.png\n1\t\t${images.base}/img/old-1.png\n2\t\t${images.base}/img/old-2.png")
+
+        images.bodies["/img/c-1-0.png"] = fresh
+        images.bodies["/img/c-1-1.png"] = fresh
+        store.saveQueue(listOf(QueueRow(c1.id, Downloader.QUEUED, 1)))
+        downloader.restore()
+        waitFor(what = "re-uploaded download") { downloader.status().queue.isEmpty() }
+
+        val cbz = library.cbzOf(store.chapter(c1.id)!!)
+        ZipFile(cbz.toFile()).use { zip ->
+            val names = zip.entries().asSequence().map { it.name }.toList()
+            assertEquals(listOf("001.png", "002.png", "ComicInfo.xml"), names)
+            assertTrue(zip.getInputStream(zip.getEntry("001.png")).readBytes().contentEquals(fresh))
+            assertTrue(zip.getInputStream(zip.getEntry("002.png")).readBytes().contentEquals(fresh))
+        }
+    }
+
+    @Test
+    fun `in-place re-upload after ERROR fetches fresh pages on re-enqueue`() {
+        val c1 = chapters().getValue("/c/1")
+        val stale = PNG + "OLD-V1".toByteArray()
+        val fresh = PNG + "NEW-V2".toByteArray()
+        // simulate a leftover cached page 1 when the chapter is in ERROR and then re-enqueued after an in-place re-upload
+        images.failures.set(3)
+        downloader.enqueue(listOf(c1.id))
+        waitFor(what = "ERROR") { downloader.status().queue.singleOrNull()?.state == Downloader.ERROR }
+
+        val cache = dir.resolve("cache").resolve(c1.id.toString()).createDirectories()
+        cache.resolve("001.png").writeBytes(stale)
+        cache.resolve(".pages").writeText("0\t\t${images.base}/img/c-1-0.png\n1\t\t${images.base}/img/c-1-1.png")
+
+        images.bodies["/img/c-1-0.png"] = fresh
+        images.bodies["/img/c-1-1.png"] = fresh
+        downloader.enqueue(listOf(c1.id))
+        waitFor(what = "fresh retry") { downloader.status().queue.isEmpty() }
+
+        val cbz = library.cbzOf(store.chapter(c1.id)!!)
+        ZipFile(cbz.toFile()).use { zip ->
+            assertTrue(zip.getInputStream(zip.getEntry("001.png")).readBytes().contentEquals(fresh))
+            assertTrue(zip.getInputStream(zip.getEntry("002.png")).readBytes().contentEquals(fresh))
+        }
+    }
+
+    @Test
+    fun `immediate dequeue does not race with item job start`() {
+        val c2 = chapters().getValue("/c/2")
+        repeat(40) {
+            val gate = CompletableDeferred<Unit>()
+            source.gate = gate
+            downloader.enqueue(listOf(c2.id))
+            downloader.dequeue(listOf(c2.id))
+            gate.complete(Unit)
+            assertEquals(emptyList(), downloader.status().queue)
+        }
+        Thread.sleep(200)
+        assertFalse(store.chapter(c2.id)!!.downloaded)
+        assertFalse(library.cbzOf(store.chapter(c2.id)!!).exists())
+        assertFalse(dir.resolve("cache").resolve(c2.id.toString()).exists())
     }
 }
