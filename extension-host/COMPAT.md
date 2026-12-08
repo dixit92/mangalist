@@ -80,8 +80,7 @@ Endpoints and behaviors MangaList's client relies on beyond `/compat`:
 ## Registering a manga
 
 - `POST /compat/manga {sourceId, url, title}` -> `{id, title, url, sourceId, inLibrary}`: get-or-create the host's manga id
-  for `(sourceId, url)` (`404` when the source is not installed, `400` without `sourceId` or `url`). Used once by MangaList's
-  carry-over from Suwayomi (`mangalist/services/extensions/carry_over.py`) to give each series' chosen manga a host id.
+  for `(sourceId, url)` (`404` when the source is not installed, `400` without `sourceId` or `url`).
 
 ## Database instance id, lookup by id, and logs
 
@@ -90,7 +89,7 @@ Endpoints and behaviors MangaList's client relies on beyond `/compat`:
   (`mangalist/downloads/host_identity.py`): another id means the database was reset or restored, and those ids name other
   mangas and chapters now.
 - `GET /compat/manga/{id}` -> `{id, title, url, sourceId, inLibrary, initialized, thumbnailUrl}` as stored (no request to
-  the source; `404` for an unknown id): MangaList's carry-back to Suwayomi reads a host manga's url with it.
+  the source; `404` for an unknown id).
 - At its start the host logs an ERROR when file names are not UTF-8 (`sun.jnu.encoding`; an ASCII locale fails every
   non-ASCII chapter, group or manga name), and its log lines are `yyyy-MM-dd HH:mm:ss  LEVEL  logger  [thread] text`
   (MangaList's own format, `WARN` written `WARNING`).
