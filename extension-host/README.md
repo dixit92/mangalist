@@ -1,22 +1,20 @@
 # MangaList extension host
 
-Runs Mihon / Tachiyomi extensions without Suwayomi, for MangaList. It began as a prototype on the branch
-`prototype/mihon-extensions` (owner, 2026-10-21: "develop a mangalist version that can work without Suwayomi and can
-use and get the Mihon extensions ... Make this a prototype"); since 2026.10.56 it is on `main`, built into the Docker
-image (`packaging/docker/Dockerfile`) and offered in Settings as "Built-in extensions" next to Suwayomi.
+Runs Mihon / Tachiyomi extensions natively for MangaList without requiring a separate Suwayomi server. It is built into
+the Docker image (`packaging/docker/Dockerfile`) and configured in Settings under **Built-in extensions**.
 
-A small JVM program: it reads an extension repository (keiyoushi's `index.json` by default - the one MangaList's
-Suwayomi uses), installs extensions (keiyoushi's ready JVM jar, or an APK converted with dex2jar), loads their sources
-and answers a local JSON API. Underneath it uses Suwayomi's Android compatibility layer and Tachiyomi source API,
-vendored under `vendor/suwayomi` (MPL-2.0 and Apache-2.0; provenance and changes in `vendor/suwayomi/README.md`) - but no Suwayomi
-server, database, GraphQL or web UI. MangaList's client is `mangalist/services/extensions`.
+A small JVM program: it reads an extension repository (keiyoushi's `index.json` by default), installs extensions
+(keiyoushi's ready JVM jar, or an APK converted with dex2jar), loads their sources and answers a local JSON API.
+Underneath it uses Suwayomi's Android compatibility layer and Tachiyomi source API, vendored under `vendor/suwayomi`
+(MPL-2.0 and Apache-2.0; provenance and changes in `vendor/suwayomi/README.md`) - without a Suwayomi server, database,
+GraphQL layer or web UI. MangaList's client is `mangalist/services/extensions`.
 
 ## Build and run
 
 ```sh
 ./gradlew :host:installDist          # JDK 21; output: host/build/install/mangalist-extension-host (~152 MB)
 host/build/install/mangalist-extension-host/bin/mangalist-extension-host --data ./.data --port 4570 \
-    --flaresolverr http://192.168.2.50:8191   # optional: the owner's FlareSolverr container (MANGALIST_FLARESOLVERR_URL)
+    --flaresolverr http://<flaresolverr-host>:8191   # optional (MANGALIST_FLARESOLVERR_URL)
 ./gradlew :host:test                 # unit, HTTP and process tests (below)
 ```
 
@@ -45,14 +43,13 @@ python -m mangalist.services.extensions --url http://127.0.0.1:4570 demo
 
 ## Cloudflare (FlareSolverr)
 
-The host does not solve Cloudflare challenges itself: it uses the owner's FlareSolverr container (owner, 2026-10-21: "we
-already have a Flaresolverr docker, so it doesn't need to be a part of MangaList"). With `--flaresolverr URL` (or
+The host does not solve Cloudflare challenges itself; instead it delegates to an external FlareSolverr instance. With `--flaresolverr URL` (or
 `MANGALIST_FLARESOLVERR_URL`; options `--flaresolverr-timeout 60`, `--flaresolverr-session mangalist`,
 `--flaresolverr-session-ttl 15`) Suwayomi's own `CloudflareInterceptor` (vendored unchanged) sees a challenge (403 / 503
 from a Cloudflare server), asks FlareSolverr to open the page, keeps the clearance cookies it returns and retries with
 FlareSolverr's User-Agent. The sources are then made again so their headers carry that User-Agent (the cookie is bound
 to it), so later requests pass without FlareSolverr until the cookie expires. The host uses its own FlareSolverr session
-(`mangalist`), not Suwayomi's (`suwayomi`). Without `--flaresolverr`, a challenged request fails with "Cloudflare bypass
+(`mangalist`), separate from Suwayomi's (`suwayomi`). Without `--flaresolverr`, a challenged request fails with "Cloudflare bypass
 currently disabled". `GET /health` says which (`flareSolverr`: the URL or `off`).
 
 ## API
@@ -129,9 +126,9 @@ v2.4.2366 does it (its code was read for each):
 
 ## Extensions: repositories, signature check, updates, preferences
 
-**Repositories** (lane U, 2026-10-22; Suwayomi's `extensionRepos`, Mihon's repository list): the host keeps a list in
+**Repositories** (compatible with Suwayomi's `extensionRepos` and Mihon's repository list): the host keeps a list in
 `<data>/repos.json` - `[{url, name, signingKey, addedAt}]`. The first start seeds it with the `--repo` options (none:
-keiyoushi's `index.json`); a later start adds an `--repo` that is not listed yet and never removes one (removing is
+keiyoushi's `index.json`); a later start adds a `--repo` that is not listed yet and never removes one (removing is
 `DELETE /repos`). `POST /repos` fetches the index first and refuses an address that is not an extension index (not JSON,
 no `extensionList.extensions` / legacy list) or that gives no signing key; it keeps the repository's name and key. A
 repository given with `--repo` keeps the key of its first fetch. **Each repository's own key is enforced** at install and
@@ -141,7 +138,7 @@ update; an index that later names another key is not trusted (400 "its signing k
 from the other one while it is installed is refused (409; uninstall first). An extension whose repository was removed
 stays installed and working (`repoListed: false`, no `updateAvailable`, update 409).
 
-**An update never runs under a download of its own sources** (lane U): the old version's source object is what a
+**An update never runs under a download of its own sources:** the old version's source object is what a
 running chapter download uses, and an update closes that version's class loader and deletes its jar - a class the
 download still needed would then fail to load. So update, reinstall and uninstall go through the download queue
 (`Downloader.whileIdle`): the extension's sources are held (no new chapter of theirs starts; other sources go on), a
@@ -170,64 +167,30 @@ host removes Chromium's profile lock left by an earlier container (a recreated c
 Chromium then refuses the profile). `--webview off`: CEF is never started; an extension that opens a WebView fails with
 "CEF is disabled".
 
-## What the prototype showed (2026-10-21, keiyoushi's repository, the owner's own series)
+## Compatibility notes & benchmarks
 
-| Source | Install | Search -> chapters -> pages -> image |
-| --- | --- | --- |
-| MangaDex 1.6.0 (61 sources) | jar, < 1 s | Fragrant Flower: 8 English chapters, newest no. 187.5, 6 pages, JPEG 287,684 bytes |
-| Weeb Central 1.6.25 | jar | Absolute Regression: 124 chapters, 22 pages, PNG 277,786 bytes |
-| MangaFire 1.6.34 (7 sources) | jar | Dungeon Gakuen: 50 chapters (newest 39.1), 14 pages, JPEG 207,681 bytes |
-| Comix 1.6.54 | jar | **fails**: it opens a WebView ("No factory registered") - needs a browser engine |
-| ManhwaRead 1.6.0 (behind Cloudflare) | jar | Moby Dick: without FlareSolverr "Cloudflare bypass currently disabled"; with it, the challenge solved in 13 s, then 102 chapters, 45 pages, WebP 576,360 bytes with no further FlareSolverr call |
-
-Found on the way:
-- keiyoushi's `index.min.json` now only tells old apps to update; the real index is `index.json`, with ready JVM jars.
-- Converting keiyoushi's minified APKs with dex2jar fails JVM verification ("Bad type on operand stack" in MangaDex 1.6.0);
-  their jars load as they are. Suwayomi also installs the jar when there is one.
-- keiyoushi's shared code requires an interceptor named `CloudflareInterceptor` in the default client.
+Implementation notes from testing against keiyoushi's repository:
+- keiyoushi's `index.min.json` only tells old apps to update; the real index is `index.json`, which provides ready JVM jars.
+- Converting keiyoushi's minified APKs with dex2jar fails JVM verification ("Bad type on operand stack"); their jars load directly (Suwayomi also prefers the jar when present).
+- keiyoushi's shared code expects an interceptor named `CloudflareInterceptor` in the default client.
 - Extensions use `Dispatchers.Main`: the host runs an Android main looper, as Suwayomi does.
 
-## Parity with Suwayomi (lane H, 2026-10-22): downloads through `/compat`
-
-Every extension installed from keiyoushi's repository with the signature check (all `9add655a...`), one chapter each
-downloaded through `/compat` (search -> chapters -> enqueue -> CBZ), in a 2 GB / 4 CPU container:
-
-| Source | Search | Chapters | Download | CBZ |
-| --- | --- | --- | --- | --- |
-| MangaDex (EN) | 0.6 s | 1.2 s, 1 chapter (no. 127.5) | 6.7 s | 10 pages, 18.2 MB, ComicInfo Number 127.5, Translator, Web |
-| Weeb Central (EN) | 0.5 s | 4.0 s, 124 chapters | 20.8 s | Episode 1: 231 pages, 22.9 MB (Episode 3: 143 pages in 14.3 s) |
-| MangaFire (EN) | 0.5 s | 0.9 s, 50 chapters | 18.7 s | 29 pages, 16.8 MB; the title's trailing `.` cut from its folder name |
-| ManhwaRead (EN), Cloudflare | 13.5 s (FlareSolverr) | 0.3 s, 102 chapters | 5.6 s | 41 WebP pages, 9.5 MB, no group: `Chapter 01.cbz` |
-| Comix (EN), WebView | 19 s the first time (Chromium downloaded 6.5 s, unpacked 10.4 s, started 0.8 s), then 1-3 s | **fails**: "Could not find the site's chapters API" | - | - |
-
-Comix: the WebView works (Comix's search runs in it: Chromium navigation, request interception, the JavaScript bridge),
-but its chapter list and pages failed on 2026-10-22 - with the same error in a throwaway Suwayomi v2.4.2366 container
-that day. The cause looked like the site, not the browser: comix.to's build of that day (`35595e3de3c99889c1aa70`)
-wrapped its API client in a `Proxy` that hides its keys and binds its functions, so the extension's script could not
-find the method it looks for (read with `/webview/debug-eval`). **Correction (2026-10-24, MangaList's transition
-audit E1):** the owner's own Suwayomi filed Comix chapters on 2026-10-23, so "it fails the same way in Suwayomi" does
-not hold in general; on the host Comix 1.6.56 failed with `RuntimeException: Stub!` from the KCEF WebView provider
-(`insertVisualStateCallback`) - a host-side gap, not the site. Comix is left as it is for now (owner's choice).
-
-Memory (`docker stats`, the same container): idle with no WebView 117 MiB (174 MiB after a download), downloading
-187 MiB at most; with the WebView started (Chromium's processes) 353-413 MiB, idle 409 MiB, downloading 414 MiB.
-`--webview off` and a WebView never opened cost nothing.
+Typical resource footprint in a 2 GB / 4 CPU container (`docker stats`):
+- Idle with no WebView: ~117 MiB (~174 MiB after a download; ~187 MiB peak while downloading).
+- With the WebView started (Chromium processes): ~353-414 MiB.
+- `--webview off` (or never opening a WebView) adds no browser overhead.
 
 ## Tests
 
-`./gradlew :host:test`: 69 tests - 47 unit (CBZ layout and names against MangaList's `suwayomi_name`, ComicInfo, ids
-across a restart, the chapter merge, the queue: success, 3 failures -> ERROR, one more try, restart, dequeue, two
-sources at once, an update waiting for its source's download with that source's queue held; signatures of jars and v2
-APKs; preferences; the repository index; the repository list: seeding and persistence, add checked first, remove, the
-key kept per repository and a changed key refused, every repository's extensions; a cut-off `installed.json`), 21 HTTP (`/compat`, extension
-management - a failed update keeping the installed version, bad calls answered 400, the screening of requests - and
-the repositories - `/repos`, `GET /repo` from two repositories with a shared package, each repository's
-own key at install, updates only from the repository installed from, a removed repository - against an in-process
-server with a fake source and local image / repository servers), 1 process (the real host program started, stopped and
-started again: ids and queue kept).
+`./gradlew :host:test`: 69 tests covering unit tests (CBZ layout and names against MangaList's `suwayomi_name`,
+ComicInfo, id stability across restarts, chapter merge, download queue retry/restart/dequeue/parallelism, update
+waiting on active downloads, jar and v2 APK signature checks, preferences, repository management and key pinning),
+in-process HTTP tests (`/compat`, extension management, request screening, multi-repo behavior against a fake source),
+and a live process restart test (verifying ids and queue persist).
 
-## Not in the host
+## Known limitations
 
-- Comix's chapters (the extension, not the host: see above).
-- APK installs convert with dex2jar, which fails for keiyoushi's minified APKs at run time (the signature check passes);
-  the jar is the format to use.
+- **Comix WebView stub:** On the host, Comix fails with `RuntimeException: Stub!` from the KCEF WebView provider
+  (`insertVisualStateCallback`) - a host-side WebView stub gap affecting extensions that call this Android WebView API.
+- **Minified APKs:** APK installs convert with dex2jar, which fails for keiyoushi's minified APKs at run time (even
+  when the signature check passes); use the JVM jar format instead.
