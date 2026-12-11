@@ -329,7 +329,9 @@ def _full_parse_due(db: Any, now: datetime, interval: Optional[timedelta],
 
         choice = resolve_schedule(SCHEDULE_BY_JOB["rescan"], db, env)
         sched = parse_schedule(choice.text)
-        if isinstance(sched, DailyAt) and sched.next_after(last, local_timezone(env)) <= now_utc:
+        # Allow a 23 h DST spring-forward day to hit its DailyAt slot without triggering shortly after a recent full parse.
+        if (isinstance(sched, DailyAt) and (now_utc - last) >= timedelta(hours=22)
+                and sched.next_after(last, local_timezone(env)) <= now_utc):
             return True
     except Exception:  # noqa: BLE001
         pass
