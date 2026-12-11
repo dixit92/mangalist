@@ -24,12 +24,6 @@ _DEFAULTS: Dict[str, Any] = {
     "examined": [],
     # Whether to automatically start MU lookup after a scan.
     "mu_autostart": False,
-    # Column names that are hidden by default.
-    "hidden_columns": ["Vol %", "Ch %", "Both %"],
-    # QHeaderView state as hex string — persists column order/widths.
-    "column_state": "",
-    # QSplitter sizes [left_px, right_px]; empty = use defaults.
-    "splitter_sizes": [],
 }
 
 
@@ -82,8 +76,6 @@ def load() -> "Settings":
     merged["window"] = win
     if not isinstance(merged.get("examined"), list):
         merged["examined"] = []
-    if not isinstance(merged.get("hidden_columns"), list):
-        merged["hidden_columns"] = list(_DEFAULTS["hidden_columns"])
     return Settings(merged)
 
 

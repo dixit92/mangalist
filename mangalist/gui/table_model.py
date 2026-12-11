@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal
-from PySide6.QtGui import QColor
 
 from ..alias_search import Creator, CreatorIndex, creators_from_export, distinct_titles
 from ..knowledge import LINK_CONFIRMED, SOURCE_MANGAPIXER, OfficialLink, SeriesKnowledge, from_own_matcher
@@ -18,7 +17,6 @@ from ..mu_progress import behind_sort_key, format_behind, format_behind_tooltip
 from ..official_sources import KIND_SEARCH, official_links, primary_label
 from .colors import qcolor
 from .list_text import english_text
-from .palette import current
 from .shell import DuplicateSeries
 from ..states import MISSING_STATES, STATE_ORDER, WANTED_STATES, SeriesState, State, fallback_inventory_from_entry
 from ..wanted import evaluate, held_volumes
@@ -154,17 +152,6 @@ def state_matches(state: Optional[SeriesState], key: Optional[str]) -> bool:
     if key == State.UPGRADE.value:  # incl. Complete + Upgrade available (owner rule c)
         return state.state == State.UPGRADE or state.complete_with_upgrade
     return state.state.value == key
-
-# Row tints, palette tokens read at data() time (a switch of Appearance shows at the next repaint): examined rows
-# green, a match in the review tier orange, the row being fetched from MangaUpdates blue - each distinct from the
-# picked row.
-ROW_TINTS = {"EXAMINED_ROW_BG": "ok_bg", "WEAK_MATCH_BG": "warn_bg", "MU_PROCESSING_BG": "busy_row"}
-
-
-def __getattr__(name: str):
-    if name in ROW_TINTS:                       # the old constants: the tint in the current palette
-        return QColor(getattr(current(), ROW_TINTS[name]))
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def under_any(folder: str, tops: Iterable[str]) -> bool:
@@ -1323,16 +1310,6 @@ def _official_tooltip(links: List[OfficialLink]) -> str:
     return "\n".join(lines)
 
 
-def _is_mixed_layout(e: MangaEntry) -> bool:
-    """True when volumes live in subfolders and chapters are also present.
-
-    This signals we should compare volume counts (not chapters) against the
-    official publisher release for the Behind column.
-    """
-    subfolder_vols = e.n_volume_files - e.parent_volume_files
-    return subfolder_vols > 0 and e.n_chapter_files > 0
-
-
 def _is_omnibus_complete(e: MangaEntry) -> bool:
     """True when disk files signal omnibus/compilation AND the translation is done."""
     if not e.has_compilation_files:
@@ -1358,7 +1335,6 @@ def _behind_text(e: MangaEntry) -> str:
         disk_max_volume=e.max_disk_volume,
         anilist_chapters=e.anilist_chapters,
         anilist_volumes=e.anilist_volumes,
-        prefer_volumes=_is_mixed_layout(e),
     )
 
 
@@ -1380,7 +1356,6 @@ def _behind_tooltip(e: MangaEntry) -> str:
         disk_max_volume=e.max_disk_volume,
         anilist_chapters=e.anilist_chapters,
         anilist_volumes=e.anilist_volumes,
-        prefer_volumes=_is_mixed_layout(e),
     )
     return (prefix + detail).strip() or None
 
@@ -1398,7 +1373,6 @@ def _behind_sort(e: MangaEntry) -> float:
         disk_max_volume=e.max_disk_volume,
         anilist_chapters=e.anilist_chapters,
         anilist_volumes=e.anilist_volumes,
-        prefer_volumes=_is_mixed_layout(e),
     )
 
 

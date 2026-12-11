@@ -321,9 +321,9 @@ def test_flags():
     assert s.state == State.UP_TO_DATE
     assert s.upcoming and s.upcoming_date == "2027-02-09"
     assert s.flags == ("Upcoming", "Needs attention") and s.needs_attention == (ATTENTION_KIND,)
-    assert not s.requested and not s.rename_pending
-    s = state(inv(held_volumes=["1"]), k, requested=True, rename_pending=True)
-    assert s.flags == ("Upcoming", "Requested", "Rename pending")
+    assert not s.rename_pending
+    s = state(inv(held_volumes=["1"]), k, rename_pending=True)
+    assert s.flags == ("Upcoming", "Rename pending")
     assert "Upcoming: English vol. 4 2027-02-09" in s.tooltip()
 
 

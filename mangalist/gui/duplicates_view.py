@@ -154,12 +154,6 @@ def style(pal: Optional[Palette] = None) -> str:
 """
 
 
-def __getattr__(name: str):
-    if name == "STYLE":                         # the old constant: the sheet in the current palette
-        return style()
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
 def _label(text: str = "", role: Optional[str] = None, tone: Optional[str] = None, tip: Optional[str] = None) -> QLabel:
     label = QLabel(text)
     if role:

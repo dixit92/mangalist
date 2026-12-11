@@ -116,13 +116,11 @@ def test_a_switch_retints_spans_item_brushes_and_runs_hooks(themed):
         w.deleteLater()
 
 
-def test_model_row_tints_and_legacy_names_read_the_palette_at_use(themed):
-    from mangalist.gui import table_model
-
-    assert table_model.EXAMINED_ROW_BG.name() == LIGHT.ok_bg and theme.INK == LIGHT.text
+def test_legacy_theme_names_and_badges_read_the_palette_at_use(themed):
+    assert theme.INK == LIGHT.text
     theme.apply_theme(themed, "dark")
-    assert table_model.EXAMINED_ROW_BG.name() == DARK.ok_bg and theme.INK == DARK.text
-    assert download_style.BADGES["warn"] == (DARK.warn_bg, DARK.warn_text)
+    assert theme.INK == DARK.text
+    assert download_style.badges()["warn"] == (DARK.warn_bg, DARK.warn_text)
     with pytest.raises(AttributeError):
         theme.NOT_A_COLOUR  # noqa: B018
 

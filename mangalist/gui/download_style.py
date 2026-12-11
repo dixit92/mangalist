@@ -14,8 +14,7 @@ theme alone style them):
 - ``QFrame#toGetPanel`` / ``#inProgressPanel`` / ``QDialog#settingsDialog`` the big surfaces
 
 :func:`stylesheet` builds the sheet from the current palette, and :func:`apply_style` binds it to its host
-(:func:`.theme.bind_sheet`), so a switch of Appearance re-makes it. The old constant names (``INK``, ``BADGES``,
-``STYLESHEET``, ...) still read the current palette (module ``__getattr__``).
+(:func:`.theme.bind_sheet`), so a switch of Appearance re-makes it.
 """
 
 from __future__ import annotations
@@ -44,22 +43,6 @@ def badges(pal: Optional[Palette] = None) -> Dict[str, Tuple[str, str]]:
 def tones(pal: Optional[Palette] = None) -> Dict[str, str]:
     p = pal or current()
     return {tone: getattr(p, token) for tone, token in TONE_TOKENS.items()}
-
-
-_LEGACY = {"INK": "text", "MUTED": "muted", "ACCENT": "accent", "ACCENT_SOFT": "accent_tint", "SELECTED": "selected",
-           "GROUND": "background", "LINE": "border", "FIELD_LINE": "control"}
-
-
-def __getattr__(name: str):
-    if name in _LEGACY:
-        return getattr(current(), _LEGACY[name])
-    if name == "BADGES":
-        return badges()
-    if name == "TONES":
-        return tones()
-    if name == "STYLESHEET":
-        return stylesheet()
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def stylesheet(pal: Optional[Palette] = None) -> str:

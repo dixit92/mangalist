@@ -16,7 +16,7 @@ from mangalist import renamer as rn  # noqa: E402
 from mangalist.gui.download_widgets import ROLE_CHIPS, ROLE_SUB  # noqa: E402
 from mangalist.gui.links import OPEN_FOLDER_LABEL  # noqa: E402
 from mangalist.gui.renamer_view import (  # noqa: E402
-    NOT_AVAILABLE, PILOT_LIBRARY, PILOT_SERIES, SCOPE_ALL, SCOPE_ROOT, STATUS_COLORS, RenamerWindow, Scope)
+    NOT_AVAILABLE, PILOT_LIBRARY, PILOT_SERIES, SCOPE_ALL, SCOPE_ROOT, RenamerWindow, Scope, status_colors)
 from mangalist.gui.table_model import COL_RENAME, COL_STATE  # noqa: E402
 from mangalist.renamer import COLLISION, RENAME, UNCHANGED, Renamer  # noqa: E402
 
@@ -110,7 +110,7 @@ def test_the_dry_run_summary_the_preview_and_the_notes(qapp, db, made):
         assert (fmd2(1, "0001", "Start", "G"), "Ch. 0001.00 (Start) [G].cbz", RENAME) in rows
         assert ("omake.cbz", "(as it is)", "left alone") in rows
         item = win.preview.topLevelItem(0)
-        assert item.foreground(0).color().name() == STATUS_COLORS[RENAME]
+        assert item.foreground(0).color().name() == status_colors()[RENAME]
         assert item.text(2).startswith("will be renamed")                # a preview, not a result (owner, 2026-10-10)
         assert win.preview.headerItem().text(2) == "What happens"
         # the collision series offers the duplicates review

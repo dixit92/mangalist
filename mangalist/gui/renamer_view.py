@@ -99,12 +99,6 @@ def status_colors() -> dict:
     return {status: getattr(palette.current(), token) for status, token in STATUS_TOKENS.items()}
 
 
-def __getattr__(name: str):
-    if name == "STATUS_COLORS":                 # the old constant: the colours in the current palette
-        return status_colors()
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
 # A preview: the table always shows what renaming WOULD do (applying re-runs the preview) - owner, 2026-10-10.
 STATUS_TEXT = {RENAME: "will be renamed", UNCHANGED: "already named by the scheme", LEFT_ALONE: "left alone",
                COLLISION: "keeps its name: name collision", EXCLUDED: "excluded from renaming"}

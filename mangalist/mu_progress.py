@@ -140,7 +140,6 @@ def format_behind(
     disk_max_volume: Optional[float],
     anilist_chapters: Optional[float] = None,
     anilist_volumes: Optional[float] = None,
-    prefer_volumes: bool = False,
 ) -> str:
     """Build the short text shown in the 'Behind' column.
 
@@ -241,7 +240,6 @@ def format_behind_tooltip(
     disk_max_volume: Optional[float],
     anilist_chapters: Optional[float] = None,
     anilist_volumes: Optional[float] = None,
-    prefer_volumes: bool = False,
 ) -> str:
     parts: List[str] = []
     if licensed is True and publisher_name:
@@ -285,7 +283,6 @@ def behind_sort_key(
     disk_max_volume: Optional[float],
     anilist_chapters: Optional[float] = None,
     anilist_volumes: Optional[float] = None,
-    prefer_volumes: bool = False,
 ) -> float:
     """Sort: largest positive delta first; 0 = up to date; -inf = no data.
 

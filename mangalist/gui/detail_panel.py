@@ -534,8 +534,6 @@ class DetailPanel(QWidget):
             if state.upcoming:
                 vol = f"vol. {state.upcoming_volume} " if state.upcoming_volume else ""
                 flags.append(f"Upcoming (English {vol}{state.upcoming_date or 'date not known'})")
-            if state.requested:
-                flags.append("Requested")
             flags += [f"Needs attention: {ATTENTION_LABELS.get(a, a)}" for a in state.needs_attention]
             if state.rename_pending:
                 flags.append("Rename pending")

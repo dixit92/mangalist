@@ -3007,11 +3007,6 @@ class MainWindow(QMainWindow):
                                                     Qt.ForegroundRole, Qt.ToolTipRole,
                                                     Qt.UserRole])
 
-    def _resize_mu_columns(self) -> None:
-        """Resize MU-populated columns to fit content, leaving Title/Examined alone."""
-        for col in (COL_MU_TITLE, COL_LICENSED, COL_BEHIND, COL_STATE, COL_GAPS, COL_OFFICIAL):
-            self._table.resizeColumnToContents(col)
-
     def _on_mu_thread_finished(self, thread=None) -> None:
         if thread is not None and thread is not self._mu_thread:
             return
