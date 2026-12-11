@@ -7,14 +7,6 @@ from pathlib import Path
 
 import pytest
 
-from mangalist import store
-
-
-@pytest.fixture
-def db() -> store.Store:
-    store.reset_stores()
-    return store.get_store()
-
 
 @pytest.fixture
 def library(tmp_path) -> Path:

@@ -12,7 +12,6 @@ pytest.importorskip("PySide6")
 
 from PySide6.QtWidgets import QLabel  # noqa: E402
 
-from mangalist import store  # noqa: E402
 from mangalist.downloads import budget as B  # noqa: E402
 from mangalist.downloads.budget import GB  # noqa: E402
 from mangalist.downloads.contracts import DownloadStatus as S  # noqa: E402
@@ -291,12 +290,6 @@ def test_a_send_now_that_fails_says_why(qapp):
 
 
 # --- Settings > Download sources -------------------------------------------------------------------------------------
-
-@pytest.fixture
-def db():
-    store.reset_stores()
-    return store.get_store()
-
 
 def test_the_cap_in_settings(qapp, db):
     backend = queued_backend()

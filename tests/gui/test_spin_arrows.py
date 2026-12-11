@@ -14,8 +14,6 @@ from PySide6.QtWidgets import QSpinBox, QWidget  # noqa: E402
 from mangalist.gui import spin_arrows  # noqa: E402
 from mangalist.gui.download_style import apply_style  # noqa: E402
 
-from .conftest import qapp  # noqa: E402,F401
-
 
 def test_the_arrows_are_drawn_once_and_the_rules_use_them(qapp):
     files = spin_arrows.arrow_files()

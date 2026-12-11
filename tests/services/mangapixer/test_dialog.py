@@ -16,11 +16,6 @@ from mangalist.services.mangapixer.client import MangaPixerClient  # noqa: E402
 from .conftest import TOKEN, add_root_with_series, folder  # noqa: E402
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
-
-
 def _factory(sleeps):
     return lambda url, token, verify: MangaPixerClient(url, token, verify=verify, sleep=sleeps.append, timeout=5)
 

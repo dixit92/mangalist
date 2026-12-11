@@ -24,12 +24,6 @@ from mangalist.headless.state import JobState, StateStore
 from .conftest import zone
 
 
-@pytest.fixture
-def db():
-    store.reset_stores()
-    return store.get_store()
-
-
 # --- reading the runner's records ----------------------------------------------------------------------------------------
 
 def test_read_states_reads_without_touching_the_file(tmp_path):

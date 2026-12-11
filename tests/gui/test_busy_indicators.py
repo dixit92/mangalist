@@ -24,7 +24,6 @@ from mangalist.gui.main_window import MainWindow  # noqa: E402
 from mangalist.gui.table_model import COL_STATE, COL_TITLE, PENDING_ROLE, STATE_ROLE, MangaTableModel  # noqa: E402
 from mangalist.models import FileHit, MangaEntry  # noqa: E402
 
-from .conftest import qapp  # noqa: E402,F401
 from .test_dark_mode import themed  # noqa: E402,F401
 
 

@@ -8,18 +8,13 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtWidgets import QApplication, QDialog  # noqa: E402
+from PySide6.QtWidgets import QDialog  # noqa: E402
 
 from mangalist.gui import kind_dialog  # noqa: E402
 from mangalist.gui.kind_dialog import MAX_SAMPLES, KindDialog, ask_series_kind, sample_names  # noqa: E402
 from mangalist.scanner import record_library_scan, scan_library  # noqa: E402
 
 from .conftest import make_archive  # noqa: E402
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
 
 
 @pytest.fixture

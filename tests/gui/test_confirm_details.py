@@ -8,16 +8,10 @@ import pytest
 pytest.importorskip("PySide6")
 
 from PySide6.QtCore import QCoreApplication, QEvent  # noqa: E402
-from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from mangalist import series_merge  # noqa: E402
 from mangalist.gui.confirm_details import DetailsConfirm, SCREEN_SHARE, available_height  # noqa: E402
 from mangalist.series_merge import Identical, MergeCheck  # noqa: E402
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
 
 
 def _check(plain: int, renamed: int, identical: int, left: int = 0) -> MergeCheck:

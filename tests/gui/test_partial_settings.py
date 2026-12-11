@@ -6,17 +6,10 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from mangalist import store  # noqa: E402
 from mangalist.downloads.options import KEY_PARTIAL_DOWNLOADS, get_flag, load_nyaa_options  # noqa: E402
 from mangalist.gui.settings_sections import SourcesPage  # noqa: E402
 
-from .conftest import FakeBackend, qapp  # noqa: E402,F401
-
-
-@pytest.fixture
-def db():
-    store.reset_stores()
-    return store.get_store()
+from .conftest import FakeBackend  # noqa: E402
 
 
 @pytest.fixture

@@ -14,14 +14,11 @@ from PySide6.QtCore import QCoreApplication, QEvent, QRect  # noqa: E402
 from PySide6.QtGui import QColor, QImage, QPainter, QStandardItem, QStandardItemModel  # noqa: E402
 from PySide6.QtWidgets import QFrame, QLabel, QListWidget, QListWidgetItem, QStyleOptionViewItem, QVBoxLayout, QWidget  # noqa: E402,E501
 
-from mangalist import store  # noqa: E402
 from mangalist.gui import download_style, palette, theme  # noqa: E402
 from mangalist.gui.list_delegates import StateBadgeDelegate  # noqa: E402
 from mangalist.gui.palette import DARK, LIGHT  # noqa: E402
 from mangalist.gui.settings_appearance import AppearancePage  # noqa: E402
 from mangalist.gui.table_model import STATE_ROLE  # noqa: E402
-
-from .conftest import qapp  # noqa: E402,F401
 
 
 @pytest.fixture
@@ -45,12 +42,6 @@ def themed(qapp, monkeypatch):
         qapp._mangalist_fusion = False                       # the next apply_theme sets Fusion again
         qapp.setPalette(saved[1])
         qapp.setFont(saved[2])
-
-
-@pytest.fixture
-def db():
-    store.reset_stores()
-    return store.get_store()
 
 
 def _pixel(widget: QWidget, x: int, y: int) -> str:
@@ -176,7 +167,6 @@ def test_settings_appearance_switches_the_application(themed, db):
     page.radios["light"].setChecked(True)
     assert palette.current() is LIGHT
     page.deleteLater()
-
 
 
 def test_dark_asks_the_platform_for_dark_frames_and_light_gives_it_back(themed):

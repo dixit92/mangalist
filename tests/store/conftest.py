@@ -7,16 +7,6 @@ import sys
 
 import pytest
 
-from mangalist import paths, store
-
-
-@pytest.fixture
-def db() -> store.Store:
-    store.reset_stores()
-    st = store.get_store()
-    assert st.path == paths.db_file()
-    return st
-
 
 @pytest.fixture
 def library(tmp_path):

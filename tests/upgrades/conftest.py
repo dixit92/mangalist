@@ -9,7 +9,7 @@ from typing import Dict, List
 
 import pytest
 
-from mangalist import store, upgrades
+from mangalist import upgrades
 from mangalist.downloads.arrivals import run_arrivals
 from mangalist.knowledge import VolumeInfo
 from mangalist.store.downloads import DownloadLedger
@@ -19,12 +19,6 @@ from ..downloads.fakes import HASH, FakeQbt, candidate, data, scan
 SERIES = "Series U"
 #: The made-up English edition: volume 1 = chapters 1-3, volume 2 = chapters 4-6, volume 3 = chapters 7-9.
 VOLUMES = (VolumeInfo("1", "1", "3"), VolumeInfo("2", "4", "6"), VolumeInfo("3", "7", "9"))
-
-
-@pytest.fixture
-def db() -> store.Store:
-    store.reset_stores()
-    return store.get_store()
 
 
 @pytest.fixture

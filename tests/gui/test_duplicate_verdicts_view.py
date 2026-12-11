@@ -17,15 +17,10 @@ from PySide6.QtWidgets import QApplication, QLabel, QPushButton  # noqa: E402
 
 from mangalist import page_hash, store  # noqa: E402
 from mangalist.gui.duplicates_view import DuplicatesView  # noqa: E402
-from tests.duplicates.conftest import Library, db, lib  # noqa: E402,F401
+from tests.duplicates.conftest import Library, lib  # noqa: E402,F401
 from tests.gui.conftest import wait_until  # noqa: E402
 
 T0 = 1_700_000_000_000_000_000
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
 
 
 @pytest.fixture

@@ -30,7 +30,6 @@ from mangalist.gui.table_model import COL_FILES, COL_STATE, COL_TITLE, COL_VERDI
 from mangalist.models import FileHit, MangaEntry  # noqa: E402
 
 from ..states.helpers import own  # noqa: E402
-from .conftest import qapp  # noqa: E402,F401
 from .test_dark_mode import themed  # noqa: E402,F401
 from .test_shell_window import PLAIN, QUEST, _entry, make_window  # noqa: E402,F401
 

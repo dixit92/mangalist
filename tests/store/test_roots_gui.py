@@ -6,17 +6,11 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from mangalist import config  # noqa: E402
 from mangalist.gui.roots_dialog import RootsDialog, RootsEditor  # noqa: E402
 
 from .conftest import make_archive  # noqa: E402
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
 
 
 @pytest.fixture

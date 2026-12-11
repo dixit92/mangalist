@@ -11,7 +11,6 @@ pytest.importorskip("PySide6")
 
 from PySide6.QtWidgets import QCheckBox, QComboBox, QHeaderView, QLabel, QPushButton  # noqa: E402
 
-from mangalist import store  # noqa: E402
 from mangalist.downloads.adapter import Backend  # noqa: E402
 from mangalist.gui.extensions_page import ExtensionsPanel, SourcePreferencesPanel  # noqa: E402
 from mangalist.gui.settings_services import ServicesPage  # noqa: E402
@@ -19,12 +18,6 @@ from mangalist.store.downloads import ExtensionHostConfig  # noqa: E402
 
 from ..services.extensions.fake_host import MANGADEX_EN, MANGADEX_PKG, WEEB_PKG, FakeHost  # noqa: E402
 from .conftest import qapp, wait_until  # noqa: E402,F401
-
-
-@pytest.fixture
-def db():
-    store.reset_stores()
-    return store.get_store()
 
 
 @pytest.fixture
@@ -255,7 +248,6 @@ def test_source_settings_edit_every_kind(qapp, db, backend, host):
     prefs.btn_close.click()
     assert panel.prefs_panel is None
     panel.stop()
-
 
 
 def test_the_browser_files_can_be_removed_while_the_webview_is_off(qapp, db, backend, tmp_path, monkeypatch):

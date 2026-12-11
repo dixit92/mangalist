@@ -12,7 +12,7 @@ pytest.importorskip("PySide6")
 
 from PySide6.QtWidgets import QCheckBox, QLabel, QLineEdit, QPushButton  # noqa: E402
 
-from mangalist import config, store  # noqa: E402
+from mangalist import config  # noqa: E402
 from mangalist.downloads.options import KEY_MU_AUTOSTART, KEY_SCAN_AFTER_FILING, NyaaOptions, get_flag, load_nyaa_options  # noqa: E402,E501
 from mangalist.gui import settings_dialog as sd  # noqa: E402
 from mangalist.gui.downloads_backend import BackendError, QbtSettings  # noqa: E402
@@ -35,12 +35,6 @@ from .conftest import FakeBackend, qapp, wait_until  # noqa: E402,F401
 
 TOKEN = "mpx_SecretTokenDoNotShow_0123456789"
 PASSWORD = "hunter2-example"
-
-
-@pytest.fixture
-def db():
-    store.reset_stores()
-    return store.get_store()
 
 
 @pytest.fixture

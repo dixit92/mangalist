@@ -7,16 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from mangalist import store
 from mangalist.store.downloads import DownloadLedger
 
 from .fakes import HASH, FakeQbt, candidate, data, scan  # noqa: F401 - re-exported for the tests
-
-
-@pytest.fixture
-def db() -> store.Store:
-    store.reset_stores()
-    return store.get_store()
 
 
 @pytest.fixture

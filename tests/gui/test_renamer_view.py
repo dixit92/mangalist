@@ -22,7 +22,6 @@ from mangalist.renamer import COLLISION, RENAME, UNCHANGED, Renamer  # noqa: E40
 
 from ..renamer.conftest import fmd2, make_library, payload  # noqa: E402
 from ..renamer.fakes import FakeNamer, Recorder  # noqa: E402
-from .conftest import qapp  # noqa: E402,F401
 from .test_library_picker import MANGA, MANHWA, lib  # noqa: E402,F401
 
 
@@ -43,14 +42,6 @@ def sync_call(fn, on_done=None, on_error=None, on_finished=None):
     if on_finished is not None:
         on_finished()
     return None
-
-
-@pytest.fixture
-def db():
-    from mangalist import store
-
-    store.reset_stores()
-    return store.get_store()
 
 
 @pytest.fixture
