@@ -1456,19 +1456,3 @@ def fallback_inventory_from_entry(entry: Any) -> InventorySnapshot:
             unknown.append(name)
     return InventorySnapshot(held_volumes=sorted(vols, key=to_decimal), held_chapters=chs,
                              chapters_covered_by_volumes=covered, unknown_kind_files=unknown)
-
-
-def state_for_entry(entry: Any, *, inventory: Any = None, knowledge: Optional[SeriesKnowledge] = None,
-                    needs_kind: bool = False, today: Optional[_dt.date] = None) -> SeriesState:
-    """The state of a MangaEntry row: the given inventory / knowledge, else the FALLBACK inventory
-    (:func:`fallback_inventory_from_entry`) and the own matcher's knowledge."""
-    from .knowledge import from_own_matcher
-
-    if inventory is None:
-        inventory = fallback_inventory_from_entry(entry)
-    if knowledge is None:
-        knowledge = from_own_matcher(entry)
-    files = getattr(entry, "files", None) or ()
-    return compute_state(inventory, knowledge, folder_empty=len(files) == 0, needs_kind=needs_kind,
-                         restarts=getattr(entry, "restarting_units", ()),
-                         behind_override=getattr(entry, "behind_override", None), today=today)

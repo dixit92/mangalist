@@ -16,7 +16,7 @@ from mangalist import renamer as rn  # noqa: E402
 from mangalist.gui.download_widgets import ROLE_CHIPS, ROLE_SUB  # noqa: E402
 from mangalist.gui.links import OPEN_FOLDER_LABEL  # noqa: E402
 from mangalist.gui.renamer_view import (  # noqa: E402
-    NOT_AVAILABLE, PILOT_LIBRARY, PILOT_SERIES, SCOPE_ALL, SCOPE_ROOT, RenamerWindow, Scope, status_colors)
+    PILOT_LIBRARY, PILOT_SERIES, SCOPE_ALL, SCOPE_ROOT, RenamerWindow, Scope, status_colors)
 from mangalist.gui.table_model import COL_RENAME, COL_STATE  # noqa: E402
 from mangalist.renamer import COLLISION, RENAME, UNCHANGED, Renamer  # noqa: E402
 
@@ -171,21 +171,6 @@ def test_the_pilot_series_then_its_library(qapp, db, made):
         assert win.scope.kind == SCOPE_ROOT and win.scope.ids == (made.id,)
         assert win.heading.text() == "Rename library: Manga" and win.btn_library.isHidden()
         assert win.series_list.count() == 2
-    finally:
-        win.deleteLater()
-
-
-def test_without_the_naming_module_nothing_can_be_renamed(qapp, db, made, monkeypatch):
-    from mangalist import renamer as renamer_module
-
-    def missing(self):                                              # a build without the naming scheme
-        raise renamer_module.NamingUnavailable("the naming scheme is not in this build")
-
-    monkeypatch.setattr(renamer_module.DefaultNamer, "_module", missing)
-    win = _window(qapp, Renamer(db, rescan=None, request_scans=None), Scope.all())
-    try:
-        assert win.summary_label.text() == NOT_AVAILABLE
-        assert not win.btn_apply.isEnabled() and win.series_list.count() == 0
     finally:
         win.deleteLater()
 

@@ -2,8 +2,8 @@
 bulk rename!" - a guided one-time conversion of every root, then ongoing enforcement). No Qt here.
 
 **What a file is called** is the naming lane's answer (:mod:`mangalist.naming`, ``target_name``): this module never
-builds a name itself. The namer is INJECTED (:class:`Namer`); the default (:class:`DefaultNamer`) imports
-``mangalist.naming`` lazily at call time, so this module works (and is tested with a fake) before that module exists.
+builds a name itself. The namer is INJECTED (:class:`Namer`, tests pass a fake); the default (:class:`DefaultNamer`)
+imports ``mangalist.naming`` at call time.
 Per file the answer is one of:
 
 - **unchanged** - the name already is the scheme's;
@@ -132,18 +132,12 @@ class Namer(Protocol):
         """The length rule's limits (``NameLimits``) for the Windows server name (None: no Windows path)."""
 
 
-class NamingUnavailable(RuntimeError):
-    """The naming module is not in this build."""
-
-
 class DefaultNamer:
-    """:mod:`mangalist.naming`, imported when first used (the naming lane's module; the integrator merges it first)."""
+    """:mod:`mangalist.naming`, imported when first used."""
 
     def _module(self):
-        try:
-            from . import naming  # type: ignore[attr-defined]
-        except ImportError as exc:
-            raise NamingUnavailable("the naming scheme is not in this build") from exc
+        from . import naming
+
         return naming
 
     def target_name(self, parsed, *, ext, series_title, volume_of=None, folder=None, limits=None):
@@ -165,17 +159,6 @@ class DefaultNamer:
 
     def limits(self, windows_server):
         return self._module().NameLimits(windows_server=windows_server or None)
-
-
-def naming_available(namer: Optional[Namer] = None) -> bool:
-    """True when *namer* (default: :class:`DefaultNamer`) can name files in this build."""
-    namer = namer if namer is not None else DefaultNamer()
-    if isinstance(namer, DefaultNamer):
-        try:
-            namer._module()
-        except NamingUnavailable:
-            return False
-    return True
 
 
 # --- settings -----------------------------------------------------------------------------------------------------
@@ -754,8 +737,6 @@ def plan_files(files: Sequence[Tuple[str, Any]], *, namer: Namer, series_title: 
         try:
             target = namer.target_name(parsed, ext=ext, series_title=series_title, volume_of=volume_of,
                                        folder=os.path.dirname(path), limits=limits)
-        except NamingUnavailable:
-            raise
         except Exception as exc:  # noqa: BLE001 - one odd name must not stop the series
             _log.warning("Renamer: naming %s failed (%s); left alone", path, type(exc).__name__, exc_info=True)
             first.append(FilePlan(path, None, LEFT_ALONE, layer, f"naming failed ({type(exc).__name__})"))
@@ -1280,9 +1261,6 @@ class Renamer:
 
         return (self._journal_factory or Journal)(self.db)
 
-    def available(self) -> bool:
-        return naming_available(self.namer)
-
     def limits(self):
         return self.namer.limits(windows_server(self.db))
 
@@ -1309,7 +1287,7 @@ class Renamer:
             target = self.namer.target_name(parsed, ext=os.path.splitext(name)[1], series_title=title,
                                             volume_of=self._volume_of(series.id), folder=folder,
                                             limits=self.limits())
-        except Exception:  # noqa: BLE001 - NamingUnavailable or an odd name: the file keeps its own name
+        except Exception:  # noqa: BLE001 - an odd name: the file keeps its own name
             _log.debug("Renamer: no scheme name for %s", name, exc_info=True)
             return None
         return target if target and not _name_problem(target) else None
@@ -1558,8 +1536,6 @@ class Renamer:
             return None
         try:
             return self.namer.volume_lookup(self.db, series_id)
-        except NamingUnavailable:
-            raise
         except Exception:  # noqa: BLE001 - no volume list: chapters are named without a volume
             _log.debug("Renamer: no volume lookup for series %s", series_id, exc_info=True)
             return None
@@ -1837,9 +1813,7 @@ class Renamer:
     def pending_counts(self, entries: Iterable[Any]) -> Dict[str, int]:
         """Per series folder (``str(entry.folder)``): how many files the scheme would rename - from a scan's entries
         (their parsed names), for the List's "Rename pending". Roots set to Off, and entries outside a known root,
-        never count. Empty when the naming scheme is not in this build. Does not stat files or walk folders on disk."""
-        if not self.available():
-            return {}
+        never count. Does not stat files or walk folders on disk."""
         entry_list = list(entries)
         if not entry_list:
             return {}
@@ -1889,14 +1863,11 @@ class Renamer:
                 files.append((str(hit.path), parsed))
             subfiles = (subfiles_by_parent.get((root.id, series.rel_path), ())
                         if subfiles_by_parent is not None and "/" not in (series.rel_path or "") else None)
-            try:
-                preview = self._preview(
-                    root, series, files, limits, names_of,
-                    prefixes=prefixes, excluded=excludes_by_root.get(root.id),
-                    subfiles=subfiles, check_disk=False,
-                )
-            except NamingUnavailable:
-                return {}
+            preview = self._preview(
+                root, series, files, limits, names_of,
+                prefixes=prefixes, excluded=excludes_by_root.get(root.id),
+                subfiles=subfiles, check_disk=False,
+            )
             n = len(preview.renames) if files else 0
             if preview.folder_rename:           # the folder is not "<romaji> [<English>]": one more to rename
                 n += 1
@@ -2198,10 +2169,6 @@ class Renamer:
         if not roots:
             report.skipped = "no library renames automatically"
             return report
-        if not self.available():
-            report.skipped = "the naming scheme is not in this build"
-            _log.info("Renamer: automatic renames skipped: %s", report.skipped)
-            return report
         guided = guided_roots(self.db)
         budget = max(0, int(limit))
         started = time.monotonic()
@@ -2352,8 +2319,8 @@ __all__ = [
     "DefaultNamer", "DryRun", "ENFORCE_LABELS", "EXCLUDED", "FilePlan", "KEY_GUIDED_ROOTS", "KEY_SKIP_PREFIXES",
     "KEY_WINDOWS_SERVER", "LEFT_ALONE", "format_skip_prefixes", "matching_skip_prefix", "normalize_skip_prefixes",
     "set_skip_prefixes", "skip_prefixes",
-    "Namer", "NamingUnavailable", "PLAN_REASON", "RENAME", "RenameBatch", "Renamer", "RootDryRun", "SeriesPreview",
-    "UNCHANGED", "guided_roots", "in_volume_format", "make_batches", "naming_available", "normalize_server",
+    "Namer", "PLAN_REASON", "RENAME", "RenameBatch", "Renamer", "RootDryRun", "SeriesPreview",
+    "UNCHANGED", "guided_roots", "in_volume_format", "make_batches", "normalize_server",
     "order_moves", "plan_files",
     "record_rescan", "request_mangapixer_scans", "set_windows_server", "windows_server",
 ]
