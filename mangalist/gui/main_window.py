@@ -1036,6 +1036,17 @@ class MainWindow(QMainWindow):
         self._proxy.refresh_scope()
         if hasattr(self._duplicates_view, "set_library_scope"):
             self._duplicates_view.set_library_scope(None if root_id is None else [root_id])
+        self._tell_download_library(root)
+
+    def _tell_download_library(self, root=None) -> None:
+        """The Download tab names the picked library after "To get" and its Found follows it (owner, 2026-12-07)."""
+        tab = getattr(self, "_download_tab", None)
+        if tab is None or not callable(getattr(tab, "set_library", None)):
+            return
+        if root is None and self._library is not None:
+            root = next((r for r in self._roots() if r.id == self._library), None)
+        name = root.name if root is not None else ("All libraries" if self._top.picker_shown() else "")
+        tab.set_library(root.id if root is not None else None, name)
 
     def _on_library_changed(self, root_id) -> None:
         """The owner picked a library (or All libraries): remember it, then everything that follows the table follows."""
@@ -3807,6 +3818,30 @@ class MainWindow(QMainWindow):
             if e is not None and self._volumes.series_id_for(e) == series_id:
                 return str(e.folder)
         return None
+
+    def series_have_it_all(self, series_ids) -> set:
+        """The series (store ids) MangaPixer's Completion calls complete (``HaveItAll``): Found does not ask the owner to
+        re-check their findings while they are on Off, unless they want the volume upgrade (owner, 2026-12-07)."""
+        from ..knowledge import ANSWER_HAVE_IT_ALL
+
+        folders = {}
+        for sid in {int(s) for s in series_ids}:
+            folder = self.folder_for_series(sid)
+            if folder:
+                folders[folder] = sid
+        out = set()
+        if not folders:
+            return out
+        model = self._model
+        for r in range(model.rowCount()):
+            e = model.entry_at(r)
+            sid = folders.get(str(e.folder)) if e is not None else None
+            if sid is None:
+                continue
+            completion = getattr(model.knowledge_at(r), "completion", None)
+            if completion is not None and completion.answer == ANSWER_HAVE_IT_ALL:
+                out.add(sid)
+        return out
 
     # --- Automatic downloads: the per-series mode, the mode chip, the bulk find ---------------------------
 

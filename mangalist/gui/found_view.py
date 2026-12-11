@@ -39,6 +39,18 @@ UI thread (``send_finding`` may add a torrent to qBittorrent or queue it under t
 in Suwayomi) and says what happened, as the backend words it; skipping is quick and the pick is never offered again.
 A pick a pass sent by itself is not here: it is an ordinary download in the In progress list.
 
+**One library at a time** (owner, 2026-12-07): Found follows the top bar's Library picker as Missing volumes, Upgrades
+and Missing chapters do - the Download tab hands it the findings of the picked library only and names the library
+(:meth:`FoundView.set_library`): a pill beside the title, and the empty state says how many wait in the other libraries.
+
+**Findings of series on Off** (owner, 2026-12-07: do NOT clear them by themselves; show them): no pass searches a series
+on Off again, so its waiting findings are never re-checked. The Download tab says which series are Off and which ones
+MangaPixer calls complete (:meth:`FoundView.set_off_series`); each such row's status chip says so (``Off · stale``,
+``Off · upgrade?``, ``Off · complete``; :func:`~mangalist.store.findings.stale_kind`) and a bar above the list counts
+them - a warning for the ones that were never re-checked, a quiet note when the series is complete (nothing to re-check;
+an upgrade only if the owner wants the volumes). Its **Show them** lists only those findings, and **Skip…** skips the
+stale ones after a yes (the optional upgrades stay). Nothing is ever skipped without the owner.
+
 The Download tab feeds it (:meth:`FoundView.set_findings`) and reloads it when :attr:`FoundView.changed` fires.
 """
 
@@ -68,6 +80,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..store.findings import STALE_ALERT, STALE_COMPLETE, STALE_MISSING, STALE_OPTIONAL, STALE_UPGRADE, stale_kind
 from . import theme
 from .automation_rules import (
     EMPTY_TITLE,
@@ -99,7 +112,8 @@ from .background import BackgroundCall, describe_error, start_call
 from .chapter_words import is_builtin, reword_for
 from .colors import hex_color, qcolor
 from .download_style import set_tone
-from .download_widgets import button, card, chip_colors, hbox, label
+from .download_widgets import button, card, chip_colors, hbox, label, pill
+from .palette import current
 from .series_actions import MENU_BUTTON_TEXT, add_mode_menu
 
 _log = logging.getLogger(__name__)
@@ -126,11 +140,65 @@ SOURCE_TIP = ("Open the series in Missing chapters to pick where its chapters co
 MORE_TIP = ("This series: Show in To get (its other releases or chapters), Show in List, Open folder, Automatic "
             "downloads, Skip all of its findings")
 CHANGE_SOURCE_TEXT = "Change source…"
+# The status chip of a finding whose series is on Off (stale_kind): text, chip kind, tooltip.
+STALE_CHIPS = {
+    STALE_MISSING: ("Off · stale", "warn",
+                    "Its series is set to Off: no find pass searches it again, so this finding was not re-checked and "
+                    "may be out of date. Send it or skip it yourself"),
+    STALE_UPGRADE: ("Off · stale", "warn",
+                    "Its series is set to Off: no find pass searches it again, so this upgrade was not re-checked and "
+                    "may be out of date. Send it or skip it yourself"),
+    STALE_OPTIONAL: ("Off · upgrade?", "muted",
+                     "Its series is set to Off and MangaPixer says you have it all: nothing to re-check. Send it only "
+                     "if you want the volume upgrade"),
+    STALE_COMPLETE: ("Off · complete", "muted",
+                     "Its series is set to Off and MangaPixer says you have it all: nothing to re-check - this finding "
+                     "is outdated and safe to skip"),
+}
 STATUS_TIPS = {
     "Waiting": "Found by a find pass; waits for you to send or skip it",
     "Sending…": "Being sent now",
     "Change source?": "Nothing to send until the series has a (another) chapter source: Change source…",
 }
+STALE_SKIPPABLE = STALE_ALERT | {STALE_COMPLETE}    # what the bar's Skip… skips (an optional upgrade stays)
+SHOW_STALE_TEXT, SHOW_ALL_TEXT = "Show them", "Show all"
+
+
+def stale_bar_style() -> str:
+    """The Off bar's tint (the host's sheet; re-made on a Light / Dark switch): warning, or quiet (``tone="info"``)."""
+    p = current()
+    return (f"\nQFrame#foundStale {{ background: {p.warn_bg}; border: 1px solid {p.warn_line}; border-radius: 6px; }}"
+            f"\nQFrame#foundStale[tone=\"info\"] {{ background: {p.accent_tint}; border-color: {p.accent_tint}; }}"
+            f"\nQFrame#foundStale QLabel {{ background: transparent; }}\n")
+
+
+def _n(count: int, one: str, many: str = "") -> str:
+    return f"{count} {one if count == 1 else (many or one + 's')}"
+
+
+def stale_alert(stale: Mapping[int, str], series_of: Mapping[int, int]) -> Tuple[str, str]:
+    """(the Off bar's text, its tone: ``warn`` / ``info``; '' when there is nothing to say) for *stale* (finding id ->
+    :func:`~mangalist.store.findings.stale_kind`) - the findings that were never re-checked first, then the ones of
+    complete series, which need no re-check (owner, 2026-12-07)."""
+    alert = [fid for fid, kind in stale.items() if kind in STALE_ALERT]
+    complete = sum(1 for kind in stale.values() if kind == STALE_COMPLETE)
+    optional = sum(1 for kind in stale.values() if kind == STALE_OPTIONAL)
+    parts = []
+    if alert:
+        n_series = len({series_of.get(fid) for fid in alert})
+        were = "was" if len(alert) == 1 else "were"
+        parts.append(f"⚠ {_n(len(alert), 'finding')} of {_n(n_series, 'series', 'series')} set to Off {were} never "
+                     f"re-checked: Off series are not searched again, so {'it' if len(alert) == 1 else 'they'} may be "
+                     f"out of date. Send or skip {'it' if len(alert) == 1 else 'them'} yourself.")
+    if complete:
+        parts.append(f"{_n(complete, 'finding')} of complete Off series (MangaPixer: you have it all) "
+                     f"{'needs' if complete == 1 else 'need'} no re-check and can be skipped.")
+    if optional:
+        parts.append(f"{_n(optional, 'upgrade')} of complete Off series: send "
+                     f"{'it' if optional == 1 else 'them'} only if you want the volumes.")
+    if not parts:
+        return "", ""
+    return " ".join(parts), "warn" if alert else "info"
 
 # The geometry of the rows (pixels; the approved mockup's, 2026-10-14).
 HEADER_H, ROW_H = 40, 52
@@ -164,6 +232,7 @@ class FoundLine:
     passing: bool = False               # a find pass runs: every action waits for it
     menu: bool = False                  # "⋯" is offered (the host opens the series' menu)
     builtin: bool = False               # chapters come through the built-in extensions (the texts name that program)
+    stale: str = ""                     # its series is on Off: why the finding is stale (stale_kind), '' when it is not
 
     @property
     def is_series(self) -> bool:
@@ -198,7 +267,16 @@ class FoundLine:
 
     @property
     def status(self) -> Tuple[str, str]:
+        if self.stale in STALE_CHIPS and not self.state and not self.needs_source:
+            text, kind, _tip = STALE_CHIPS[self.stale]
+            return text, kind
         return status_text(self.finding, self.state, self.queue_pos)
+
+    @property
+    def status_tip(self) -> str:
+        if self.stale in STALE_CHIPS and not self.state and not self.needs_source:
+            return STALE_CHIPS[self.stale][2]
+        return STATUS_TIPS.get(self.status[0], "Sent one after another, in this order")
 
     @property
     def action(self) -> str:
@@ -716,7 +794,7 @@ class FoundDelegate(QStyledItemDelegate):
                           ("_more", MORE_TIP),
                           (PART_REASON, f"Waits because {line.reason}" if line.finding.reason else
                            "Waits for you"),
-                          (PART_STATUS, STATUS_TIPS.get(line.status[0], "Sent one after another, in this order")),
+                          (PART_STATUS, line.status_tip),
                           (PART_RELEASE, line.release)):
             if name in parts and parts[name].contains(pos):
                 return tip
@@ -795,11 +873,18 @@ class FoundView(QWidget):
     mode_changed = Signal()         # a series' automatic-download mode was set here: the List's chips follow
     series_menu_requested = Signal(int, QPoint)     # a row's "⋯": (series id, where) - the host opens the menu
 
-    def __init__(self, backend, parent: Optional[QWidget] = None, confirm: Optional[ConfirmFn] = None):
+    def __init__(self, backend, parent: Optional[QWidget] = None, confirm: Optional[ConfirmFn] = None,
+                 confirm_skip: Optional[ConfirmFn] = None):
         super().__init__(parent)
         self.setObjectName("foundView")
         self._backend = backend
         self._confirm = confirm or self._ask
+        self._confirm_skip = confirm_skip or self._ask_skip
+        self._library = ""                          # the library picked in the top bar ('' : all, or only one)
+        self._elsewhere = 0                         # findings waiting in the other libraries (not listed here)
+        self._off: Dict[int, bool] = {}             # series on Off -> True when its library (or the default) is Off
+        self._complete: set = set()                 # series MangaPixer calls complete (HaveItAll)
+        self._stale_only = False                    # the Off bar's "Show them": only the stale findings are listed
         self._findings: List = []
         self._names: Mapping[int, str] = {}
         self._run = None
@@ -821,6 +906,11 @@ class FoundView(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(8)
         self.title_label = label("Found", "h2")
+        self.library_pill = pill("", "run")         # the library picked in the top bar (owner, 2026-12-07)
+        self.library_pill.setObjectName("foundLibrary")
+        self.library_pill.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)     # a pill, not a column
+        self.library_pill.setToolTip("Found lists the findings of the library picked in the top bar")
+        self.library_pill.setVisible(False)
         self.count_label = label("", "muted")
         self.btn_show_all = button("", link=True, tip="Show what was found for every series")
         self.btn_show_all.clicked.connect(lambda: self.set_series_filter(None))
@@ -833,8 +923,8 @@ class FoundView(QWidget):
         self.filter_edit.textChanged.connect(self.set_text_filter)
         self.btn_send_all = button("Send all…", tip="Send every finding listed here (asks first)")
         self.btn_send_all.clicked.connect(self.send_all)
-        head = hbox(self.title_label, self.count_label, None, self.btn_show_all, self.filter_edit, self.btn_send_all,
-                    spacing=12)
+        head = hbox(self.title_label, self.library_pill, self.count_label, None, self.btn_show_all, self.filter_edit,
+                    self.btn_send_all, spacing=12)
         head.setStretchFactor(self.filter_edit, 1)
         outer.addLayout(head)
         # One series shown: its automatic-download mode, changed in place.
@@ -850,6 +940,22 @@ class FoundView(QWidget):
         self.mode_row.setLayout(mode_line)
         self.mode_row.setVisible(False)
         outer.addWidget(self.mode_row)
+        # Findings of series on Off (never re-checked): a bar that counts them, shows only them, skips them on a yes.
+        self.stale_bar = QFrame()
+        self.stale_bar.setObjectName("foundStale")
+        self.stale_label = label("", wrap=True)
+        self.stale_label.setObjectName("foundStaleText")
+        self.btn_stale_show = button(SHOW_STALE_TEXT, link=True,
+                                     tip="List only the findings of series set to Off (again: every finding)")
+        self.btn_stale_show.clicked.connect(lambda: self.set_stale_only(not self._stale_only))
+        self.btn_stale_skip = button("Skip…", tip="Skip the stale findings of series set to Off (asks first); an "
+                                                  "upgrade of a complete series stays")
+        self.btn_stale_skip.clicked.connect(self.skip_stale)
+        bar = hbox(self.stale_label, self.btn_stale_show, self.btn_stale_skip, spacing=10, margins=(12, 8, 12, 8))
+        bar.setStretchFactor(self.stale_label, 1)
+        self.stale_bar.setLayout(bar)
+        self.stale_bar.setVisible(False)
+        outer.addWidget(self.stale_bar)
         self.run_label = label("", "muted", wrap=True)
         outer.addWidget(self.run_label)
         self.progress = QProgressBar()
@@ -909,7 +1015,62 @@ class FoundView(QWidget):
         self._run = last_run
         if self._series is not None and not any(f.series_id == self._series for f in self._findings):
             self._series = None
+        if self._stale_only and not self.stale():
+            self._stale_only = False
         self._show()
+
+    def set_library(self, name: str = "", elsewhere: int = 0) -> None:
+        """The library picked in the top bar ('' : all libraries, or there is only one) - the findings handed in are that
+        library's - and how many findings wait in the other libraries (the empty state says so)."""
+        name, elsewhere = (name or "").strip(), max(0, int(elsewhere)) if name else 0
+        if (name, elsewhere) == (self._library, self._elsewhere):
+            return
+        self._library, self._elsewhere = name, elsewhere
+        self._show()
+
+    def library(self) -> str:
+        return self._library
+
+    def set_off_series(self, off: Mapping[int, bool], complete=()) -> None:
+        """The series on Off (series id -> True when the Off is its library's or the default's, not its own) and the ones
+        MangaPixer calls complete: their waiting findings are stale (never re-checked) - marked, counted, never cleared
+        by themselves."""
+        off, complete = dict(off), set(complete)
+        if off == self._off and complete == self._complete:
+            return
+        self._off, self._complete = off, complete
+        if self._stale_only and not self.stale():
+            self._stale_only = False
+        self._show()
+
+    def stale_of(self, finding) -> str:
+        """Why *finding* is stale (:func:`~mangalist.store.findings.stale_kind`); '' when its series is not on Off."""
+        sid = finding.series_id
+        return stale_kind(finding, sid in self._off, sid in self._complete)
+
+    def stale(self) -> Dict[int, str]:
+        """finding id -> why it is stale, for the findings listed for this library whose series is on Off."""
+        out = {}
+        for f in self._findings:
+            kind = self.stale_of(f)
+            if kind:
+                out[f.id] = kind
+        return out
+
+    def alert_count(self) -> int:
+        """How many findings the Off bar warns about (never re-checked; complete series' ones are not counted)."""
+        return sum(1 for kind in self.stale().values() if kind in STALE_ALERT)
+
+    def set_stale_only(self, on: bool) -> None:
+        """The Off bar's Show them / Show all: list only the findings of series on Off."""
+        on = bool(on) and bool(self.stale())
+        if on == self._stale_only:
+            return
+        self._stale_only = on
+        self._show()
+
+    def stale_only(self) -> bool:
+        return self._stale_only
 
     def set_series_filter(self, series_id: Optional[int]) -> None:
         """Show one series' findings (None: every series)."""
@@ -937,7 +1098,9 @@ class FoundView(QWidget):
 
     def shown(self) -> List:
         """The findings listed now (the series picked, the filter box applied), top to bottom - folded ones too."""
-        rows = [f for f in self._findings if (self._series is None or f.series_id == self._series) and self._matches(f)]
+        stale = self.stale() if self._stale_only else None
+        rows = [f for f in self._findings if (self._series is None or f.series_id == self._series) and self._matches(f)
+                and (stale is None or f.id in stale)]
         return sorted(rows, key=lambda f: (self.name_of(f.series_id).casefold(), f.series_id, f.id))
 
     def name_of(self, series_id: int) -> str:
@@ -1030,6 +1193,9 @@ class FoundView(QWidget):
         filtered = self._series is not None
         self.title_label.setText(f"Found for {self.name_of(self._series)}" if filtered else "Found")
         self.title_label.setWordWrap(filtered)
+        self.library_pill.setText(self._library)
+        self.library_pill.setVisible(bool(self._library))
+        self._show_stale()
         self.count_label.setText(total_text(shown))
         self.count_label.setVisible(bool(shown))
         self.btn_show_all.setText(f"Show all ({len(self._findings)})")
@@ -1040,12 +1206,32 @@ class FoundView(QWidget):
         run = last_run_text(self._run)
         self.run_label.setText(run)
         self.run_label.setVisible(bool(shown))
-        self.empty_text.setText(run if self._findings or not self._needle else "Nothing matches the filter.")
+        elsewhere = ""
+        if self._library and not self._findings and self._elsewhere:
+            elsewhere = (f"{_n(self._elsewhere, 'finding')} {'waits' if self._elsewhere == 1 else 'wait'} in other "
+                         f"libraries: pick All libraries in the top bar to see {'it' if self._elsewhere == 1 else 'them'}.")
+        empty = run if self._findings or not self._needle else "Nothing matches the filter."
+        self.empty_text.setText("\n".join(t for t in (elsewhere, empty) if t))
         self.empty_title.setText(EMPTY_TITLE if not self._findings or not self._needle else "No finding matches")
         self.empty.setVisible(not shown)
         self.box.setVisible(bool(shown))
         self._show_mode()
         self._enable()
+
+    def _show_stale(self) -> None:
+        """The Off bar: what waits on series set to Off (hidden when nothing does)."""
+        stale = self.stale()
+        text, tone = stale_alert(stale, {f.id: f.series_id for f in self._findings})
+        self.stale_bar.setVisible(bool(text))
+        self.stale_label.setText(text)
+        if self.stale_bar.property("tone") != tone:
+            self.stale_bar.setProperty("tone", tone)
+            self.stale_bar.style().unpolish(self.stale_bar)
+            self.stale_bar.style().polish(self.stale_bar)
+        self.btn_stale_show.setText(SHOW_ALL_TEXT if self._stale_only else f"{SHOW_STALE_TEXT} ({len(stale)})")
+        n_skip = sum(1 for kind in stale.values() if kind in STALE_SKIPPABLE)
+        self.btn_stale_skip.setText(f"Skip {n_skip}…")
+        self.btn_stale_skip.setVisible(n_skip > 0)
 
     def _refresh(self) -> None:
         """Bring the list up to date with the findings - now while it is shown, else when it is shown next."""
@@ -1142,7 +1328,7 @@ class FoundView(QWidget):
                 state = "sending" if f.id == self._sending else "queued" if f.id in self._queue else ""
                 pos = self._queue.index(f.id) + 1 if state == "queued" else 0
                 out.append(FoundLine(("finding", f.id), sid, name, f, state=state, queue_pos=pos, passing=passing,
-                                     menu=self._series_menu, builtin=builtin))
+                                     menu=self._series_menu, builtin=builtin, stale=self.stale_of(f)))
         return out
 
     def _mode_chips(self, series_ids: Sequence[int]) -> Dict[int, Tuple[str, str]]:
@@ -1259,6 +1445,7 @@ class FoundView(QWidget):
         several = len(sendable(self.shown())) > 1
         self.btn_send_all.setVisible(several)
         self.btn_send_all.setEnabled(free and several)
+        self.btn_stale_skip.setEnabled(free)
         self._refresh()                             # the rows' states (sending, queued, a pass running)
 
     # --- actions -------------------------------------------------------------------------------------
@@ -1362,6 +1549,53 @@ class FoundView(QWidget):
         if done:
             self.changed.emit()
         return done
+
+    def skip_stale(self) -> int:
+        """The Off bar's Skip…: skip the stale findings of series on Off (never re-checked, or of a complete series) after
+        the owner's yes - never by itself (owner, 2026-12-07); an upgrade of a complete series stays. How many."""
+        if self.busy():
+            return 0
+        stale = self.stale()
+        ids = [f.id for f in self._findings if stale.get(f.id) in STALE_SKIPPABLE and f.id != self._sending]
+        if not ids:
+            return 0
+        n_series = len({f.series_id for f in self._findings if f.id in ids})
+        kept = sum(1 for kind in stale.values() if kind == STALE_OPTIONAL)
+        text = (f"Skip {_n(len(ids), 'finding')} of {_n(n_series, 'series', 'series')} set to Off? They were not "
+                f"re-checked since the series {'was' if n_series == 1 else 'were'} set to Off, and are not offered "
+                f"again." + (f" {_n(kept, 'upgrade')} of complete series {'stays' if kept == 1 else 'stay'}." if kept
+                             else ""))
+        if not self._confirm_skip(f"Skip {_n(len(ids), 'stale finding')}?", text):
+            return 0
+        done, error = 0, ""
+        for fid in ids:
+            if fid in self._queue:
+                self._queue.remove(fid)
+            try:
+                self._backend.skip_finding(fid)
+            except Exception as exc:  # noqa: BLE001 - the others still go; the first error is shown
+                error = error or describe_error(exc)
+                continue
+            done += 1
+        _log.info("Found: the owner skipped %d stale finding(s) of series on Off", done)
+        if error:
+            self.say(f"Skipped {done} of {len(ids)}; could not skip the rest: {error}", "bad")
+        else:
+            self.say(f"Skipped {_n(done, 'stale finding')} of series set to Off: not offered again.")
+        self._stale_only = False
+        if done:
+            self.changed.emit()
+        else:
+            self._show()
+        return done
+
+    def _ask_skip(self, title: str, text: str) -> bool:
+        box = QMessageBox(QMessageBox.Icon.Question, title, text, parent=self)
+        yes = box.addButton("Skip", QMessageBox.ButtonRole.AcceptRole)
+        no = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(no)
+        box.exec()
+        return box.clickedButton() is yes
 
     def _ask(self, title: str, text: str) -> bool:
         box = QMessageBox(QMessageBox.Icon.Question, title, text, parent=self)
