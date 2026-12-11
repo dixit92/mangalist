@@ -18,6 +18,11 @@
   Status changes are compare-and-set (``expect``), like the ledger's and the replacements', so a pass and the GUI never
   act on one finding twice.
 - **Runs.** One row per find pass (scheduled, Find now, bulk find) with its counts and summary.
+- **Scopes** (Found's library filter and its Off alert, owner 2026-12-07): :meth:`FindingStore.scopes` reads, for the
+  series with findings, their library (root) and the mode in force in one read; :func:`stale_kind` says why a waiting
+  finding of a series on Off is stale - no pass searches an Off series again, so its findings are never re-checked. They
+  are NOT cleared by themselves (owner: "do not auto-clear"): Found shows them and the owner sends or skips them. A
+  series MangaPixer calls complete (``HaveItAll``) needs no re-check at all, unless the owner wants its volume upgrade.
 
 :class:`FindingStore` wraps a :class:`~mangalist.store.Store`. No Qt here.
 """
@@ -36,6 +41,15 @@ SETTING_DEFAULT_MODE = "automation.default_mode"
 
 WAITING, SENT, SKIPPED, GONE = "waiting", "sent", "skipped", "gone"
 MODE_OFF, MODE_NOTIFY, MODE_AUTO = AUTO_MODES
+
+
+# Why a waiting finding of a series on Off is stale (:func:`stale_kind`); '' when it is not.
+STALE_MISSING = "missing"       # missing volumes / chapters of a series not complete: never re-checked while Off
+STALE_UPGRADE = "upgrade"       # an upgrade of a series not complete: never re-checked while Off
+STALE_OPTIONAL = "optional"     # an upgrade of a complete series (HaveItAll): only if the owner wants the upgrade
+STALE_COMPLETE = "complete"     # missing volumes / chapters of a complete series: nothing to re-check (safe to skip)
+STALE_KINDS = (STALE_MISSING, STALE_UPGRADE, STALE_OPTIONAL, STALE_COMPLETE)
+STALE_ALERT = frozenset({STALE_MISSING, STALE_UPGRADE})     # the ones Found's alert asks the owner about
 
 
 class FindingConflict(ValueError):
@@ -85,6 +99,40 @@ class FindRun:
     sent: int
     errors: int
     summary: str
+
+
+@dataclass(frozen=True)
+class SeriesScope:
+    """Where a series lives and whether passes search it: its library (root id) and the automatic-download mode in force
+    (its own, else its library's, else the default setting). Read by :meth:`FindingStore.scopes`."""
+
+    series_id: int
+    root_id: Optional[int]
+    mode: str                           # AUTO_MODES: the mode in force
+    own_mode: Optional[str] = None      # the series' own mode (None: it follows its library's or the default)
+
+    @property
+    def off(self) -> bool:
+        return self.mode == MODE_OFF
+
+    @property
+    def off_by_library(self) -> bool:
+        """Off because its library (or the default setting) is Off, not by a mode of its own."""
+        return self.off and self.own_mode is None
+
+
+def stale_kind(finding, off: bool, complete: bool = False) -> str:
+    """Why a WAITING *finding* is stale (one of :data:`STALE_KINDS`), '' when it is not: its series is *off*, so no pass
+    searches it again and the finding keeps the payload and reason of the pass that found it. *complete*: MangaPixer
+    says the series is complete (``HaveItAll``) - then Off needs no re-check (owner, 2026-12-07): a missing finding is
+    outdated (:data:`STALE_COMPLETE`) and an upgrade one is only for an owner who wants the volumes
+    (:data:`STALE_OPTIONAL`)."""
+    if not off or getattr(finding, "status", WAITING) != WAITING:
+        return ""
+    upgrade = getattr(finding, "kind", "") == "upgrades"
+    if complete:
+        return STALE_OPTIONAL if upgrade else STALE_COMPLETE
+    return STALE_UPGRADE if upgrade else STALE_MISSING
 
 
 def _loads(text: Optional[str], default):
@@ -174,6 +222,24 @@ class FindingStore:
             rows = [r for chunk in _chunks(ids) for r in con.execute(
                 f"{self._MODES_SQL} WHERE s.id IN ({','.join('?' * len(chunk))})", chunk).fetchall()]
         return {r["id"]: ((r["root_mode"], True) if r["root_mode"] in AUTO_MODES else (default, False)) for r in rows}
+
+    _SCOPES_SQL = ("SELECT s.id, s.root_id, s.auto_mode, r.auto_mode AS root_mode FROM series s"
+                   " LEFT JOIN roots r ON r.id = s.root_id")
+
+    def scopes(self, series_ids: Iterable[int]) -> Dict[int, SeriesScope]:
+        """series id -> its :class:`SeriesScope` (library and mode in force), for many series in one read: Found's
+        library filter and its alert for findings of series on Off. A series id not in the database is left out."""
+        default = self.default_mode()
+        ids = sorted(set(int(i) for i in series_ids))
+        with self.store.connect() as con:
+            rows = [r for chunk in _chunks(ids) for r in con.execute(
+                f"{self._SCOPES_SQL} WHERE s.id IN ({','.join('?' * len(chunk))})", chunk).fetchall()]
+        out: Dict[int, SeriesScope] = {}
+        for r in rows:
+            own = r["auto_mode"] if r["auto_mode"] in AUTO_MODES else None
+            mode = own or (r["root_mode"] if r["root_mode"] in AUTO_MODES else default)
+            out[r["id"]] = SeriesScope(series_id=r["id"], root_id=r["root_id"], mode=mode, own_mode=own)
+        return out
 
     def set_mode(self, series_ids: Iterable[int], mode: Optional[str]) -> int:
         """Set the series' own mode (None: follow the default). Returns how many series rows changed."""

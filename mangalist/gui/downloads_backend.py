@@ -88,6 +88,8 @@ available:
                                           its library's) - schema 8; screens fall back to ``default_mode()``.
 ``series_defaults(ids)``                  quick (optional): series id -> ``default_for`` of each, in one read.
 ``last_find_run()``                       quick: the last find pass (``FindRun``) or None.
+``finding_scopes(ids)``                   quick (optional): series id -> ``SeriesScope`` (its library, the mode in force) in
+                                          one read - Found's library filter and its alert for findings on Off series.
 ``send_chapters(series_id, match, picks,  record and enqueue the picked chapters ->
  target_dir, manga_title, source_name)``  :class:`~mangalist.downloads.chapters.ChapterSendOutcome`.
 ``replace_candidates(source_id, titles)`` optional: the series' title matches on one source (``[MangaMatch]``).

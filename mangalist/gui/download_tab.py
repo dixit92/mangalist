@@ -37,6 +37,14 @@ a Found card's "⋯" has Show in To get, Show in List, Open folder, Automatic do
 (:meth:`DownloadTab.set_series_host`); a mode set here fires :attr:`DownloadTab.modes_changed`, and the List's own
 changes come back through :meth:`DownloadTab.refresh_modes` and :meth:`DownloadTab.set_wanted`.
 
+**One library at a time** (owner, 2026-12-07): the top bar's Library picker names the library beside "To get" (a pill;
+"All libraries" while none is picked, nothing with one library) and Found follows it as the To get groups do
+(:meth:`DownloadTab.set_library`): the Found chip, its list on the left, the view and the tab's badge count the picked
+library's findings only - a finding's library is its series' (``finding_scopes``). The findings of series on **Off** are
+never re-checked by a pass: Found marks and counts them (an "Off · stale" chip on the series' row on the left, a bar in
+the view) and the owner sends or skips them - nothing clears them by itself. A series MangaPixer calls complete
+(``HaveItAll``, the window's ``series_have_it_all``) needs no re-check unless the owner wants its volume upgrade.
+
 **Other releases** (owner, 2026-10-24): the releases card lists the releases that fill no gap under a collapsed "Other
 releases (N)" section (a row whose search found only those says "No releases"); **Search releases…** - a To get row's
 menu and the List's row menu (through the window) - opens the series' card with that section open, also for a series with
@@ -75,6 +83,7 @@ from PySide6.QtWidgets import (
 
 from ..classifier import parse_folder_name
 from ..downloads.contracts import DownloadRecord, DownloadStatus
+from ..store.findings import STALE_ALERT
 from .. import config
 from .background import describe_error, start_call
 from .chips import ChipButton, FlowLayout
@@ -107,10 +116,10 @@ from .download_rules import (
     upgrade_volumes_of,
 )
 from .download_style import apply_style
-from .download_widgets import ROLE_ASIDE, ROLE_CHIPS, ROLE_SUB, TwoLineDelegate, button, hbox, label
+from .download_widgets import ROLE_ASIDE, ROLE_CHIPS, ROLE_SUB, TwoLineDelegate, button, hbox, label, pill
 from .downloads_backend import DownloadsBackend
 from .downloads_list import DownloadsList
-from .found_view import FoundView
+from .found_view import FoundView, stale_bar_style
 from .palette import current
 from .releases_panel import ConfirmFn, ReleasesPanel, SearchOutcome, search_releases
 from .series_actions import (
@@ -240,6 +249,10 @@ class DownloadTab(QWidget):
         self._findings: list = []                   # the waiting findings (automatic downloads)
         self._found_names: Dict[int, str] = {}      # their series' names, as last handed to the Found view
         self._last_run = None
+        self._library: Optional[int] = None         # the library picked in the top bar (root id); None = all
+        self._library_name = ""                     # its name ("All libraries" / '' with one library)
+        self._scopes: Dict[int, object] = {}        # series id -> SeriesScope (library, mode in force) of the findings
+        self._complete: Dict[int, bool] = {}        # series id -> MangaPixer calls it complete (asked of the host once)
         self._find_call = None                      # the find pass running for this tab (Find now / a bulk find)
         self._replaced = replaced if replaced is not None else replaced_service(backend)
         self._confirm_delete = confirm_delete
@@ -300,7 +313,7 @@ class DownloadTab(QWidget):
             self._refresh_timer.setInterval(refresh_ms)
             self._refresh_timer.timeout.connect(self.downloads.refresh)
             self._refresh_timer.start()
-        apply_style(self, extra=lambda: upgrade_note_style() + CHIP_STYLE)
+        apply_style(self, extra=lambda: upgrade_note_style() + CHIP_STYLE + stale_bar_style())
         if self._group == GROUP_FOUND:                  # remembered from the last session
             self.panels.setCurrentIndex(PANEL_FOUND)
             self.footer.setVisible(False)
@@ -337,7 +350,12 @@ class DownloadTab(QWidget):
         hv.setContentsMargins(16, 16, 16, 10)
         hv.setSpacing(10)
         self.count_label = label("0 series", "muted")
-        hv.addLayout(hbox(label("To get", "h1"), None, self.count_label))
+        # The library picked in the top bar, right after "To get" (owner, 2026-12-07): which library this tab shows.
+        self.library_label = pill("", "run")
+        self.library_label.setObjectName("toGetLibrary")
+        self.library_label.setToolTip("The library picked in the top bar: To get and Found list its series")
+        self.library_label.setVisible(False)
+        hv.addLayout(hbox(label("To get", "h1"), self.library_label, None, self.count_label, spacing=8))
         self.filter_edit = QLineEdit()
         self.filter_edit.setPlaceholderText(SEARCH_PLACEHOLDER)
         self.filter_edit.setToolTip(SEARCH_TIP)
@@ -440,10 +458,10 @@ class DownloadTab(QWidget):
         self.chapters.looked_up.connect(self._on_chapter_lookup)
         self.chapters.settings_requested.connect(self.settings_requested)
         self.chapters.series_menu_requested.connect(self._on_panel_menu)
-        self.found = FoundView(self._backend, top, confirm=confirm_send_all)
+        self.found = FoundView(self._backend, top, confirm=confirm_send_all, confirm_skip=self._confirm_skip_all)
         self.found.changed.connect(self._on_found_changed)
         self.found.change_source.connect(self.open_chapters_of)
-        self.found.mode_changed.connect(self.modes_changed)
+        self.found.mode_changed.connect(self._on_found_mode_changed)
         self.found.series_menu_requested.connect(self._on_found_menu)
         self.found.set_series_menu_enabled(True)
         self.panels = QStackedWidget()
@@ -559,7 +577,8 @@ class DownloadTab(QWidget):
         self._queue = deque(f for f in self._queue if f in self._by_folder)
         if self._automation:                            # the findings' series names come from this list
             self._found_names = self.found_names()
-            self.found.set_findings(self._findings, self._found_names, self._last_run)
+            self._complete.clear()                      # a scan / sync: MangaPixer's completion may have changed
+            self._push_found()
         self._rebuild()
         self.downloads.set_known_titles({sid: self._by_folder[f].title for f, sid in self._series_ids.items()
                                          if sid is not None})
@@ -576,7 +595,7 @@ class DownloadTab(QWidget):
 
     def badge_count(self) -> int:
         """The tab's badge: the series to get plus the findings waiting for the owner."""
-        return len(self._by_folder) + len(self._findings)
+        return len(self._by_folder) + len(self.library_findings())
 
     @staticmethod
     def _signature(item: WantedSeries) -> tuple:
@@ -631,7 +650,7 @@ class DownloadTab(QWidget):
             text = self.filter_edit.text()
             groups = self._group_wanted(text)
             counts = {g: len(pairs) for g, pairs in groups}
-            counts[GROUP_FOUND] = len(self._findings)
+            counts[GROUP_FOUND] = len(self.library_findings())
             if not counts.get(self._group) and not self._group_chosen:     # nothing in the remembered group: the first with any
                 self._group = next((g for g in TAB_GROUPS if counts.get(g)), self._group)   # (Found only when asked for)
             for g, chip in self.group_chips.items():
@@ -696,7 +715,7 @@ class DownloadTab(QWidget):
         """The waiting findings by series (the filter applied to the series' names) and their name map."""
         needle = self.filter_edit.text().strip().casefold()
         names = self.found_names()
-        found = {sid: items for sid, items in by_series(self._findings).items()
+        found = {sid: items for sid, items in by_series(self.library_findings()).items()
                  if not needle or needle in names.get(sid, "").casefold()}
         return found, names
 
@@ -710,9 +729,11 @@ class DownloadTab(QWidget):
         header = QTreeWidgetItem()
         header.setFlags(Qt.ItemFlag.ItemIsEnabled)
         n = sum(len(items) for items in found.values())
+        stale = self.found.stale()
+        n_stale = sum(1 for items in found.values() for f in items if stale.get(f.id) in STALE_ALERT)
         header.setData(0, ROLE_HEADER, f"{FOUND_TITLE.upper()} · {len(found)} SERIES")
-        header.setData(0, ROLE_ASIDE, f"{n} waiting")
-        header.setData(0, ROLE_NOTE_TONE, "muted")
+        header.setData(0, ROLE_ASIDE, f"{n} waiting" + (f" · {n_stale} on Off" if n_stale else ""))
+        header.setData(0, ROLE_NOTE_TONE, "warn" if n_stale else "muted")
         header.setSizeHint(0, QSize(100, 36))
         out.append(header)
         for sid in sorted(found, key=lambda i: (names.get(i, f"Series #{i}").casefold(), i)):
@@ -722,8 +743,15 @@ class DownloadTab(QWidget):
             row.setText(0, names.get(sid, f"Series #{sid}"))
             row.setData(0, ROLE_SUB, series_line(items))
             row.setData(0, ROLE_FOUND, sid)
-            row.setData(0, ROLE_CHIPS, [(f"{len(items)} waiting", "ready")])
-            row.setToolTip(0, row.text(0))
+            kinds = {stale.get(f.id, "") for f in items}
+            chips = [(f"{len(items)} waiting", "ready")]
+            if kinds & STALE_ALERT:                     # its series is on Off: never re-checked (owner, 2026-12-07)
+                chips.append((STALE_ROW_CHIP, "warn"))
+            elif kinds - {""}:                          # on Off, but complete: nothing to re-check
+                chips.append((COMPLETE_ROW_CHIP, "muted"))
+            row.setData(0, ROLE_CHIPS, chips)
+            row.setToolTip(0, row.text(0) + ("\n" + STALE_ROW_TIP if kinds & STALE_ALERT else
+                                              "\n" + COMPLETE_ROW_TIP if kinds - {""} else ""))
             out.append(row)
         return out
 
@@ -1094,12 +1122,101 @@ class DownloadTab(QWidget):
         and sends the To get list again for the other two)."""
         if kind == "modes":
             self.found.refresh_mode()
+            self._refresh_scopes()
             self.modes_changed.emit()
 
     def refresh_modes(self) -> None:
-        """A mode was changed on another screen (the List): Found's picker reads it again."""
+        """A mode was changed on another screen (the List): Found's picker reads it again, and which series are Off."""
         if self._automation:
             self.found.refresh_mode()
+            self._refresh_scopes()
+
+    def _on_found_mode_changed(self) -> None:
+        """A series' mode set in Found: which series are Off follows, then the List's chips."""
+        self._refresh_scopes()
+        self.modes_changed.emit()
+
+    # --- the library picked, the findings' libraries and Off series -----------------------------------------------
+
+    def set_library(self, root_id: Optional[int], name: str = "") -> None:
+        """The library picked in the top bar (None: all libraries) and the name shown after "To get" ("All libraries"
+        while none is picked; '' hides it - one library). Found follows it as the To get groups do (owner, 2026-12-07);
+        the To get list itself comes scoped from the window (:meth:`set_wanted`)."""
+        name = (name or "").strip()
+        changed = root_id != self._library
+        self._library, self._library_name = root_id, name
+        self.library_label.setText(name)
+        self.library_label.setVisible(bool(name))
+        if not changed or not self._automation:
+            return
+        self._push_found()
+        self._rebuild()
+        self.count_changed.emit(self.badge_count())
+
+    def library(self) -> Optional[int]:
+        return self._library
+
+    def library_findings(self) -> list:
+        """The waiting findings of the library picked (every finding with All libraries). A finding whose series'
+        library is not known (no ``finding_scopes``, a failed read) is listed rather than hidden."""
+        if self._library is None or not self._scopes:
+            return list(self._findings)
+        out = []
+        for f in self._findings:
+            scope = self._scopes.get(f.series_id)
+            if scope is None or getattr(scope, "root_id", None) in (None, self._library):
+                out.append(f)
+        return out
+
+    def _read_scopes(self) -> bool:
+        """Read the findings' series' libraries and modes (one quick read); True when they changed."""
+        read = getattr(self._backend, "finding_scopes", None)
+        if not callable(read) or not self._findings:
+            changed, self._scopes = bool(self._scopes), {}
+            return changed
+        try:
+            scopes = dict(read(sorted({f.series_id for f in self._findings})))
+        except Exception:  # noqa: BLE001 - the filter and the Off bar keep what they had
+            _log.warning("Found: reading the findings' libraries failed", exc_info=True)
+            return False
+        changed = scopes != self._scopes
+        self._scopes = scopes
+        return changed
+
+    def _complete_series(self, series_ids) -> set:
+        """Which of *series_ids* MangaPixer calls complete (HaveItAll) - the host knows (the List's knowledge); asked
+        once per series until the next scan / sync."""
+        todo = [sid for sid in series_ids if sid not in self._complete]
+        ask = getattr(self._host, "series_have_it_all", None)
+        if todo and callable(ask):
+            try:
+                done = set(ask(todo))
+            except Exception:  # noqa: BLE001 - not known: the findings count as never re-checked
+                _log.warning("Found: reading which series are complete failed", exc_info=True)
+                done = None
+            if done is not None:
+                self._complete.update({sid: sid in done for sid in todo})
+        return {sid for sid in series_ids if self._complete.get(sid)}
+
+    def _push_found(self) -> None:
+        """Hand the Found view the picked library's findings, the library's name and the series on Off."""
+        findings = self.library_findings()
+        picked = self._library is not None
+        self.found.set_library(self._library_name if picked else "",
+                               len(self._findings) - len(findings) if picked else 0)
+        off = {sid: bool(getattr(sc, "off_by_library", False)) for sid, sc in self._scopes.items()
+               if getattr(sc, "off", False)}
+        self.found.set_off_series(off, self._complete_series(sorted(off)))
+        self.found.set_findings(findings, self._found_names, self._last_run)
+
+    def _refresh_scopes(self) -> None:
+        """A mode changed somewhere: which series are Off (and their libraries) are read again."""
+        if not self._automation or self._stopped:
+            return
+        if self._read_scopes():
+            self._push_found()
+            self._rebuild()
+            self.count_changed.emit(self.badge_count())
 
     def _say(self, text: str, tone: str = "") -> None:
         """A series menu's status line: under the list (Found: in the view)."""
@@ -1192,7 +1309,7 @@ class DownloadTab(QWidget):
         Show in List, Open folder, Automatic downloads, Skip all of this series' findings."""
         folder = self.folder_of_series(series_id)
         name = self.found.name_of(series_id)
-        findings = [f for f in self._findings if f.series_id == series_id]
+        findings = [f for f in self.library_findings() if f.series_id == series_id]
         menu = QMenu(self.found)
         actions = self._series_menu(menu, [SeriesRef(folder, series_id, name)])
         in_to_get = folder in self._by_folder if folder else False
@@ -1630,9 +1747,10 @@ class DownloadTab(QWidget):
         new = findings != self._findings
         self._findings, self._last_run = findings, last_run
         names = self.found_names() if new else self._found_names     # (names of the series not in To get: a read)
-        changed = new or names != self._found_names
+        scoped = self._read_scopes()                    # their libraries and modes (Off) - one quick read
+        changed = new or scoped or names != self._found_names
         self._found_names = names
-        self.found.set_findings(findings, names, last_run)       # unchanged: the view changes nothing
+        self._push_found()                              # unchanged: the view changes nothing
         if changed:                                     # the chips' counts, the Found list on the left
             self._rebuild()
         self.count_changed.emit(self.badge_count())
@@ -1957,6 +2075,11 @@ class DownloadTab(QWidget):
 # The group chips, in the order the owner works through them: what nyaa can get first, chapters (Suwayomi, later) last.
 TAB_GROUPS = (GROUP_VOLUMES, GROUP_UPGRADES, GROUP_CHAPTERS)
 FOUND_TITLE = "Found"
+# A Found series row on the left whose series is on Off (owner, 2026-12-07).
+STALE_ROW_CHIP = "Off · stale"
+STALE_ROW_TIP = "Set to Off: no find pass searches it again, so its findings were not re-checked"
+COMPLETE_ROW_CHIP = "Off · complete"
+COMPLETE_ROW_TIP = "Set to Off and complete (MangaPixer: you have it all): nothing to re-check"
 CFG_GROUP = "download_tab_group"
 CFG_SORT = "download_tab_sort"
 CFG_SPLIT = "download_tab_split"
