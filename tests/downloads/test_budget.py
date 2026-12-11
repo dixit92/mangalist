@@ -23,7 +23,7 @@ def test_what_counts():
     records = [rec(1, S.SENT, 1 * GB), rec(2, S.DOWNLOADED, 2 * GB), rec(3, S.FILED, 3 * GB), rec(4, S.REMOVED, 4 * GB),
                rec(5, S.FAILED, 5 * GB), rec(6, S.FAILED, 6 * GB, in_client=False), rec(7, S.CANCELLED, 7 * GB),
                rec(8, S.QUEUED, 8 * GB, place=1)]
-    assert B.used_bytes(records) == 11 * GB
+    assert B.state_of(records, 0).used_bytes == 11 * GB
 
 
 def test_state_and_verdicts():
@@ -42,7 +42,6 @@ def test_state_and_verdicts():
 def test_a_queued_item_bigger_than_the_cap_never_holds_up_new_sends():
     st = B.state_of([rec(1, S.QUEUED, 80 * GB, place=1)], 50)
     assert st.waiting == () and st.verdict(5 * GB) == B.FITS
-    assert B.first_waiting(st.queued, st) is None
 
 
 def test_no_limit():

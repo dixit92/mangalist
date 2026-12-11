@@ -26,19 +26,10 @@ from mangalist.renamer import (
     plan_files,
     set_skip_prefixes,
 )
-from mangalist.store import reset_stores, get_store
 from mangalist.store.units import Unit
 
 from .renamer.conftest import fmd2, make_library, payload
 from .renamer.fakes import FakeNamer, Recorder
-
-
-@pytest.fixture
-def db(tmp_path, monkeypatch):
-    monkeypatch.setenv("MANGALIST_DATA_DIR", str(tmp_path / "data"))
-    reset_stores()
-    yield get_store()
-    reset_stores()
 
 
 @pytest.fixture

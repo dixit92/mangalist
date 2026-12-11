@@ -1,14 +1,11 @@
 """Settings of the MangaPixer source: address, API token, certificate choice, test, libraries,
 the root -> library mapping (automatic, with a manual override per root), and "Sync now".
 
-:class:`MangaPixerPanel` is the content as a widget (the Settings dialog's Connected services section embeds it);
-:class:`MangaPixerDialog` wraps it with a Close button.
+:class:`MangaPixerPanel` is the content as a widget (the Settings dialog's Connected services section embeds it).
 
 The token is typed into a password field that shows the characters only while it is being edited. Once
 saved it is never shown again: the field stays empty, and its placeholder says a token is stored. The
 token is never logged.
-
-The main window opens the dialog with :func:`open_mangapixer_dialog` (wired by the integrator).
 """
 
 from __future__ import annotations
@@ -19,8 +16,6 @@ from PySide6.QtCore import QObject, Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
-    QDialog,
-    QDialogButtonBox,
     QFileDialog,
     QFormLayout,
     QGroupBox,
@@ -457,31 +452,3 @@ class MangaPixerPanel(QWidget):
         if self._thread is not None:
             self._thread.quit()
             self._thread.wait(10_000)
-
-
-class MangaPixerDialog(QDialog):
-    def __init__(self, cache: MangaPixerCache, parent: Optional[QWidget] = None,
-                 client_factory: Optional[ClientFactory] = None):
-        super().__init__(parent)
-        self.setWindowTitle("MangaPixer source")
-        self.resize(900, 640)
-        self.panel = MangaPixerPanel(cache, self, client_factory)
-        outer = QVBoxLayout(self)
-        outer.addWidget(self.panel, 1)
-        box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        box.rejected.connect(self.reject)
-        outer.addWidget(box)
-
-    def reject(self) -> None:
-        self.panel.stop()
-        super().reject()
-
-
-def open_mangapixer_dialog(parent: Optional[QWidget] = None, cache: Optional[MangaPixerCache] = None) -> int:
-    """Open the MangaPixer source settings (modal). Returns the dialog's result code."""
-    if cache is None:
-        from ..services.mangapixer import open_cache
-
-        cache = open_cache()
-    dlg = MangaPixerDialog(cache, parent)
-    return dlg.exec()

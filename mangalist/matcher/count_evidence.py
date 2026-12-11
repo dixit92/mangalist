@@ -81,11 +81,6 @@ class CountComparison:
     published_volumes: Optional[int]
     published_chapters: Optional[int]
 
-    @property
-    def is_conflict(self) -> bool:
-        return CountSignal.CONFLICT in (self.volumes, self.chapters)
-
-
 NO_COMPARISON = CountComparison(CountSignal.NONE, CountSignal.NONE, None, None)
 
 

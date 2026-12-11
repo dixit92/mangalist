@@ -57,12 +57,6 @@ QPushButton[role="danger"]:hover {{ background: {p.bad_fill_hover}; }}
 """
 
 
-def __getattr__(name: str):
-    if name == "DIALOG_STYLE":                  # the old constant: the sheet in the current palette
-        return dialog_style()
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
 def file_line(f, *, full: bool = False) -> str:
     """One chapter file in a list: its path, the chapters, the volume that holds them, its size - or a replacement's old
     copy of a volume (no chapters; other releases, 2026-10-24), or a chapter the usual group's copy replaced (no volume;

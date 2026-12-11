@@ -29,7 +29,7 @@ cap is set in GB of 1024^3 bytes, the unit of every size MangaList shows (the re
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Iterable, List, Optional, Sequence, Tuple
+from typing import Iterable, List, Sequence, Tuple
 
 from .contracts import TOOL_QBITTORRENT, DownloadRecord, DownloadStatus
 
@@ -80,10 +80,6 @@ def _counted(records: Iterable[DownloadRecord]) -> List[DownloadRecord]:
         if counts(r):
             by_hash[r.info_hash.lower() or f"#{r.id}"] = r
     return list(by_hash.values())
-
-
-def used_bytes(records: Iterable[DownloadRecord]) -> int:
-    return sum(max(0, r.size_bytes) for r in _counted(records))
 
 
 def queue_of(records: Iterable[DownloadRecord]) -> List[DownloadRecord]:
@@ -202,8 +198,3 @@ def over_cap_text(state: BudgetState, size: int) -> str:
 def too_big_text(size: int, state: BudgetState) -> str:
     return (f"This release is {gb_text(size)} - bigger than the whole download budget of {gb_text(state.cap_bytes)} "
             "on its own, so it would never fit under the cap.")
-
-
-def first_waiting(queue: Sequence[DownloadRecord], state: BudgetState) -> Optional[DownloadRecord]:
-    """The queued record a hand-over would try next (the first one that is not bigger than the cap on its own)."""
-    return next((r for r in queue if not state.too_big(r.size_bytes)), None)

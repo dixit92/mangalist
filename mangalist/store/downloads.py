@@ -496,16 +496,6 @@ class DownloadLedger:
                 settled_replaces.add(int(r["id"]))
         return on_the_way, on_the_way_refs, in_flight_replaces, settled_replaces
 
-    @staticmethod
-    def _chapters_on_the_way(con, series_id: int) -> Set[str]:
-        """The series' chapter numbers a chapter download (any program's) has on its way: sent or downloaded."""
-        numbers: Set[str] = set()
-        for r in con.execute("SELECT request FROM ledger WHERE tool = ? AND series_id = ? AND status IN (?, ?, ?)",
-                             (TOOL_SUWAYOMI, int(series_id), DownloadStatus.QUEUED, DownloadStatus.SENT,
-                              DownloadStatus.DOWNLOADED)):
-            numbers.update(str(c) for c in _loads(r["request"], {}).get("wanted_chapters") or ())
-        return numbers
-
     def chapter_requests(self, series_id: int) -> Dict[int, Dict[str, Any]]:
         """Every chapter record of *series_id* by id -> its request JSON (one read; the usual group's watch)."""
         with self.connect() as con:

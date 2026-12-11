@@ -154,12 +154,6 @@ def style(pal: Optional[Palette] = None) -> str:
 """
 
 
-def __getattr__(name: str):
-    if name == "STYLE":                         # the old constant: the sheet in the current palette
-        return style()
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
 def _label(text: str = "", role: Optional[str] = None, tone: Optional[str] = None, tip: Optional[str] = None) -> QLabel:
     label = QLabel(text)
     if role:
@@ -747,9 +741,6 @@ class DuplicatesView(QWidget):
     def hidden_whole_and_parts(self) -> List[DuplicateGroup]:
         """... and the ones they hide (different chapters, plain splits, dismissed)."""
         return split_shown(self._overlaps, self._verdicts)[1]
-
-    def verdict_of(self, group: DuplicateGroup) -> Optional[Verdict]:
-        return self._verdicts.get(item_key(group))
 
     @property
     def checking_pages(self) -> bool:

@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from mangalist import store, upgrades
+from mangalist import upgrades
 from mangalist.downloads.arrivals import run_arrivals
 from mangalist.downloads.contracts import DownloadStatus as S
 from mangalist.store import Journal
@@ -27,12 +27,6 @@ NEW_HASH = "cd" * 20
 
 def name(v: str, tag: str = "Old Group") -> str:
     return f"{SERIES} v{v.zfill(2)} ({tag}).cbz"
-
-
-@pytest.fixture
-def db() -> store.Store:
-    store.reset_stores()
-    return store.get_store()
 
 
 @pytest.fixture

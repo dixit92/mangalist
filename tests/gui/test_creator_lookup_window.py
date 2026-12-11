@@ -12,7 +12,6 @@ from mangalist import creator_names as cn  # noqa: E402
 from mangalist.gui import background as bg  # noqa: E402
 from mangalist.gui import lanes  # noqa: E402
 
-from .conftest import qapp  # noqa: E402,F401
 from .test_auto_modes_window import _backend, _sync, make_window  # noqa: E402,F401
 
 

@@ -12,7 +12,6 @@ from PySide6.QtWidgets import QHeaderView, QTableWidget  # noqa: E402
 
 from mangalist.gui.tables import cell, resizable_columns  # noqa: E402
 
-from .conftest import qapp  # noqa: E402,F401
 
 GUI = Path(__file__).resolve().parents[2] / "mangalist" / "gui"
 

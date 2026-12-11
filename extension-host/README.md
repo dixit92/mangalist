@@ -59,14 +59,14 @@ Binds `127.0.0.1` by default and has **no login** - keep it on localhost (in Man
 
 So that a web page open in a browser on the same machine cannot call it, every request is screened first: one with an
 `Origin` header is refused (403), one whose `Host` is not `127.0.0.1`, `localhost` or `[::1]` (with or without a port)
-is refused (403) when bound to loopback, and a `POST` / `DELETE` body must be sent as `Content-Type: application/json` (else 415).
+is refused (403) when bound to loopback, and a `POST` body must be sent as `Content-Type: application/json` (else 415).
 
 | Call | Answer |
 | --- | --- |
 | `GET /health` | `{ok, version, sources, flareSolverr, webView}` |
 | `GET /repos` | the repository list: `[{url, name, signingKey, extensions, lastFetch, error}]` (each read from a 10-minute cache) |
 | `POST /repos {url}` | add a repository: its index is fetched and checked first (400: not an extension index, or no signing key); one already listed is answered as it is |
-| `DELETE /repos {url}` (or `?url=`; also `POST /repos/remove {url}`) | remove one (404: not listed); extensions installed from it stay installed and keep working, with no updates |
+| `POST /repos/remove {url}` (or `?url=`) | remove one (404: not listed); extensions installed from it stay installed and keep working, with no updates |
 | `GET /repo` | every listed repository's extensions, each with `repo` (its index URL) and `repoName`; the same package in two repositories is listed twice. `?url=` one repository (current `index.json` and legacy `index.min.json` formats) |
 | `GET /extensions` | installed extensions: `{pkg, name, version, versionCode, libVersion, nsfw, signatureHash, repo, repoName, repoListed, repoVersion, repoVersionCode, updateAvailable, sources}` - the versions of the repository it was installed from |
 | `POST /extensions/install {pkg, repo?, format: jar\|apk, waitSeconds?}` | install from `repo` (one of the list; default: the first that lists `pkg`), checked against that repository's key (below); 409 when it is installed from another repository (uninstall it first) |
@@ -75,13 +75,11 @@ is refused (403) when bound to loopback, and a `POST` / `DELETE` body must be se
 | `GET /sources` | every loaded source |
 | `GET /sources/{id}/preferences` | a configurable source's preferences: `[{position, key, type: list\|multiselect\|edittext\|switch\|checkbox, title, summary, entries, entryValues, dialogTitle, dialogMessage, currentValue, defaultValue, enabled, visible}]` |
 | `POST /sources/{id}/preferences {key, value}` | set one (a string; `true`/`false`; a list of strings for multiselect); the extension's sources are made again; answers the whole list again |
-| `GET /sources/{id}/search?q=&page=`, `/popular?page=`, `/latest?page=` | `{mangas: [{url, title, thumbnailUrl, ...}], hasNextPage}` |
-| `POST /sources/{id}/manga {url, title}` | details |
+| `GET /sources/{id}/search?q=&page=` | `{mangas: [{url, title, thumbnailUrl, ...}], hasNextPage}` |
 | `POST /sources/{id}/chapters {url, title}` | `[{url, name, chapterNumber, scanlator, dateUpload, webUrl}]` |
 | `POST /sources/{id}/pages {url}` (`?resolve=true`) | `[{index, url, imageUrl}]` |
 | `POST /sources/{id}/image {index, url, imageUrl}` | the image's bytes, fetched with the source's headers |
 | `GET /webview`, `POST /webview/start` | the browser engine's state (`off`, `not started`, `starting`, `ready`, `failed: ...`); start it now |
-| `POST /webview/debug-eval {url, script, waitMs}` | diagnostics: open a page, run a script, answer what it left in `window.__mlDebug` |
 | `/compat/...` | what MangaList asked Suwayomi, with Suwayomi's semantics: the contract is [`COMPAT.md`](COMPAT.md) |
 
 Errors: `{error, type}` with 400 (a bad call: a body that is not the JSON the call takes, a refused signature, a
@@ -129,7 +127,7 @@ v2.4.2366 does it (its code was read for each):
 **Repositories** (compatible with Suwayomi's `extensionRepos` and Mihon's repository list): the host keeps a list in
 `<data>/repos.json` - `[{url, name, signingKey, addedAt}]`. The first start seeds it with the `--repo` options (none:
 keiyoushi's `index.json`); a later start adds a `--repo` that is not listed yet and never removes one (removing is
-`DELETE /repos`). `POST /repos` fetches the index first and refuses an address that is not an extension index (not JSON,
+`POST /repos/remove`). `POST /repos` fetches the index first and refuses an address that is not an extension index (not JSON,
 no `extensionList.extensions` / legacy list) or that gives no signing key; it keeps the repository's name and key. A
 repository given with `--repo` keeps the key of its first fetch. **Each repository's own key is enforced** at install and
 update; an index that later names another key is not trusted (400 "its signing key changed", shown in `GET /repos`'

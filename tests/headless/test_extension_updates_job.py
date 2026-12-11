@@ -7,7 +7,6 @@ from datetime import timedelta
 
 import pytest
 
-from mangalist import store
 from mangalist.downloads import extension_updates as eu
 from mangalist.downloads.contracts import CHAPTER_BACKEND_EXTENSIONS, CHAPTER_BACKEND_SUWAYOMI
 from mangalist.headless.extension_updates_job import JOB_NAME, make_extension_updates, schedule_interval
@@ -15,12 +14,6 @@ from mangalist.headless.jobs import JobContext
 from mangalist.store.downloads import ExtensionHostConfig, SuwayomiSettings
 
 from ..services.extensions.fake_host import MANGADEX_PKG, WEEB_PKG, FakeHost
-
-
-@pytest.fixture
-def db():
-    store.reset_stores()
-    return store.get_store()
 
 
 @pytest.fixture

@@ -11,16 +11,10 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtWidgets import QApplication  # noqa: E402
-
 from mangalist.downloads.contracts import DownloadRecord, DownloadStatus, NyaaCandidate, Placement  # noqa: E402
 from mangalist.gui.downloads_backend import BackendError, QbtSettings  # noqa: E402
 from mangalist.gui.volumes_target import VolumeTarget  # noqa: E402
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
+from tests.conftest import qapp  # noqa: E402,F401 - the shared fixture; GUI tests import it from here
 
 
 def wait_until(qapp, predicate, timeout: float = 10.0) -> None:

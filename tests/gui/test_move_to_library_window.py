@@ -15,7 +15,6 @@ from mangalist.gui.series_actions import MOVE_MENU, NO_OTHER_LIBRARY  # noqa: E4
 from mangalist.gui.table_model import COL_TITLE  # noqa: E402
 from mangalist.scanner import folder_scopes  # noqa: E402
 
-from .conftest import qapp  # noqa: E402,F401
 from .test_library_picker import Lib, _series, lib  # noqa: E402,F401
 from .test_series_actions import find_action, submenu, texts  # noqa: E402
 

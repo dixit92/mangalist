@@ -82,51 +82,6 @@ object WebViewSetup {
     }
 
     /**
-     * Diagnostics: open [url] in a WebView, run [script] once the page has loaded (and [waitMs] more), then answer
-     * `JSON.stringify(window.__mlDebug)` read [waitMs] later - what a page script left there. Local API only.
-     */
-    fun debugEval(
-        url: String,
-        script: String,
-        waitMs: Long,
-    ): String? {
-        val result = java.util.concurrent.CompletableFuture<String?>()
-        val main = android.os.Handler(android.os.Looper.getMainLooper())
-        var view: WebView? = null
-        main.post {
-            try {
-                val wv = WebView(Injekt.get<android.content.Context>())
-                view = wv
-                wv.settings.javaScriptEnabled = true
-                wv.webViewClient =
-                    object : android.webkit.WebViewClient() {
-                        private var done = false
-
-                        override fun onPageFinished(
-                            v: WebView,
-                            u: String?,
-                        ) {
-                            if (done) return
-                            done = true
-                            main.postDelayed({
-                                v.evaluateJavascript(script, null)
-                                main.postDelayed({ v.evaluateJavascript("JSON.stringify(window.__mlDebug)") { result.complete(it) } }, waitMs)
-                            }, waitMs)
-                        }
-                    }
-                wv.loadUrl(url)
-            } catch (e: Throwable) {
-                result.completeExceptionally(e)
-            }
-        }
-        return try {
-            result.get(waitMs * 2 + 120_000, java.util.concurrent.TimeUnit.MILLISECONDS)
-        } finally {
-            main.post { view?.destroy() }
-        }
-    }
-
-    /**
      * Chromium locks its profile (the CEF cache folder) with `Singleton*` links naming the machine; a container made
      * again (a new host name) then finds the old lock and Chromium refuses to start ("The profile appears to be in use
      * by another Chromium process ... on another computer", exit code 21). One host owns its data folder, so a lock

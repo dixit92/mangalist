@@ -8,16 +8,9 @@ from typing import Dict
 
 import pytest
 
-from mangalist import store
 from mangalist.renamer import Renamer
 
 from .fakes import FakeNamer, Recorder
-
-
-@pytest.fixture
-def db() -> store.Store:
-    store.reset_stores()
-    return store.get_store()
 
 
 @pytest.fixture

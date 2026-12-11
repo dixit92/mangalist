@@ -17,16 +17,11 @@ from mangalist.gui import duplicates_view  # noqa: E402
 from mangalist.gui.duplicates_view import ConfirmDiscardDialog, DuplicatesView  # noqa: E402
 from mangalist.same_series import FranchiseSplit, SamePair, SameSeriesReport, SeriesCopy  # noqa: E402
 from mangalist.store.lock import LOCK_NAME, RootLock  # noqa: E402
-from tests.duplicates.conftest import Library, db, lib  # noqa: E402,F401
+from tests.duplicates.conftest import Library, lib  # noqa: E402,F401
 from tests.gui.conftest import wait_until  # noqa: E402
 
 S = "Example Series"
 T0 = 1_700_000_000_000_000_000
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
 
 
 def drop(qapp, widget):

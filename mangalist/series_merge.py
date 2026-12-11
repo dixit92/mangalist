@@ -47,13 +47,14 @@ merged-away folder was removed, its series row - which no longer has a folder - 
 (``series_carries``, ``how='merge'``), as the identity carry-over does for a folder whose archives moved into one live
 series (:mod:`mangalist.identity.carry`), except that the kept row is never replaced: its MangaUpdates link moves to the
 kept folder when that has none (else it is dropped: the kept folder's own link wins - it is the same series), its
-"volumes or chapters?" answer likewise, its examined mark moves, its download history (ledger rows) joins the kept
-series, and the row is retired (its units and waiting findings go with it; the next scan and find pass rebuild them for
+"volumes or chapters?" answer likewise, its examined mark moves, its own automatic-download mode, per-series settings
+(Unbundled, the chapter source) and chapter-check state go to the kept series where that has none of its own (else
+they are dropped), its download history (ledger rows) joins the kept series, and the row is retired (its units and waiting findings go with it; the next scan and find pass rebuild them for
 the kept folder). A folder left in place (names it could not give up) stays its own series. MangaPixer sees the moved
 archives at its next scan of the kept library.
 
 **Undo** (:func:`undo_merge`): the last merge's plan undone - the merged-away folder made again when the merge removed
-it, its series row restored as it was (same id, link, answer, examined mark, history) BEFORE the files move back (so
+it, its series row restored as it was (same id, link, answer, examined mark, mode and settings, history) BEFORE the files move back (so
 their archive rows return to it), then every step renamed back (no-replace), under the same locks. Refused while a
 download files into the kept folder.
 """
@@ -601,7 +602,7 @@ def _recalled(db, plan_id: int) -> dict:
 def _fold_series(db, old_id: Optional[int], kept_id: Optional[int]) -> Optional[dict]:
     """Fold the series *old_id* (its folder is gone: everything moved into the kept folder) into *kept_id*, never over
     the kept series' own data (see the module docstring). Returns what undo needs to restore it, or None."""
-    from .identity.carry import _Ctx, _has_link, _rekey, _sync_mu
+    from .identity.carry import _Ctx, _has_link, _rekey, _rekey_settings, _sync_mu
 
     if old_id is None or kept_id is None or old_id == kept_id:
         return None
@@ -634,6 +635,16 @@ def _fold_series(db, old_id: Optional[int], kept_id: Optional[int]) -> Optional[
         if ctx.move_examined(key_o, key_t):
             snap["examined_moved"] = True
             moved.append("examined")
+        if o["auto_mode"] is not None and t["auto_mode"] is None:
+            con.execute("UPDATE series SET auto_mode = ? WHERE id = ?", (o["auto_mode"], kept_id))
+            snap["auto_mode_moved"] = o["auto_mode"]
+            moved.append("mode")
+        settings = _rekey_settings(con, old_id, kept_id)
+        snap["meta_moved"], snap["meta_dropped"] = settings["moved"], settings["dropped"]
+        if settings["moved"]:
+            moved.append("settings")
+        if settings["dropped"]:
+            dropped.append("settings")
         snap["ledger"] = [r[0] for r in con.execute("SELECT id FROM ledger WHERE series_id = ?", (old_id,))]
         con.execute("UPDATE ledger SET series_id = ? WHERE series_id = ?", (kept_id, old_id))
         snap["replacements"] = [r[0] for r in con.execute("SELECT id FROM replacements WHERE series_id = ?", (old_id,))]
@@ -684,6 +695,16 @@ def _restore_series(db, snap: dict, kept_id: Optional[int], *, retry: bool = Fal
                         [link[k] for k in names])
         if snap.get("kind_moved") and kept_id is not None:
             con.execute("UPDATE series SET kind_hint = ? WHERE id = ?", (snap.get("kept_kind"), kept_id))
+        if snap.get("auto_mode_moved") is not None and kept_id is not None:
+            # the kept series had no mode of its own; one the owner set since stays
+            con.execute("UPDATE series SET auto_mode = NULL WHERE id = ? AND auto_mode = ?",
+                        (kept_id, snap["auto_mode_moved"]))
+        for prefix, value in (snap.get("meta_moved") or {}).items():
+            if kept_id is not None:     # back from the kept series, unless the owner changed it there since
+                con.execute("DELETE FROM meta WHERE key = ? AND value = ?", (f"{prefix}{int(kept_id)}", value))
+            con.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (f"{prefix}{int(row['id'])}", value))
+        for prefix, value in (snap.get("meta_dropped") or {}).items():
+            con.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (f"{prefix}{int(row['id'])}", value))
         if snap.get("examined_moved"):
             if snap.get("examined_t"):
                 if key_o not in ctx.examined:

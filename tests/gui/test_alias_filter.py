@@ -23,7 +23,6 @@ from mangalist.knowledge import LINK_CONFIRMED, SOURCE_MANGAPIXER, SeriesKnowled
 from mangalist.models import MangaEntry  # noqa: E402
 
 from ..perf.fixture_library import N_SERIES, build  # noqa: E402
-from .conftest import qapp  # noqa: E402,F401
 
 
 def entry(title, english=None, mu_id=None, associated=(), mu_title=None):

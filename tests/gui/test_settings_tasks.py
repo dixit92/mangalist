@@ -19,16 +19,9 @@ from mangalist.gui.settings_tasks import ScheduledTasksPage  # noqa: E402
 from mangalist.headless import tasks as headless_tasks  # noqa: E402
 from mangalist.headless.state import JobState  # noqa: E402
 
-from .conftest import qapp  # noqa: E402,F401
 
 NOW = datetime(2026, 10, 15, 14, 5, tzinfo=timezone.utc)
 UTC_ENV = {"TZ": "UTC"}
-
-
-@pytest.fixture
-def db():
-    store.reset_stores()
-    return store.get_store()
 
 
 def make(db, *, env=None, states=None, runner=True, downloads=True, answer=True, **kw):

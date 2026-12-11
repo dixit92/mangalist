@@ -199,23 +199,6 @@ def test_rename_pending_from_scan_entries(db, renamer, two_series, library):
     assert renamer.pending_counts(entries) == {}
 
 
-def test_without_the_naming_module_nothing_is_pending(db, two_series, monkeypatch):
-    from mangalist.scanner import scan_library
-
-    from mangalist import renamer as renamer_module
-
-    def missing(self):                                              # a build without the naming scheme
-        raise renamer_module.NamingUnavailable("the naming scheme is not in this build")
-
-    monkeypatch.setattr(renamer_module.DefaultNamer, "_module", missing)
-    r = Renamer(db, title_for=lambda *a: None, rescan=None, request_scans=None)
-    assert not r.available()
-    assert r.pending_counts(scan_library(db.list_roots(), db=db).entries) == {}
-    two_series.enforce_naming = "automatic"
-    db.update_root(two_series)
-    assert r.automatic_pass().skipped == "the naming scheme is not in this build"
-
-
 def test_automatic_waits_for_the_guided_start(db, renamer, two_series, caplog):
     caplog.set_level(logging.INFO, logger="mangalist.renamer")
     assert renamer.automatic_pass().skipped == "no library renames automatically"

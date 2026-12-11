@@ -11,7 +11,6 @@ pytest.importorskip("PySide6")
 from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtWidgets import QLabel  # noqa: E402
 
-from mangalist import store  # noqa: E402
 from mangalist.downloads.adapter import Backend  # noqa: E402
 from mangalist.gui import settings_sections as ss  # noqa: E402
 from mangalist.gui.downloads_backend import BackendError  # noqa: E402
@@ -52,12 +51,6 @@ def factory(conn):
     from mangalist.downloads.chapter_backend import client_from_connection
 
     return Sources(HOST_HAS, client_from_connection(conn))
-
-
-@pytest.fixture
-def db():
-    store.reset_stores()
-    return store.get_store()
 
 
 @pytest.fixture

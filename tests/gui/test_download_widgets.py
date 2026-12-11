@@ -11,7 +11,6 @@ from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter  # noqa
 
 from mangalist.gui import download_widgets as dw  # noqa: E402
 
-from .conftest import qapp  # noqa: E402,F401
 
 TEXTS = ("Releases ready", "Sent", "Searching...", "Filed v19-v20", "No releases", "Downloading v36")
 

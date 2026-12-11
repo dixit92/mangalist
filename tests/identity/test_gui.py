@@ -9,17 +9,11 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from mangalist import mu_cache  # noqa: E402
 from mangalist.identity import carry  # noqa: E402
 
 from .conftest import make_archive, scan, sign  # noqa: E402
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
 
 
 def _missing_empty_folder(db, library):

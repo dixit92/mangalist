@@ -18,7 +18,7 @@ from mangalist.states import ATTENTION_UNBUNDLED_START, GAP_CHAPTER, InventorySn
 from mangalist.unbundled import UnbundledChapters  # noqa: E402
 
 from ..states.helpers import TODAY, item, vol  # noqa: E402
-from .conftest import FakeBackend, qapp  # noqa: E402,F401
+from .conftest import FakeBackend  # noqa: E402
 from .test_auto_modes_window import _sync  # noqa: E402
 
 TITLES = ("Alpha Saga", "Beta Days", "Gamma Mapped")

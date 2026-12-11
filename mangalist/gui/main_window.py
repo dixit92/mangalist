@@ -3057,11 +3057,6 @@ class MainWindow(QMainWindow):
                                                     Qt.ForegroundRole, Qt.ToolTipRole,
                                                     Qt.UserRole])
 
-    def _resize_mu_columns(self) -> None:
-        """Resize MU-populated columns to fit content, leaving Title/Examined alone."""
-        for col in (COL_MU_TITLE, COL_LICENSED, COL_BEHIND, COL_STATE, COL_GAPS, COL_OFFICIAL):
-            self._table.resizeColumnToContents(col)
-
     def _on_mu_thread_finished(self, thread=None) -> None:
         if thread is not None and thread is not self._mu_thread:
             return
@@ -3334,13 +3329,6 @@ class MainWindow(QMainWindow):
             self._volumes.show_in_detail(row)
 
     # --- Context menu ----------------------------------------------------
-
-    def _entry_at_view_row(self, view_row: int) -> MangaEntry | None:
-        proxy_index = self._proxy.index(view_row, 0)
-        if not proxy_index.isValid():
-            return None
-        src_index = self._proxy.mapToSource(proxy_index)
-        return self._model.entry_at(src_index.row())
 
     def _selected_source_rows(self) -> List[int]:
         """Return source-model row indices for all selected rows."""

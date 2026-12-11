@@ -18,6 +18,35 @@ CREATE TABLE mu_cache (
 """
 
 
+# The last mu_cache.db layout (all 22 columns) before the library database took over.
+_FULL_LEGACY_DDL = """
+CREATE TABLE IF NOT EXISTS mu_cache (
+    folder             TEXT PRIMARY KEY,
+    mu_id              INTEGER,
+    mu_title           TEXT,
+    mu_url             TEXT,
+    licensed           INTEGER,          -- NULL / 0 / 1
+    mu_confirmed       INTEGER NOT NULL DEFAULT 0,
+    mu_associated      TEXT    NOT NULL DEFAULT '[]',   -- JSON array
+    mu_score           REAL    NOT NULL DEFAULT 0.0,
+    scan_latest_chapter REAL,
+    publisher_name     TEXT,
+    publisher_chapters REAL,
+    publisher_volumes  REAL,
+    publisher_status   TEXT,
+    scan_latest_volume REAL,
+    anilist_id         INTEGER,
+    anilist_chapters   REAL,
+    anilist_volumes    REAL,
+    completed_in_origin INTEGER,
+    behind_override    TEXT,            -- NULL | 'done'
+    mu_score_version   INTEGER NOT NULL DEFAULT 1,      -- 1 = legacy Jaccard, 2 = stage-2 matcher
+    mu_band            TEXT,             -- NULL | 'auto' | 'review'
+    mu_reasons         TEXT    NOT NULL DEFAULT '[]'    -- JSON array of matcher reason names
+);
+"""
+
+
 def _legacy_files(folder: Path, rows=(("/library/Manga/A", 1, "Title A", 1),), cfg=None) -> None:
     folder.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(folder / paths.CACHE_NAME)
@@ -113,7 +142,7 @@ def test_the_full_current_schema_imports_every_column():
     data = paths.data_dir()
     data.mkdir(parents=True)
     con = sqlite3.connect(data / paths.CACHE_NAME)
-    con.execute(mu_cache._DDL)
+    con.execute(_FULL_LEGACY_DDL)
     con.execute("INSERT INTO mu_cache (folder, mu_id, mu_title, mu_url, licensed, mu_confirmed, mu_associated,"
                 " mu_score, scan_latest_chapter, publisher_name, publisher_chapters, publisher_volumes,"
                 " publisher_status, scan_latest_volume, anilist_id, anilist_chapters, anilist_volumes,"

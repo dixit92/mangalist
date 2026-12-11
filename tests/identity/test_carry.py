@@ -11,7 +11,7 @@ import pytest
 
 from mangalist import mu_cache
 from mangalist.identity import carry as carry_mod
-from mangalist.store.findings import FindingStore
+from mangalist.store.findings import FindingStore, NewFinding
 from mangalist.unbundled import UnbundledChapters
 
 from .conftest import make_archive, scan, sign
@@ -166,6 +166,93 @@ def test_a_retired_series_leaves_its_replaced_files_batch_to_the_target(db, libr
     res = carry_mod.reattach(db, old_id, live_id)
     assert not res.merged and carry_mod.missing_series(db) == []
     assert _batches(db) == [live_id]
+
+
+def _offer(db, sid, key, kind="volumes"):
+    found, _ = FindingStore(db).offer(NewFinding(series_id=sid, kind=kind, pick_key=key, title=key, fills=("2",),
+                                                 reason="the series is on Notify"))
+    return found.id
+
+
+def _findings(db):
+    return sorted((f.series_id, f.pick_key, f.status) for f in FindingStore(db).list(None))
+
+
+def test_reattach_keeps_the_live_folders_findings_and_its_chapter_check_state(db, library):
+    """The re-attached row takes the live folder's place: its waiting findings and the chapter check's state of it
+    (MangaDex's last upload, failures in a row) are re-keyed to the row's id, never left under the id that is gone
+    (audit 2026-11-10, leftovers)."""
+    old_id, live_id = _renamed_empty(db, library)
+    _offer(db, live_id, "nyaa:aaaa")
+    _offer(db, live_id, "nyaa:bbbb")
+    skipped = _offer(db, old_id, "nyaa:bbbb")                         # the same pick on the old row: the owner's skip
+    FindingStore(db).set_status(skipped, "skipped")
+    db.set_meta(f"chapter_check.mangadex.{live_id}", json.dumps({"latest": "2026-12-01T00:00:00Z"}))
+    db.set_meta(f"chapter_check.failures.{live_id}", json.dumps({"count": 2}))
+    res = carry_mod.reattach(db, old_id, live_id)
+    assert res.merged and res.to_series_id == old_id
+    assert _findings(db) == [(old_id, "nyaa:aaaa", "waiting"), (old_id, "nyaa:bbbb", "skipped")]
+    assert json.loads(db.get_meta(f"chapter_check.mangadex.{old_id}")) == {"latest": "2026-12-01T00:00:00Z"}
+    assert json.loads(db.get_meta(f"chapter_check.failures.{old_id}")) == {"count": 2}
+    assert db.get_meta(f"chapter_check.mangadex.{live_id}") is None
+    assert db.get_meta(f"chapter_check.failures.{live_id}") is None
+
+
+def test_reattach_keeps_the_missing_series_own_chapter_check_state(db, library):
+    old_id, live_id = _renamed_empty(db, library)
+    db.set_meta(f"chapter_check.mangadex.{old_id}", json.dumps({"latest": "old"}))
+    db.set_meta(f"chapter_check.mangadex.{live_id}", json.dumps({"latest": "new"}))
+    carry_mod.reattach(db, old_id, live_id)
+    assert json.loads(db.get_meta(f"chapter_check.mangadex.{old_id}")) == {"latest": "old"}
+    assert db.get_meta(f"chapter_check.mangadex.{live_id}") is None
+
+
+def _retiring(db, library):
+    """A missing series whose live target has data of its own (a kind answer): the old row is retired, not swapped."""
+    (library / "Wanted Series").mkdir()
+    root = db.add_root(str(library))
+    scan(db)
+    old_id = db.get_series(root.id, "Wanted Series").id
+    (library / "Wanted Series").rename(library / "Wanted Series (2024)")
+    scan(db)
+    assert db.set_series_kind(root.id, "Wanted Series (2024)", "volumes")
+    return old_id, db.get_series(root.id, "Wanted Series (2024)").id
+
+
+def test_a_retired_series_hands_its_own_settings_to_the_target(db, library):
+    """A retired series' own mode, Unbundled setting, chapter source and chapter-check state go to the kept series
+    when it has none of its own; its findings join it (audit 2026-11-10, leftovers)."""
+    old_id, live_id = _retiring(db, library)
+    FindingStore(db).set_mode([old_id], "auto")
+    UnbundledChapters(db).set([old_id], True)
+    db.set_meta(f"extensions.series.{old_id}", json.dumps({"manga_id": 8}))
+    db.set_meta(f"chapter_check.mangadex.{old_id}", json.dumps({"latest": "old"}))
+    _offer(db, old_id, "nyaa:cccc")
+    res = carry_mod.reattach(db, old_id, live_id)
+    assert not res.merged and carry_mod.missing_series(db) == [] and old_id not in {s.id for s in db.list_series()}
+    assert FindingStore(db).own_mode(live_id) == "auto"
+    assert UnbundledChapters(db).series_ids() == {live_id}
+    assert json.loads(db.get_meta(f"extensions.series.{live_id}")) == {"manga_id": 8}
+    assert json.loads(db.get_meta(f"chapter_check.mangadex.{live_id}")) == {"latest": "old"}
+    assert _findings(db) == [(live_id, "nyaa:cccc", "waiting")]
+    for prefix in ("series.unbundled.", "extensions.series.", "chapter_check.mangadex."):
+        assert db.get_meta(f"{prefix}{old_id}") is None                  # nothing left under the retired id
+
+
+def test_a_retired_series_never_overrides_the_kept_series_own_settings(db, library):
+    old_id, live_id = _retiring(db, library)
+    FindingStore(db).set_mode([old_id], "auto")
+    FindingStore(db).set_mode([live_id], "off")
+    db.set_meta(f"extensions.series.{old_id}", json.dumps({"manga_id": 8}))
+    db.set_meta(f"extensions.series.{live_id}", json.dumps({"manga_id": 9}))
+    _offer(db, old_id, "nyaa:dddd")
+    kept = _offer(db, live_id, "nyaa:dddd")
+    FindingStore(db).set_status(kept, "skipped")
+    carry_mod.reattach(db, old_id, live_id)
+    assert FindingStore(db).own_mode(live_id) == "off"
+    assert json.loads(db.get_meta(f"extensions.series.{live_id}")) == {"manga_id": 9}
+    assert db.get_meta(f"extensions.series.{old_id}") is None
+    assert _findings(db) == [(live_id, "nyaa:dddd", "skipped")]
 
 
 def test_d_a_move_to_another_root_is_kept(db, library, library2):

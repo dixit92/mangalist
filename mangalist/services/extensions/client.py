@@ -11,8 +11,8 @@ no login). Source ids are 64-bit numbers and travel as strings. Endpoints (``ext
   chapter); ``POST /extensions/uninstall {pkg}``
 - ``POST /compat/manga {sourceId, url, title}``: the host's manga id for a source's manga (get-or-create; the
   carry-over from Suwayomi) - the rest of ``/compat`` is :mod:`.compat`'s
-- ``GET /sources``; ``GET /sources/{id}/search?q=&page=``, ``/popular?page=``, ``/latest?page=``
-- ``POST /sources/{id}/manga {url, title}``, ``/chapters {url, title}``, ``/pages {url}`` (``?resolve=true``),
+- ``GET /sources``; ``GET /sources/{id}/search?q=&page=``
+- ``POST /sources/{id}/chapters {url, title}``, ``/pages {url}`` (``?resolve=true``),
   ``/image {index, url, imageUrl}`` (the image's bytes)
 
 Errors answer ``{"error", "type"}``: 400 a bad call, 404 an unknown source / endpoint / package, 409 busy (a chapter of the
@@ -312,14 +312,6 @@ class ExtensionHostClient:
             self._instance = str(got.get("instance") or "") if isinstance(got, Mapping) else ""
         return self._instance
 
-    def manga_by_id(self, manga_id: int) -> Dict[str, Any]:
-        """``GET /compat/manga/<id>``: the host's manga as stored - ``{id, title, url, sourceId, ...}`` (no request to
-        the source). :class:`NotFound` for an id the host does not have."""
-        got = self._call("GET", f"/compat/manga/{int(manga_id)}")
-        if not isinstance(got, Mapping) or not got.get("url"):
-            raise ExtensionHostError(f"the extension host's answer for manga {manga_id} has no url")
-        return dict(got)
-
     def repo(self, index_url: Optional[str] = None) -> List[RepoExtension]:
         """Every listed repository's extensions (each names its repository); *index_url*: that repository's only."""
         path = "/repo" + (f"?url={quote(index_url, safe='')}" if index_url else "")
@@ -401,13 +393,6 @@ class ExtensionHostClient:
     def search(self, source_id: str, query: str, page: int = 1) -> MangasPage:
         got = self._call("GET", f"/sources/{source_id}/search?q={quote(query, safe='')}&page={int(page)}")
         return MangasPage(tuple(_manga(m) for m in got["mangas"]), bool(got["hasNextPage"]))
-
-    def popular(self, source_id: str, page: int = 1) -> MangasPage:
-        got = self._call("GET", f"/sources/{source_id}/popular?page={int(page)}")
-        return MangasPage(tuple(_manga(m) for m in got["mangas"]), bool(got["hasNextPage"]))
-
-    def manga(self, source_id: str, url: str, title: str = "") -> Manga:
-        return _manga(self._call("POST", f"/sources/{source_id}/manga", {"url": url, "title": title}))
 
     def chapters(self, source_id: str, manga_url: str, title: str = "") -> List[Chapter]:
         """The manga's chapters, newest first as the source lists them. *title* helps read a chapter number from a

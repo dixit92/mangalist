@@ -19,7 +19,6 @@ from mangalist.services.mangapixer import open_cache  # noqa: E402
 from mangalist.services.mangapixer.sync import reconcile_unconfirmed_links  # noqa: E402
 from mangalist.store.mangapixer import LibraryRow, Mapping  # noqa: E402
 
-from .conftest import qapp  # noqa: E402,F401
 from .test_library_picker import _series, lib  # noqa: E402,F401
 
 

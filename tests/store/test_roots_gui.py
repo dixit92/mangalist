@@ -6,17 +6,11 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from mangalist import config  # noqa: E402
-from mangalist.gui.roots_dialog import RootsDialog, RootsEditor  # noqa: E402
+from mangalist.gui.roots_dialog import RootsEditor  # noqa: E402
 
 from .conftest import make_archive  # noqa: E402
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
 
 
 @pytest.fixture
@@ -68,13 +62,13 @@ def test_add_root_with_exclusions_and_live_preview(qapp, db, lib):
     assert [(r.name, r.origin_hint, r.exclusions) for r in roots] == [("My Manga", "manga", ["@Oneshots/**"])]
 
 
-def test_cancel_changes_nothing(qapp, db, lib):
+def test_edits_without_commit_change_nothing(qapp, db, lib):
     db.add_root(str(lib), exclusions=["*.txt"])
-    dlg = RootsDialog(db)
-    dlg.editor.remove_selected()
-    dlg.reject()                                                  # Cancel: nothing was written
+    editor = RootsEditor(db)
+    editor.remove_selected()
+    editor.stop()                                                 # Settings' Cancel: nothing was written
     assert [r.exclusions for r in db.list_roots()] == [["*.txt"]]
-    dlg.deleteLater()
+    editor.deleteLater()
 
 
 def test_remove_and_overlap_errors(qapp, db, lib, tmp_path):
@@ -98,12 +92,13 @@ def test_an_unreachable_root_has_no_preview(qapp, db, tmp_path):
     assert "not reachable" in dlg.preview_label.text()
 
 
-def test_the_dialog_saves_on_ok_and_keeps_open_on_an_error(qapp, db, lib):
-    dlg = RootsDialog(db, browse=lambda *a: "")
-    dlg.editor.add_root(str(lib))
-    dlg.accept()
-    assert dlg.result() == 1 and dlg.changed and [r.path for r in db.list_roots()] == [str(lib)]
-    dlg.deleteLater()
+def test_commit_saves_and_says_it_changed(qapp, db, lib):
+    editor = RootsEditor(db, browse=lambda *a: "")
+    editor.add_root(str(lib))
+    assert editor.commit()
+    assert editor.changed and [r.path for r in db.list_roots()] == [str(lib)]
+    editor.stop()
+    editor.deleteLater()
 
 
 def test_commit_reports_a_problem_and_writes_nothing(qapp, db, lib, tmp_path):
@@ -175,10 +170,9 @@ def test_legacy_config_root_becomes_root_1_in_the_window(qapp, lib):
 
 
 def test_fields_nothing_uses_yet_are_hidden(qapp, db, lib):
-    dlg = RootsDialog(db)
+    ed = dlg = RootsEditor(db)
     try:
         dlg.show()
-        ed = dlg.editor
         assert ed.name_edit.isVisibleTo(dlg) and ed.path_edit.isVisibleTo(dlg)
         for w in (ed.origin_combo, ed.staging_edit):                          # origin evidence / staging: later phases
             assert not w.isVisibleTo(dlg)
@@ -187,6 +181,7 @@ def test_fields_nothing_uses_yet_are_hidden(qapp, db, lib):
             "Off", "Ask before renaming", "Rename automatically"]
         assert "Rename automatically - the scheduled rescan renames them" in ed.enforce_combo.toolTip()
     finally:
+        dlg.stop()
         dlg.close()
         dlg.deleteLater()
 

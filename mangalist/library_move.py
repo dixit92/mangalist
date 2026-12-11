@@ -53,7 +53,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from .store.journal import ACROSS_FILESYSTEMS, AcrossFilesystems, Journal, PlanStateError, StepRefused
+from .store.journal import ACROSS_FILESYSTEMS, Journal, PlanStateError, StepRefused
 
 #: The journal's error for a rename the system refused for another reason than ``EXDEV`` (``Journal._apply_step``).
 _RENAME_FAILED = "rename failed: "
@@ -407,8 +407,6 @@ def move_series(db, check: MoveCheck, *, journal: Optional[Journal] = None, scan
                 try:
                     plan = journal.plan_across_roots(MOVE_REASON, [(it.folder, it.target) for it in check.items],
                                                      plan_roots, note=f"{_series(len(check.items))} to {target.name}")
-                except AcrossFilesystems:   # no longer raised when planning (the rename is tried); kept for safety
-                    return MoveResult(status="failed", message=EXDEV_TEXT, target_name=target.name)
                 except StepRefused as exc:
                     return _refusal(f"{exc}")
                 plan = journal.apply(plan.id, lock=locks)

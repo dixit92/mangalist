@@ -9,7 +9,6 @@ Only the endpoints we need are implemented:
 from __future__ import annotations
 
 import logging
-import time
 from typing import Any, Dict, List, Optional
 
 import requests
@@ -81,16 +80,6 @@ def get_author(author_id: int) -> Dict[str, Any]:
     resp = _SESSION.get(f"{_BASE}/authors/{int(author_id)}", timeout=15)
     resp.raise_for_status()
     return resp.json()
-
-
-def is_licensed(series_id: int) -> Optional[bool]:
-    """Return True/False for the licensed flag, or None on error."""
-    try:
-        time.sleep(REQUEST_DELAY)
-        data = get_series(series_id)
-        return data.get("licensed")
-    except Exception:  # noqa: BLE001
-        return None
 
 
 def get_latest_releases(series_id: int, page_size: int = 5) -> List[Dict[str, Any]]:
