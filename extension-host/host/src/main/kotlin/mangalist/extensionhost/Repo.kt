@@ -71,9 +71,6 @@ class Repo(
     private val json = Json { ignoreUnknownKeys = true }
     private val cache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, RepoIndex>>()
 
-    /** The repository's extensions ([indexUrl]: the index file's URL). */
-    fun index(indexUrl: String = DEFAULT_REPO): List<RepoExtension> = fetch(indexUrl, fresh = true).extensions
-
     /** The repository's index with its signing key ([fresh]: not from the cache). */
     fun fetch(
         indexUrl: String = DEFAULT_REPO,

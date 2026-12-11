@@ -115,14 +115,12 @@ def clear(db, series_id: int) -> None:
 
 
 def warning_text(failure: Failure) -> str:
-    """The line the Download tab shows (chapters panel); the row's chip is :data:`CHIP_TEXT`."""
+    """The line the Download tab shows (chapters panel); the row's chip is the tab's own ``CHECK_FAILING_CHIP``."""
     source = failure.source or "its source"
     return (f"The scheduled chapter check could not read {source} for this series in {failure.count} checks in a row "
             f"({failure.reason or 'no reason given'}). Chapters will not be found automatically until it can. "
             "Change source… picks another.")
 
-
-CHIP_TEXT = "Source not readable"          # the Download tab's chip (gui/download_tab.py: CHECK_FAILING_CHIP)
 
 class FailuresBackendMixin:
     """The Download tab's reads of the failure notes (mixed into the downloads backend, :class:`~mangalist.downloads.
@@ -138,4 +136,4 @@ class FailuresBackendMixin:
         clear(self.db, series_id)
 
 
-__all__ = ["FailuresBackendMixin", "CHIP_TEXT", "Failure", "WARN_AFTER", "clear", "get", "record_failure", "warning_text", "warnings"]
+__all__ = ["FailuresBackendMixin", "Failure", "WARN_AFTER", "clear", "get", "record_failure", "warning_text", "warnings"]

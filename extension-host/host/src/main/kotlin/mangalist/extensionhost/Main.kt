@@ -52,7 +52,7 @@ data class Options(
     val downloadsDir: Path = dataDir.resolve("downloads"),
     /**
      * The extension repositories' indexes (`index.json`; `--repo`, more than once for several): the first start's list,
-     * kept in `<data>/repos.json`; a later start adds one not listed yet (removing is `DELETE /repos`). Empty: keiyoushi's.
+     * kept in `<data>/repos.json`; a later start adds one not listed yet (removing is `POST /repos/remove`). Empty: keiyoushi's.
      */
     val repos: List<String> = emptyList(),
     /** A browser engine (Chromium through JCEF, downloaded at first use) for extensions that open a WebView. */

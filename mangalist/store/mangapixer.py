@@ -432,11 +432,6 @@ class MangaPixerCache:
                  1 if m.manual else 0, 1 if m.any_kind else 0, m.matched, m.unmatched, m.updated_at))
         return m
 
-    def clear_mapping(self, root_id: int) -> None:
-        """Forget the root's mapping (the next automatic mapping decides again)."""
-        with self.connect() as con:
-            con.execute("DELETE FROM mangapixer_mappings WHERE root_id = ?", (root_id,))
-
     def libraries_to_sync(self) -> List[LibraryRow]:
         """Present libraries of a default kind, plus those a mapping uses with the kind override."""
         overrides = {m.library_id for m in self.mappings().values() if m.library_id and m.any_kind}

@@ -49,7 +49,7 @@ data class RepoUrlRequest(
  * The host's extension repositories (Suwayomi's `extensionRepos` / Mihon's repository list), kept in
  * `<data>/repos.json` ([file]; null: in memory only, for tests). The first start seeds the list with [initial] (the
  * `--repo` options, else keiyoushi's `index.json`); a later start adds an `--repo` that is not in the list yet, and
- * never removes one: removing is `DELETE /repos`.
+ * never removes one: removing is `POST /repos/remove`.
  *
  * Each repository's own signing key is kept with it ([RepoRecord.signingKey]): an extension is installed or updated
  * only when signed with the key of the repository it comes from.

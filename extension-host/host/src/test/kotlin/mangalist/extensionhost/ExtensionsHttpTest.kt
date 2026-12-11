@@ -185,7 +185,7 @@ class ExtensionsHttpTest {
         assertEquals(400, call("POST", "/extensions/install", "{not json").first)
         assertEquals(400, call("POST", "/extensions/install", """{"apkUrl": "$repoBase/plain.jar"}""").first)
         assertEquals(400, call("POST", "/extensions/uninstall", """{"name": "no pkg"}""").first)
-        assertEquals(400, call("POST", "/sources/${source.id}/manga", """["a list"]""").first)
+        assertEquals(400, call("POST", "/sources/${source.id}/chapters", """["a list"]""").first)
         files["/plain.jar"] = extensionJar("plain.jar", "1.4.1", JarSource::class.java.name, feature = "something.else")
         files["/index.json"] =
             """{"name": "Test repo", "signingKey": "${TestKey.A.fingerprint}", "extensionList": {"extensions": [${entry(jarPkg, "plain.jar", 1, "1.4.1")}]}}"""

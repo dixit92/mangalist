@@ -112,10 +112,10 @@ class RepositoriesHttpTest {
         assertEquals(listOf(a, b), call("GET", "/repos").second.jsonArray.map { it.str("url") })
 
         installFromA()
-        val (s2, removed) = call("DELETE", "/repos", """{"url": "$a"}""")
+        val (s2, removed) = call("POST", "/repos/remove", """{"url": "$a"}""")
         assertEquals(200, s2, removed.toString())
         assertEquals(listOf(b), call("GET", "/repos").second.jsonArray.map { it.str("url") })
-        assertEquals(404, call("DELETE", "/repos?url=" + URLEncoder.encode(a, Charsets.UTF_8)).first)
+        assertEquals(404, call("POST", "/repos/remove?url=" + URLEncoder.encode(a, Charsets.UTF_8)).first)
         // still installed, but no updates from a repository no longer listed (B's newer version is not offered)
         val ext = call("GET", "/extensions").second.jsonArray.single()
         assertEquals(a, ext.str("repo"))

@@ -15,9 +15,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.encodeToJsonElement
-import kotlinx.serialization.json.jsonPrimitive
 import suwayomi.tachidesk.server.serverConfig
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -150,13 +148,12 @@ class HttpError(
  * The host's local API (JDK HttpServer; binds 127.0.0.1 by default - it has no login):
  *
  * - `GET  /health`
- * - `GET  /repos`, `POST /repos {url}`, `DELETE /repos {url}` - the repository list ([RepoList])
+ * - `GET  /repos`, `POST /repos {url}`, `POST /repos/remove {url}` - the repository list ([RepoList])
  * - `GET  /repo[?url=<index url>]` - every listed repository's extensions (or one repository's), each with its `repo`
  * - `GET  /extensions`, `POST /extensions/install {pkg[, repo][, format: jar|apk][, waitSeconds]}`,
  *   `POST /extensions/update {pkg[, waitSeconds]}`, `POST /extensions/uninstall {pkg[, waitSeconds]}`
  * - `GET  /sources`
- * - `GET  /sources/{id}/popular?page=1`, `GET /sources/{id}/latest?page=1`, `GET /sources/{id}/search?q=..&page=1`
- * - `POST /sources/{id}/manga {url}` (details), `POST /sources/{id}/chapters {url}`
+ * - `GET  /sources/{id}/search?q=..&page=1`, `POST /sources/{id}/chapters {url}`
  * - `POST /sources/{id}/pages {url}[?resolve=true]` (resolve: ask the source for every page's image URL)
  * - `POST /sources/{id}/image {index, url, imageUrl}` - the image's bytes, with the source's headers
  */
@@ -223,16 +220,9 @@ class ApiServer(
                     WebViewSetup.start()
                     reply(ex, json.encodeToJsonElement(mapOf("state" to WebViewSetup.state())))
                 }
-                method == "POST" && path == "/webview/debug-eval" -> {
-                    val req = request<JsonObject>(ex)
-                    val url = req["url"]?.jsonPrimitive?.content ?: throw HttpError(400, "give url")
-                    val script = req["script"]?.jsonPrimitive?.content ?: throw HttpError(400, "give script")
-                    val wait = req["waitMs"]?.jsonPrimitive?.content?.toLongOrNull() ?: 5000
-                    reply(ex, json.encodeToJsonElement(mapOf("result" to WebViewSetup.debugEval(url, script, wait))))
-                }
                 method == "GET" && path == "/repos" -> reply(ex, json.encodeToJsonElement(repos.dtos()))
                 method == "POST" && path == "/repos" -> reply(ex, json.encodeToJsonElement(repos.add(repoUrl(ex, query))))
-                (method == "DELETE" && path == "/repos") || (method == "POST" && path == "/repos/remove") ->
+                method == "POST" && path == "/repos/remove" ->
                     reply(ex, json.encodeToJsonElement(repos.remove(repoUrl(ex, query))))
                 method == "GET" && path == "/repo" -> {
                     val url = query["url"]
@@ -347,17 +337,10 @@ class ApiServer(
     ) = runBlocking {
         val page = query["page"]?.toIntOrNull() ?: 1
         when {
-            method == "GET" && action == "popular" -> reply(ex, json.encodeToJsonElement(mangasPage(catalogue(source).getPopularManga(page), source)))
-            method == "GET" && action == "latest" -> reply(ex, json.encodeToJsonElement(mangasPage(catalogue(source).getLatestUpdates(page), source)))
             method == "GET" && action == "search" -> {
                 val q = query["q"] ?: throw HttpError(400, "give q")
                 val found = catalogue(source).getSearchManga(page, q, source.getFilterList())
                 reply(ex, json.encodeToJsonElement(mangasPage(found, source)))
-            }
-            method == "POST" && action == "manga" -> {
-                val req = request<UrlRequest>(ex)
-                val update = source.getMangaUpdate(manga(req), emptyList(), fetchDetails = true, fetchChapters = false)
-                reply(ex, json.encodeToJsonElement(mangaDto(update.manga.also { if (it.url.isEmpty()) it.url = req.url }, source)))
             }
             method == "POST" && action == "chapters" -> {
                 val req = request<UrlRequest>(ex)
@@ -541,7 +524,7 @@ class ApiServer(
             throw HttpError(403, "this API answers only as 127.0.0.1, localhost or [::1], not as $host")
         }
         val hasBody = (headers.getFirst("Content-Length")?.toLongOrNull() ?: 0) > 0 || headers.containsKey("Transfer-Encoding")
-        if ((method == "POST" || method == "DELETE") && hasBody &&
+        if (method == "POST" && hasBody &&
             headers.getFirst("Content-Type")?.trim()?.startsWith("application/json", ignoreCase = true) != true
         ) {
             throw HttpError(415, "send the body as Content-Type: application/json")
