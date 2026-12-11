@@ -3,9 +3,9 @@ what the exclusion patterns hide - and each library's default automatic-download
 Automatic Downloads [Off/Notify/Auto] per library? Since I would need to remember to do it for any new series in this
 library in list view."): a series without its own mode follows its library's, else the one in Settings > Automation.
 
-:class:`RootsEditor` is the content as a widget (the Settings dialog's Library section embeds it); :class:`RootsDialog`
-wraps it with OK / Cancel. Edits are made on copies and written to the database only by :meth:`RootsEditor.commit`
-(all validated first), so Cancel leaves everything as it was. Nothing on disk is changed by either.
+:class:`RootsEditor` is the content as a widget (the Settings dialog's Library section embeds it). Edits are made on
+copies and written to the database only by :meth:`RootsEditor.commit` (all validated first), so Cancel leaves everything
+as it was. Nothing on disk is changed.
 """
 
 from __future__ import annotations
@@ -19,8 +19,6 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QComboBox,
-    QDialog,
-    QDialogButtonBox,
     QFileDialog,
     QFormLayout,
     QGroupBox,
@@ -575,30 +573,3 @@ class RootsEditor(QWidget):
             if replace(before, auto_mode=None) != replace(r, auto_mode=None):
                 others = True
         return modes, others
-
-
-class RootsDialog(QDialog):
-    def __init__(self, db, parent: Optional[QWidget] = None, browse: Optional[BrowseFn] = None,
-                 button_style: str = ""):
-        super().__init__(parent)
-        self.setWindowTitle("Roots")
-        self.resize(980, 600)
-        self.editor = RootsEditor(db, self, browse=browse, button_style=button_style)
-        outer = QVBoxLayout(self)
-        outer.addWidget(self.editor, 1)
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        outer.addWidget(buttons)
-
-    @property
-    def changed(self) -> bool:
-        return self.editor.changed
-
-    def accept(self) -> None:
-        if self.editor.commit():
-            super().accept()
-
-    def done(self, result: int) -> None:
-        self.editor.stop()
-        super().done(result)

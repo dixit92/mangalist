@@ -10,7 +10,7 @@ pytest.importorskip("PySide6")
 
 from PySide6.QtWidgets import QApplication, QLineEdit  # noqa: E402
 
-from mangalist.gui.mangapixer_dialog import TOKEN_STORED_HINT, MangaPixerDialog, MangaPixerPanel  # noqa: E402
+from mangalist.gui.mangapixer_dialog import TOKEN_STORED_HINT, MangaPixerPanel  # noqa: E402
 from mangalist.services.mangapixer.client import MangaPixerClient  # noqa: E402
 
 from .conftest import TOKEN, add_root_with_series, folder  # noqa: E402
@@ -156,10 +156,3 @@ def test_the_panel_says_what_changed_and_warns_when_the_token_cannot_request_sca
     assert panel.scan_label.isVisibleTo(panel) and "cannot request library scans" in panel.scan_label.text()
     panel.forget_token()
     assert len(changed) == 2
-
-
-def test_the_dialog_wraps_the_panel(qapp, cache, sleeps):
-    dlg = MangaPixerDialog(cache, client_factory=_factory(sleeps))
-    assert dlg.panel.url_edit.text() == "" and dlg.windowTitle() == "MangaPixer source"
-    dlg.reject()
-    dlg.deleteLater()

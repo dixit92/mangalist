@@ -1,6 +1,5 @@
 """The releases panel: the nyaa releases for the missing volumes of ONE series, best first, the folder they will be filed
-into, and Send to qBittorrent. It is the find-volumes dialog's content as a widget: the Download tab shows it on the
-right (fed by its search queue), :class:`~mangalist.gui.nyaa_dialog.NyaaDialog` shows it alone and runs the search itself.
+into, and Send to qBittorrent. The Download tab shows it on the right (fed by its search queue).
 
 Everything slow (the placement lookup, the nyaa search, the send) runs off the UI thread through :mod:`.background`.
 The backend's rank order is kept (sorting is off); a release's ranking reasons are the small line under its name.

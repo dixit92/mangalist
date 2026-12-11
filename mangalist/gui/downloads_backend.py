@@ -1,7 +1,7 @@
 """What the volumes GUI needs from the rest of MangaList, as one small interface.
 
-The Download tab, the Settings dialog, the dialogs that still wrap their panels (:mod:`.nyaa_dialog`,
-:mod:`.qbittorrent_dialog`, :mod:`.downloads_dialog`) and the main window talk only to a :class:`DownloadsBackend`;
+The Download tab, the Settings dialog (its :mod:`.qbittorrent_dialog` panel) and the main window talk only to a
+:class:`DownloadsBackend`;
 they never import the nyaa / qBittorrent services or the store. The shapes that cross it are
 :mod:`mangalist.downloads.contracts` (``NyaaCandidate``, ``Placement``, ``DownloadRecord``) plus :class:`QbtSettings`
 below.

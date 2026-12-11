@@ -13,7 +13,7 @@ from PySide6.QtWidgets import QLineEdit  # noqa: E402
 
 from mangalist.gui.downloads_backend import BackendError, QbtSettings  # noqa: E402
 from mangalist.gui.qbittorrent_dialog import (  # noqa: E402
-    PASSWORD_EMPTY_HINT, PASSWORD_STORED_HINT, QbittorrentDialog, QbittorrentPanel, normalize_url,
+    PASSWORD_EMPTY_HINT, PASSWORD_STORED_HINT, QbittorrentPanel, normalize_url,
 )
 
 from .conftest import FakeBackend, qapp, wait_until  # noqa: E402,F401
@@ -125,24 +125,16 @@ def test_unexpected_test_error_shows_only_the_type(qapp):
     assert "unexpected error (ValueError)" in dlg.status_label.text() and "topsecret" not in dlg.status_label.text()
 
 
-def test_save_error_keeps_the_dialog_open(qapp):
+def test_a_save_error_is_shown_and_nothing_is_saved(qapp):
     backend = FakeBackend()
 
     def refuse(settings, password):
         raise BackendError("the secrets table is locked")
 
     backend.save_settings = refuse
-    dlg = QbittorrentDialog(backend)
-    dlg.accept()
-    assert "Could not save: the secrets table is locked" in dlg.panel.status_label.text() and not dlg.saved
-    assert dlg.result() == 0
-
-
-def test_accept_saves_and_closes(qapp):
-    backend = FakeBackend()
-    dlg = QbittorrentDialog(backend)
-    dlg.accept()
-    assert dlg.saved and dlg.result() == 1 and len(backend.saved) == 1
+    panel = QbittorrentPanel(backend)
+    assert not panel.save()
+    assert "Could not save: the secrets table is locked" in panel.status_label.text() and not panel.saved
 
 
 def test_the_panel_says_when_it_saved_and_when_the_test_worked(qapp):
