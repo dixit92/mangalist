@@ -183,13 +183,6 @@ def wanted(data_dir: Path, *, env: Optional[Mapping[str, str]] = None, open_sett
     return Wanted(True, cmd, downloads=str(downloads), why=why)
 
 
-def _safe(fn: Callable[[], bool]) -> bool:
-    try:
-        return bool(fn())
-    except Exception:  # noqa: BLE001 - an unreadable value never starts the host
-        return False
-
-
 def host_records(store) -> int:
     """How many chapter downloads of the host are still to be finished (sent, downloaded, or filed with the host's
     copy not yet deleted) - 0 when it cannot be read (a database before schema 10)."""

@@ -25,7 +25,6 @@ from mangalist.states import (
     compute_state,
     fallback_inventory_from_entry,
     mangapixer_agrees,
-    state_for_entry,
 )
 
 from .helpers import TODAY, item, own, vol
@@ -321,9 +320,9 @@ def test_flags():
     assert s.state == State.UP_TO_DATE
     assert s.upcoming and s.upcoming_date == "2027-02-09"
     assert s.flags == ("Upcoming", "Needs attention") and s.needs_attention == (ATTENTION_KIND,)
-    assert not s.requested and not s.rename_pending
-    s = state(inv(held_volumes=["1"]), k, requested=True, rename_pending=True)
-    assert s.flags == ("Upcoming", "Requested", "Rename pending")
+    assert not s.rename_pending
+    s = state(inv(held_volumes=["1"]), k, rename_pending=True)
+    assert s.flags == ("Upcoming", "Rename pending")
     assert "Upcoming: English vol. 4 2027-02-09" in s.tooltip()
 
 
@@ -424,16 +423,6 @@ def test_fallback_inventory_from_entry_file_names():
     assert got.chapters_covered_by_volumes == [("001", "008")]
     assert got.held_chapters == ["17", ("18", "20"), "21.5"]
     assert got.unknown_kind_files == ["Example Saga 22.cbz"]
-
-
-def test_state_for_entry_uses_the_fallback_and_the_own_matcher():
-    e = MangaEntry(folder=Path("/library/Example Saga"), title="Example Saga", english_title=None)
-    e.mu_id, e.mu_title, e.licensed, e.scan_latest_chapter, e.mu_band = 1, "Example Saga", False, 5.0, "auto"
-    e.files = [_hit(f"Example Saga Ch.{n}.cbz", has_chapter=True) for n in (1, 2, 4)]
-    s = state_for_entry(e, today=TODAY)
-    assert s.state == State.MISSING_CHAPTERS and s.missing_chapters == (("3", None), ("5", None))
-    e.files = []
-    assert state_for_entry(e, today=TODAY).state == State.WANTED_SCANLATION
 
 
 def test_gap_labels_and_sizes():

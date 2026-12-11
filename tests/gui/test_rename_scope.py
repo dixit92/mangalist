@@ -13,7 +13,6 @@ from mangalist.downloads.chapter_arrivals import PLAN_REASON as CHAPTER_ARRIVAL_
 from mangalist.renamer import PLAN_REASON as RENAME_REASON  # noqa: E402
 from mangalist.store import Journal  # noqa: E402
 
-from .conftest import qapp  # noqa: E402,F401
 from .test_library_picker import _series, lib  # noqa: E402,F401
 
 

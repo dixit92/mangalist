@@ -92,11 +92,6 @@ QPushButton[segment="last"]:checked {{ border-left: 1px solid {p.accent}; }}
 """
 
 
-def __getattr__(name: str):
-    if name == "VIEWER_STYLE":                  # the old constant: the viewer's rules in the current palette
-        return viewer_style()
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
 Row = Tuple[str, int, bool]         # the text of one line, its record's level, a marker
 
 

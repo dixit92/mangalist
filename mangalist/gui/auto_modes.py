@@ -19,12 +19,10 @@ import logging
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from PySide6.QtCore import QObject, Signal
-from PySide6.QtGui import QAction
-from PySide6.QtWidgets import QMenu
 
-from .automation_rules import MODE_AUTO, MODE_HELP, MODE_LABELS, default_of, defaults_of, has_automation, mode_text
+from .automation_rules import MODE_HELP, MODE_LABELS, default_of, defaults_of, has_automation, mode_text
 from .background import describe_error, start_call
-from .series_actions import MENU_TITLE, NOT_SCANNED, add_mode_menu, apply_mode
+from .series_actions import MENU_TITLE, NOT_SCANNED, apply_mode
 
 _log = logging.getLogger(__name__)
 
@@ -107,10 +105,6 @@ class AutoModes(QObject):
             folders, self._pending = self._pending, None
             self.refresh(folders, force=True)
 
-    def auto_folders(self) -> set:
-        """The folders whose mode in force is Auto."""
-        return {folder for folder, mode in self._modes.items() if mode == MODE_AUTO}
-
     def default_of(self, folder: str) -> Optional[str]:
         """The default the folder's series follows (its library's, else the setting), as of the last read."""
         return self._defaults.get(str(folder), self._default)
@@ -172,11 +166,6 @@ class AutoModes(QObject):
         return own, default, library
 
     # --- the row menu --------------------------------------------------------------------------------
-
-    def add_menu(self, menu: QMenu, folders: Sequence[str]) -> Dict[QAction, Optional[str]]:
-        """Add the "Automatic downloads" submenu for *folders* to *menu* (:func:`.series_actions.add_mode_menu`).
-        Returns action -> mode (None: the default)."""
-        return add_mode_menu(menu, self._backend, self.series_ids(folders))
 
     def apply(self, folders: Sequence[str], mode: Optional[str]) -> str:
         """Set the own mode of *folders*' series (None: back to their default); the status line to show."""

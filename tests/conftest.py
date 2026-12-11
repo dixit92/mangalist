@@ -20,6 +20,55 @@ def _isolated_data_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("MANGALIST_SUBPROCESS", "0")
 
 
+@pytest.fixture(scope="session")
+def _migrated_db_template(tmp_path_factory):
+    """One database file migrated to this build's schema, made once per test process (xdist worker): every ``db``
+    copies it instead of running all the migrations again (audit 2026-11-10: the fixture was pasted in 26 files and
+    every store test paid for the full migration chain)."""
+    import sqlite3
+
+    from mangalist import store
+
+    path = tmp_path_factory.mktemp("db-template") / "template.db"
+    template = store.Store(path, import_legacy=False)
+    template.ensure_initialized()
+    con = sqlite3.connect(path)
+    try:
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")      # every page in the main file: a plain copy is complete
+    finally:
+        con.close()
+    return path
+
+
+def copy_migrated_db(template, path) -> None:
+    """Put a copy of the migrated *template* at *path*: a Store opened there runs no migration."""
+    import shutil
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(template, path)
+
+
+@pytest.fixture
+def db(_isolated_data_dir, _migrated_db_template):
+    """The shared store of this test's own data folder, already at this build's schema (a copy of the template)."""
+    from mangalist import store
+
+    store.reset_stores()
+    copy_migrated_db(_migrated_db_template, paths.db_file())
+    st = store.get_store()
+    assert st.path == paths.db_file()
+    return st
+
+
+@pytest.fixture(scope="session")
+def qapp():
+    """The one QApplication of the process (skips the test where PySide6 is not installed: the no-Qt job)."""
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    return QApplication.instance() or QApplication([])
+
+
 class _NoMangaDex:
     """MangaDex never answers in a test: the chapter check's own bulk request learns nothing (a test that needs answers
     passes its own client)."""

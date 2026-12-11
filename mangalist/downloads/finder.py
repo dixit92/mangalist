@@ -149,24 +149,6 @@ def best_next(pool: Sequence[NyaaCandidate], remaining: Set[Decimal]) -> Optiona
     return (best[1], best[2]) if best is not None else None
 
 
-def cover(candidates: Sequence[NyaaCandidate], missing: Sequence[str],
-          skip_hashes: Iterable[str] = ()) -> List[Tuple[NyaaCandidate, Tuple[str, ...]]]:
-    """The greedy cover of *missing* by *candidates* (best first, as ranked): ``[(release, the volumes it is picked
-    for)]``, each volume picked once. Releases whose numbers cannot be compared are not part of it."""
-    skip = {h.lower() for h in skip_hashes}
-    pool = [c for c in candidates if certain(c) and c.info_hash.lower() not in skip]
-    remaining = {k for k in (_key(v) for v in missing) if k is not None}
-    out = []
-    while remaining:
-        nxt = best_next(pool, remaining)
-        if nxt is None:
-            break
-        pool.remove(nxt[0])
-        out.append(nxt)
-        remaining -= {_key(v) for v in nxt[1]}
-    return out
-
-
 def best_uncertain(candidates: Sequence[NyaaCandidate], skip_hashes: Iterable[str] = ()) -> Optional[NyaaCandidate]:
     """The best release whose title states no volumes - or only numbers without a volume mark (it may hold the missing
     ones)."""
@@ -219,13 +201,6 @@ def _inspect_uncertain(ctx, candidates: Sequence[NyaaCandidate], skip: Set[str],
             continue
         return unsure, selection, rejected
     return None, None, rejected
-
-
-def _uncertain_volume_release(ctx, candidates: Sequence[NyaaCandidate], skip: Set[str],
-                              fills: Sequence[str]) -> Optional[NyaaCandidate]:
-    """Backwards-compatible wrapper around :func:`_inspect_uncertain` returning only the chosen candidate."""
-    unsure, _sel, _rej = _inspect_uncertain(ctx, candidates, skip, fills)
-    return unsure
 
 
 def retire_filled(db, wanted: "Wanted" = None) -> int:
@@ -1287,5 +1262,5 @@ def _close(client) -> None:
 
 
 __all__ = ["FindBusy", "IN_FLIGHT", "REASON_NO_QBITTORRENT", "REASON_PARTIAL_OFF", "STALE_RUN_HOURS", "best_next",
-           "best_uncertain", "candidate_from", "candidate_payload", "certain", "cover", "load_wanted", "run_find",
+           "best_uncertain", "candidate_from", "candidate_payload", "certain", "load_wanted", "run_find",
            "send_finding"]

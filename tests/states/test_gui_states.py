@@ -10,7 +10,6 @@ import pytest
 pytest.importorskip("PySide6")
 
 from PySide6.QtCore import Qt  # noqa: E402
-from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from mangalist.gui.table_model import (  # noqa: E402
     COL_BEHIND,
@@ -37,11 +36,6 @@ from ..gui.conftest import settle_states  # noqa: E402
 from .helpers import TODAY, item  # noqa: E402
 
 ROOT = Path("/library/Manga")
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
 
 
 def _entry(name, files=(), **mu) -> MangaEntry:

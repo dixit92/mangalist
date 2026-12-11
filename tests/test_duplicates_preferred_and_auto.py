@@ -23,6 +23,7 @@ from mangalist.store import Store, page_hashes
 from mangalist.store.downloads import SuwayomiSettings
 from mangalist.store.settings import DUPLICATE_MODE_AUTO, DUPLICATE_MODE_CONFIRM, DUPLICATE_MODE_OFF
 
+from tests.conftest import copy_migrated_db
 from tests.duplicates.conftest import Library
 
 S = "Example Series"
@@ -30,7 +31,8 @@ T0 = 1_700_000_000_000_000_000
 
 
 @pytest.fixture
-def db(tmp_path):
+def db(tmp_path, _migrated_db_template):
+    copy_migrated_db(_migrated_db_template, tmp_path / "app.db")
     return Store(tmp_path / "app.db", import_legacy=False)
 
 

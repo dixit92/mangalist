@@ -10,7 +10,7 @@ import pytest
 
 from mangalist.downloads import finder
 from mangalist.downloads.contracts import DownloadStatus
-from mangalist.downloads.finder import FindBusy, best_uncertain, cover, run_find
+from mangalist.downloads.finder import FindBusy, _key, best_next, best_uncertain, certain, run_find
 from mangalist.downloads.finding import (
     REASON_BULK,
     REASON_NOTIFY,
@@ -54,27 +54,30 @@ def findings(db, status="waiting"):
 
 # --- the greedy cover ---------------------------------------------------------------------------------------------
 
-def test_cover_takes_the_best_then_the_best_for_what_is_still_missing():
+def _keys(*volumes):
+    return {_key(v) for v in volumes}
+
+
+def test_the_cover_takes_the_best_then_the_best_for_what_is_still_missing():
     big = release(1, "2", "6", ("2", "3", "4", "5", "6"))
     rest = release(2, "6", "8", ("6", "7"), seeders=99)
     seven = release(3, "7", "7", ("7",), seeders=200)
-    picks = cover([big, rest, seven], ["2", "3", "4", "5", "6", "7"])
-    assert [(c.info_hash, fills) for c, fills in picks] == [(big.info_hash, ("2", "3", "4", "5", "6")),
-                                                            (seven.info_hash, ("7",))]
+    assert best_next([big, rest, seven], _keys("2", "3", "4", "5", "6", "7")) == (big, ("2", "3", "4", "5", "6"))
+    assert best_next([rest, seven], _keys("7")) == (seven, ("7",))
+    assert best_next([rest, seven], _keys("9")) is None
 
 
-def test_cover_ties_keep_the_d4_order_and_skip_known_releases_and_light_novels():
+def test_cover_ties_keep_the_d4_order_and_light_novels_are_never_certain():
     scan = release(1, "2", "2", ("2",), digital=False, seeders=500)
     digital = release(2, "2", "2", ("2",), seeders=1)
     novel = release(3, "3", "3", ("3",), not_comic=True)
-    assert [c for c, _ in cover([scan, digital], ["2"])] == [digital]
-    assert [c for c, _ in cover([scan, digital], ["2"], skip_hashes=[digital.info_hash.upper()])] == [scan]
-    assert cover([novel], ["3"]) == []
+    assert best_next([scan, digital], _keys("2"))[0] is digital
+    assert certain(scan) and certain(digital) and not certain(novel)
 
 
 def test_numberless_releases_are_never_part_of_the_cover():
     numberless = release(1, None, None, (), is_pack=True)
-    assert cover([numberless], ["2"]) == [] and best_uncertain([numberless]) is numberless
+    assert not certain(numberless) and best_uncertain([numberless]) is numberless
 
 
 # --- Auto / Notify rules ---------------------------------------------------------------------------------------------

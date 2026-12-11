@@ -6,6 +6,7 @@ Synthetic trees and made-up names only."""
 from __future__ import annotations
 
 import errno
+import json
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,7 @@ from mangalist.store import LOCK_NAME
 from mangalist.store import journal as journal_mod
 from mangalist.store.findings import FindingStore
 from mangalist.store.series import link_key
+from mangalist.unbundled import UnbundledChapters
 
 from .conftest import make_archive, scan
 
@@ -278,6 +280,58 @@ def test_undo_puts_the_files_and_the_folded_series_back(db, library, library2, a
     assert series_merge.last_merge(db) is None
     rep = scan(db).identity
     assert rep.archives_new == 0 and rep.archives_missing == 0 and kept_id != gone_id
+
+
+def _merge_apart(db, library, library2):
+    series_merge.merge_folders(db, series_merge.check_merge(db, library / "Summoned Partner",
+                                                            library2 / "Summoned Partner (EN)"))
+
+
+def test_a_merged_away_series_hands_its_own_settings_to_the_kept_one_and_undo_takes_them_back(db, library, library2,
+                                                                                              apart):
+    """Its own mode, Unbundled setting, chapter source and chapter-check state go to the kept series, which had none of
+    its own (audit 2026-11-10, leftovers); undo puts them back on the restored row."""
+    r1, r2 = apart
+    kept_id = _dress(db, r2, "Summoned Partner (EN)", ledger=None)
+    gone_id = _dress(db, r1, "Summoned Partner", ledger=None, mode="auto")
+    UnbundledChapters(db).set([gone_id], True)
+    db.set_meta(f"extensions.series.{gone_id}", json.dumps({"manga_id": 8}))
+    db.set_meta(f"chapter_check.mangadex.{gone_id}", json.dumps({"latest": "x"}))
+    _merge_apart(db, library, library2)
+    assert db.get_series(r1.id, "Summoned Partner") is None
+    assert FindingStore(db).own_mode(kept_id) == "auto"
+    assert UnbundledChapters(db).series_ids() == {kept_id}
+    assert json.loads(db.get_meta(f"extensions.series.{kept_id}")) == {"manga_id": 8}
+    assert json.loads(db.get_meta(f"chapter_check.mangadex.{kept_id}")) == {"latest": "x"}
+    for prefix in ("series.unbundled.", "extensions.series.", "chapter_check.mangadex."):
+        assert db.get_meta(f"{prefix}{gone_id}") is None
+    with db.connect() as con:
+        moved = con.execute("SELECT moved FROM series_carries WHERE how = 'merge'").fetchone()["moved"]
+    assert "mode" in json.loads(moved) and "settings" in json.loads(moved)
+
+    res = series_merge.undo_merge(db, series_merge.last_merge(db).plan_id)
+    assert res.status == "undone"
+    assert FindingStore(db).own_mode(gone_id) == "auto" and FindingStore(db).own_mode(kept_id) is None
+    assert UnbundledChapters(db).series_ids() == {gone_id}
+    assert json.loads(db.get_meta(f"extensions.series.{gone_id}")) == {"manga_id": 8}
+    assert db.get_meta(f"extensions.series.{kept_id}") is None
+    assert json.loads(db.get_meta(f"chapter_check.mangadex.{gone_id}")) == {"latest": "x"}
+
+
+def test_a_merged_away_series_never_overrides_the_kept_series_own_settings(db, library, library2, apart):
+    r1, r2 = apart
+    kept_id = _dress(db, r2, "Summoned Partner (EN)", ledger=None, mode="off")
+    gone_id = _dress(db, r1, "Summoned Partner", ledger=None, mode="auto")
+    db.set_meta(f"extensions.series.{kept_id}", json.dumps({"manga_id": 9}))
+    db.set_meta(f"extensions.series.{gone_id}", json.dumps({"manga_id": 8}))
+    _merge_apart(db, library, library2)
+    assert FindingStore(db).own_mode(kept_id) == "off"
+    assert json.loads(db.get_meta(f"extensions.series.{kept_id}")) == {"manga_id": 9}
+    assert db.get_meta(f"extensions.series.{gone_id}") is None              # dropped, not left under the gone id
+    series_merge.undo_merge(db, series_merge.last_merge(db).plan_id)
+    assert FindingStore(db).own_mode(gone_id) == "auto" and FindingStore(db).own_mode(kept_id) == "off"
+    assert json.loads(db.get_meta(f"extensions.series.{gone_id}")) == {"manga_id": 8}
+    assert json.loads(db.get_meta(f"extensions.series.{kept_id}")) == {"manga_id": 9}
 
 
 def test_a_nested_copy_merges_into_its_parent_within_one_library(db, library, two):

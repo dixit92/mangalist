@@ -21,7 +21,7 @@ from PySide6.QtWidgets import QWidget  # noqa: E402
 
 from mangalist import log_config  # noqa: E402
 from mangalist.gui import log_tail, log_viewer  # noqa: E402
-from mangalist.gui.download_style import BADGES  # noqa: E402
+from mangalist.gui.download_style import badges  # noqa: E402
 from mangalist.gui.log_viewer import LogViewer, _sync_run, open_log_viewer  # noqa: E402
 
 from .conftest import qapp, wait_until  # noqa: E402,F401
@@ -101,10 +101,10 @@ def test_warnings_and_errors_are_coloured_like_the_badges_and_markers_are_italic
     viewer = make()
     model = viewer.model
     colour = lambda row, role: model.data(model.index(row, 0), role)  # noqa: E731
-    assert colour(2, Qt.ItemDataRole.BackgroundRole).color().name() == BADGES["warn"][0]
-    assert colour(2, Qt.ItemDataRole.ForegroundRole).color().name() == BADGES["warn"][1]
+    assert colour(2, Qt.ItemDataRole.BackgroundRole).color().name() == badges()["warn"][0]
+    assert colour(2, Qt.ItemDataRole.ForegroundRole).color().name() == badges()["warn"][1]
     for row in (3, 4, 5):                                                # the error and its traceback
-        assert colour(row, Qt.ItemDataRole.BackgroundRole).color().name() == BADGES["bad"][0]
+        assert colour(row, Qt.ItemDataRole.BackgroundRole).color().name() == badges()["bad"][0]
     assert colour(1, Qt.ItemDataRole.BackgroundRole) is None and colour(1, Qt.ItemDataRole.ForegroundRole) is None
     assert colour(0, Qt.ItemDataRole.ForegroundRole).color().name() == "#6b6b67"     # debug is grey
     model.append([(log_tail.MARKER_ROTATED, 0, True)])

@@ -14,7 +14,6 @@ pytest.importorskip("PySide6")
 
 from PySide6.QtCore import Qt  # noqa: E402
 
-from mangalist import store  # noqa: E402
 from mangalist.downloads import extension_updates as eu  # noqa: E402
 from mangalist.downloads.adapter import Backend  # noqa: E402
 from mangalist.downloads.contracts import CHAPTER_BACKEND_EXTENSIONS  # noqa: E402
@@ -30,12 +29,6 @@ from ..services.extensions.fake_host import (  # noqa: E402
     KEI_URL, MANGADEX_EN, MANGADEX_PKG, SECOND_KEY, SECOND_URL, WEEB_PKG, FakeHost, RepoEntry,
 )
 from .conftest import qapp, wait_until  # noqa: E402,F401
-
-
-@pytest.fixture
-def db():
-    store.reset_stores()
-    return store.get_store()
 
 
 @pytest.fixture

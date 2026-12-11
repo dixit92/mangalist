@@ -14,8 +14,6 @@ from PySide6.QtWidgets import QPushButton, QWidget  # noqa: E402
 from mangalist.gui import theme  # noqa: E402
 from mangalist.gui.chips import ChipButton, FlowLayout, TabButton  # noqa: E402
 
-from .conftest import qapp  # noqa: E402,F401
-
 
 @pytest.fixture
 def themed(qapp):

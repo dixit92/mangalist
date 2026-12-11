@@ -10,16 +10,8 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from mangalist import log_config, paths, store  # noqa: E402
+from mangalist import log_config, paths  # noqa: E402
 from mangalist.gui.settings_sections import LoggingPage  # noqa: E402
-
-from .conftest import qapp  # noqa: E402,F401
-
-
-@pytest.fixture
-def db():
-    store.reset_stores()
-    return store.get_store()
 
 
 @pytest.fixture

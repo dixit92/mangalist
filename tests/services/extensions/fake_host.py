@@ -330,7 +330,7 @@ class FakeHost:
                     raise HttpError(400, f"{url} is not an extension repository: not JSON")
                 self.repositories[url] = self.addable[url]
             return 200, next(r for r in self._repos_json() if r["url"] == url)
-        if (method == "DELETE" and path == "/repos") or (method == "POST" and path == "/repos/remove"):
+        if method == "POST" and path == "/repos/remove":
             url = str(body.get("url") or (query.get("url") or [""])[0]).strip()
             if url not in self.repositories:
                 raise HttpError(404, f"{url} is not in the repository list")

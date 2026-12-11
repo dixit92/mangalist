@@ -2,7 +2,7 @@
 
 The rows live in the ``links_cache`` table of ``mangalist.db`` (:mod:`mangalist.store`) in the
 per-user data folder (``paths.data_dir()``). The ``mu_cache.db`` of older builds is imported into it
-once and left in place; ``_DDL`` / ``_MIGRATIONS`` below describe that old file. Every change is also
+once and left in place (:mod:`mangalist.store.migrate`). Every change is also
 copied onto the series row of the folder (MangaUpdates identity + confirmed), when the folder lies in a
 root.
 
@@ -25,8 +25,6 @@ Public API
 ----------
 load_entry(folder)  -> dict | None
 save_entry(folder, ...)
-update_licensed(folder, licensed)
-should_recheck_licensed(folder) -> bool
 load_all() -> dict[str, dict]
 """
 
@@ -43,50 +41,6 @@ from . import store
 _log = logging.getLogger(__name__)
 
 
-# ---------------------------------------------------------------------------
-# Schema
-# ---------------------------------------------------------------------------
-_DDL = """
-CREATE TABLE IF NOT EXISTS mu_cache (
-    folder             TEXT PRIMARY KEY,
-    mu_id              INTEGER,
-    mu_title           TEXT,
-    mu_url             TEXT,
-    licensed           INTEGER,          -- NULL / 0 / 1
-    mu_confirmed       INTEGER NOT NULL DEFAULT 0,
-    mu_associated      TEXT    NOT NULL DEFAULT '[]',   -- JSON array
-    mu_score           REAL    NOT NULL DEFAULT 0.0,
-    scan_latest_chapter REAL,
-    publisher_name     TEXT,
-    publisher_chapters REAL,
-    publisher_volumes  REAL,
-    publisher_status   TEXT,
-    scan_latest_volume REAL,
-    anilist_id         INTEGER,
-    anilist_chapters   REAL,
-    anilist_volumes    REAL,
-    completed_in_origin INTEGER,
-    behind_override    TEXT,            -- NULL | 'done'
-    mu_score_version   INTEGER NOT NULL DEFAULT 1,      -- 1 = legacy Jaccard, 2 = stage-2 matcher
-    mu_band            TEXT,             -- NULL | 'auto' | 'review'
-    mu_reasons         TEXT    NOT NULL DEFAULT '[]'    -- JSON array of matcher reason names
-);
-"""
-
-# Columns added in later versions — applied via ALTER TABLE for existing DBs.
-_MIGRATIONS = [
-    "ALTER TABLE mu_cache ADD COLUMN scan_latest_volume REAL",
-    "ALTER TABLE mu_cache ADD COLUMN anilist_id INTEGER",
-    "ALTER TABLE mu_cache ADD COLUMN anilist_chapters REAL",
-    "ALTER TABLE mu_cache ADD COLUMN anilist_volumes REAL",
-    "ALTER TABLE mu_cache ADD COLUMN completed_in_origin INTEGER",
-    "ALTER TABLE mu_cache ADD COLUMN behind_override TEXT",
-    # Stage-2 matcher: existing rows keep their old Jaccard score, marked as version 1.
-    "ALTER TABLE mu_cache ADD COLUMN mu_score_version INTEGER NOT NULL DEFAULT 1",
-    "ALTER TABLE mu_cache ADD COLUMN mu_band TEXT",
-    "ALTER TABLE mu_cache ADD COLUMN mu_reasons TEXT NOT NULL DEFAULT '[]'",
-]
-
 # Version of the mu_score semantics written by this build. Bump when scoring semantics change.
 #   1 = legacy word-set Jaccard (before the stage-2 matcher)
 #   2 = stage-2 raw title score, MangaPixer 1.26.0 port (never released)
@@ -94,14 +48,6 @@ _MIGRATIONS = [
 #   4 = MangaPixer 1.31.1 port (count by unit numbers and English totals, positive-only category hint,
 #       page-2 search, series-family veto / chip, author-tagged aliases; see CHANGELOG 2026.10.0)
 MU_SCORE_VERSION = 5
-
-
-def _connect() -> sqlite3.Connection:
-    """A connection to the library database (the caller closes it; the functions below use
-    ``_session``)."""
-    st = store.get_store()
-    st.ensure_initialized()
-    return st._raw_connect()
 
 
 def _session():
@@ -268,23 +214,6 @@ def delete_entry(folder: Path) -> None:
     with _session() as con:
         con.execute("DELETE FROM links_cache WHERE folder = ?", (str(folder),))
     _sync_series(folder)
-
-
-def update_licensed(folder: Path, licensed: bool) -> None:
-    """Update only the licensed flag for an already-matched entry."""
-    with _session() as con:
-        con.execute(
-            "UPDATE links_cache SET licensed = ? WHERE folder = ?",
-            (_bool_to_int(licensed), str(folder)),
-        )
-
-
-def should_recheck_licensed(folder: Path) -> bool:
-    """Return True if this entry needs a licensed status refresh."""
-    entry = load_entry(folder)
-    if entry is None:
-        return False
-    return entry.get("licensed") is not True
 
 
 def load_all() -> Dict[str, Any]:

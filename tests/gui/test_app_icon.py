@@ -12,7 +12,6 @@ from PySide6.QtGui import QColor  # noqa: E402
 
 from mangalist.gui.app_icon import ICON_SVG, build_app_icon, render_app_icon  # noqa: E402
 
-from .conftest import qapp  # noqa: E402,F401
 
 ICONS = Path(__file__).resolve().parents[2] / "packaging" / "icons"
 

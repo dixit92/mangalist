@@ -99,12 +99,6 @@ def status_colors() -> dict:
     return {status: getattr(palette.current(), token) for status, token in STATUS_TOKENS.items()}
 
 
-def __getattr__(name: str):
-    if name == "STATUS_COLORS":                 # the old constant: the colours in the current palette
-        return status_colors()
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
 # A preview: the table always shows what renaming WOULD do (applying re-runs the preview) - owner, 2026-10-10.
 STATUS_TEXT = {RENAME: "will be renamed", UNCHANGED: "already named by the scheme", LEFT_ALONE: "left alone",
                COLLISION: "keeps its name: name collision", EXCLUDED: "excluded from renaming"}
@@ -121,7 +115,6 @@ PILOT_SERIES = ("Start here: rename this one series, then open it in MangaPixer 
                 "there. If they are, rename its whole library.")
 PILOT_LIBRARY = ("Tip: rename one series first (right-click it in the List > Rename to the scheme…) and check its read "
                  "marks in MangaPixer before renaming a whole library.")
-NOT_AVAILABLE = "The naming scheme is not in this build yet, so nothing can be renamed."
 
 
 @dataclass(frozen=True)
@@ -789,8 +782,6 @@ class RenamerWindow(QDialog):
 
     def _look(self):
         r = self._renamer
-        if not r.available():
-            return None, None
         if self._scope.kind == SCOPE_SERIES:
             dry = r.dry_run(series_ids=list(self._scope.ids))
         elif self._scope.kind == SCOPE_ROOT:
@@ -806,16 +797,6 @@ class RenamerWindow(QDialog):
     def _looked(self, result) -> None:
         dry, last = result
         self._last = last
-        if dry is None:
-            self._dry = None
-            self.summary_label.setText(NOT_AVAILABLE)
-            self.patterns_label.setText("")
-            self.warning_label.setText("")
-            self.series_list.clear()
-            self.preview.clear()
-            self.notes.clear()
-            self._update_buttons()
-            return
         self._dry = dry
         self._fill(dry)
         self._look_up_english()

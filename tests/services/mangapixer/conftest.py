@@ -188,12 +188,6 @@ def fake():
 
 
 @pytest.fixture
-def db() -> store.Store:
-    store.reset_stores()
-    return store.get_store()
-
-
-@pytest.fixture
 def cache(db) -> MangaPixerCache:
     return MangaPixerCache(db)
 

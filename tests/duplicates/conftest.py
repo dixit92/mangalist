@@ -9,18 +9,9 @@ from typing import Dict, List, Optional
 
 import pytest
 
-from mangalist import paths, store
 from mangalist.inventory import units_from_parsed
 from mangalist.parsing import ParseContext, parse_name
 from mangalist.store import SeriesSeen
-
-
-@pytest.fixture
-def db() -> store.Store:
-    store.reset_stores()
-    st = store.get_store()
-    assert st.path == paths.db_file()
-    return st
 
 
 class Library:

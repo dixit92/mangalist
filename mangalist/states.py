@@ -4,7 +4,7 @@
 what is known about the series (:class:`~mangalist.knowledge.SeriesKnowledge`) and answers one
 :class:`State` (Product Design 5) with the gaps behind it (missing volume numbers, missing chapter
 ranges incl. holes, volumes that would upgrade chapters held as scanlations - exact decimals) and the
-flags Upcoming, Requested, Needs attention and Rename pending (files not named by the root's naming scheme, counted
+flags Upcoming, Needs attention and Rename pending (files not named by the root's naming scheme, counted
 by :meth:`mangalist.renamer.Renamer.pending_counts` and passed in).
 
 MangaPixer's Completion answer is a cross-check only: MangaList's own computation decides the state of
@@ -410,7 +410,6 @@ class SeriesState:
     upcoming: bool = False
     upcoming_date: Optional[str] = None          # the next announced English date
     upcoming_volume: Optional[str] = None
-    requested: bool = False                      # placeholder until the dispatch ledger is used
     needs_attention: Tuple[str, ...] = ()        # ATTENTION_* reasons
     rename_pending: bool = False                 # files not named by the root's scheme (mangalist.renamer)
     rename_count: int = 0                        # how many (0: not counted)
@@ -469,8 +468,6 @@ class SeriesState:
             out.append(UNBUNDLED_FLAG)
         if self.upcoming:
             out.append("Upcoming")
-        if self.requested:
-            out.append("Requested")
         if self.needs_attention:
             out.append("Needs attention")
         if self.rename_pending:
@@ -521,8 +518,6 @@ class SeriesState:
             lines.append(f"Upcoming: English {vol}{when}")
         for a in self.needs_attention:
             lines.append(f"Needs attention: {ATTENTION_LABELS.get(a, a)}")
-        if self.requested:
-            lines.append("Requested: dispatched, not arrived yet")
         if self.rename_pending:
             n = f"{self.rename_count} file{'s' if self.rename_count != 1 else ''}" if self.rename_count else "Files"
             lines.append(f"Rename pending: {n} not named by the scheme (right-click: Rename to the scheme)")
@@ -631,7 +626,6 @@ def compute_state(
     *,
     folder_empty: bool,
     needs_kind: bool = False,
-    requested: bool = False,
     rename_pending: bool = False,
     rename_count: int = 0,
     behind_override: Optional[str] = None,
@@ -643,8 +637,8 @@ def compute_state(
 
     *inventory* is an :class:`InventoryLike` (None = nothing held); *knowledge* None = nothing known.
     *folder_empty*: the folder holds no archive at all (A7: wanted). *needs_kind*: the owner has not
-    said yet whether the folder's bare numbers are volumes or chapters (C12). *requested* and
-    *rename_pending* are passed through as flags (*rename_count*: how many files the renamer would rename;
+    said yet whether the folder's bare numbers are volumes or chapters (C12). *rename_pending* is passed
+    through as a flag (*rename_count*: how many files the renamer would rename;
     a count alone also sets the flag).
     *behind_override* ``"done"``: the owner marked the series up to date - number gaps are kept for the
     tooltip but the state is Up to date (or Complete).
@@ -666,7 +660,7 @@ def compute_state(
     where nothing else tells (see the module docstring): the state is computed without it first, and again with it
     when there is no other target or the first answer is *Can't tell*.
     """
-    args = dict(folder_empty=folder_empty, needs_kind=needs_kind, requested=requested, rename_pending=rename_pending,
+    args = dict(folder_empty=folder_empty, needs_kind=needs_kind, rename_pending=rename_pending,
                 rename_count=rename_count, behind_override=behind_override, today=today or _dt.date.today(),
                 restarts=restarts, unbundled=unbundled)
     st = _evaluate(inventory, knowledge, **args)
@@ -714,7 +708,6 @@ def _evaluate(
     *,
     folder_empty: bool,
     needs_kind: bool,
-    requested: bool,
     rename_pending: bool,
     rename_count: int,
     behind_override: Optional[str],
@@ -752,7 +745,6 @@ def _evaluate(
         upcoming=upcoming_vol is not None,
         upcoming_date=upcoming_vol.english_date if upcoming_vol else None,
         upcoming_volume=upcoming_vol.volume if upcoming_vol else None,
-        requested=requested,
         needs_attention=tuple(dict.fromkeys(attention)),
         rename_pending=rename_pending,
         rename_count=rename_count,
@@ -1464,19 +1456,3 @@ def fallback_inventory_from_entry(entry: Any) -> InventorySnapshot:
             unknown.append(name)
     return InventorySnapshot(held_volumes=sorted(vols, key=to_decimal), held_chapters=chs,
                              chapters_covered_by_volumes=covered, unknown_kind_files=unknown)
-
-
-def state_for_entry(entry: Any, *, inventory: Any = None, knowledge: Optional[SeriesKnowledge] = None,
-                    needs_kind: bool = False, today: Optional[_dt.date] = None) -> SeriesState:
-    """The state of a MangaEntry row: the given inventory / knowledge, else the FALLBACK inventory
-    (:func:`fallback_inventory_from_entry`) and the own matcher's knowledge."""
-    from .knowledge import from_own_matcher
-
-    if inventory is None:
-        inventory = fallback_inventory_from_entry(entry)
-    if knowledge is None:
-        knowledge = from_own_matcher(entry)
-    files = getattr(entry, "files", None) or ()
-    return compute_state(inventory, knowledge, folder_empty=len(files) == 0, needs_kind=needs_kind,
-                         restarts=getattr(entry, "restarting_units", ()),
-                         behind_override=getattr(entry, "behind_override", None), today=today)

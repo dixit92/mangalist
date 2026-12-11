@@ -946,6 +946,13 @@ class Backend(ExtensionsBackendMixin, FailuresBackendMixin):
             raise BackendError(f"not skipped: {exc}") from None
         _log.info("Finding %s skipped by the owner", finding_id)
 
+    def finding_scopes(self, series_ids: Sequence[int]) -> dict:
+        """series id -> its ``SeriesScope`` (library and mode in force), in one read: Found's library filter and its
+        alert for the findings of series on Off. Quick."""
+        from ..store.findings import FindingStore
+
+        return FindingStore(self.db).scopes(series_ids)
+
     def series_modes(self, series_ids: Sequence[int]) -> Dict[int, str]:
         from ..store.findings import FindingStore
 

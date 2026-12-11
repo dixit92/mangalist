@@ -11,11 +11,6 @@ from ..downloads.contracts import CHAPTER_BACKEND_EXTENSIONS
 CARD_TITLE = "Chapter sources"
 
 
-def backend_key(backend=None) -> str:
-    """Always ``'extensions'`` (Built-in extensions is the sole chapter backend)."""
-    return CHAPTER_BACKEND_EXTENSIONS
-
-
 def is_builtin(backend=None) -> bool:
     return True
 

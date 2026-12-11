@@ -252,11 +252,6 @@ def current() -> Optional[LogSettings]:
     return _applied
 
 
-def log_file() -> Optional[str]:
-    """The path of the log file in use (None before :func:`setup`)."""
-    return _file_handler.baseFilename if _file_handler is not None else None
-
-
 def setup(level: Optional[Any] = None, *, filename: str = "mangalist.log", console_level: int = logging.WARNING,
           console_stream: Any = None) -> None:
     """Configure the root logger.  Safe to call multiple times (no-op after first).
@@ -359,12 +354,6 @@ def shutdown() -> None:
     _applied = None
 
 
-def get_logger(name: str) -> logging.Logger:
-    """Convenience wrapper — identical to ``logging.getLogger(name)``."""
-    return logging.getLogger(name)
-
-
 __all__ = ["AREAS", "AREA_KEYS", "BACKUPS_RANGE", "DEFAULT_BACKUPS", "DEFAULT_LEVEL", "DEFAULT_MAX_MB", "ENV_LEVEL",
            "LEVELS", "LEVEL_LABELS", "LevelFilter", "LogSettings", "MAX_MB_RANGE", "RedactingFormatter", "apply",
-           "apply_stored", "current", "get_logger", "load", "log_file", "normalized", "parse_level", "redact", "save",
-           "setup", "shutdown"]
+           "apply_stored", "current", "load", "normalized", "parse_level", "redact", "save", "setup", "shutdown"]

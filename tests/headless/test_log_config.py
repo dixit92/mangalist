@@ -9,7 +9,7 @@ import logging.handlers
 
 import pytest
 
-from mangalist import log_config, paths, store
+from mangalist import log_config, paths
 from mangalist.log_config import LogSettings
 
 
@@ -33,12 +33,6 @@ def _text(logs_module=log_config) -> str:
         h.flush()
     path = paths.log_dir() / "mangalist.log"
     return path.read_text(encoding="utf-8") if path.exists() else ""
-
-
-@pytest.fixture
-def db():
-    store.reset_stores()
-    return store.get_store()
 
 
 def test_default_is_info_to_the_file_and_warning_to_the_console(logs):

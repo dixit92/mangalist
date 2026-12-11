@@ -12,7 +12,6 @@ from mangalist import config  # noqa: E402
 from mangalist.gui.main_window import MainWindow  # noqa: E402
 from mangalist.gui.table_model import COL_COMPLETED, COL_ENG, COLUMNS  # noqa: E402
 
-from .conftest import qapp  # noqa: E402,F401
 from .test_shell_window import make_window  # noqa: E402,F401
 
 

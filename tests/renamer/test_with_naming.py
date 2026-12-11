@@ -7,7 +7,7 @@ from __future__ import annotations
 from decimal import Decimal
 
 from mangalist.parsing import parse_name
-from mangalist.renamer import LEFT_ALONE, RENAME, UNCHANGED, DefaultNamer, naming_available, plan_files
+from mangalist.renamer import LEFT_ALONE, RENAME, UNCHANGED, DefaultNamer, plan_files
 
 
 def _plans(folder, names, **kw):
@@ -18,10 +18,6 @@ def _plans(folder, names, **kw):
         files.append((str(p), parse_name(n)))
     namer = DefaultNamer()
     return {p.name: p for p in plan_files(files, namer=namer, limits=namer.limits(None), **kw)}
-
-
-def test_the_real_scheme_is_in_this_build():
-    assert naming_available()
 
 
 def test_fmd2_names_become_the_scheme_and_scheme_names_stay(tmp_path):

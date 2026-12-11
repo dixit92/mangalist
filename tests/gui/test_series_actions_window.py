@@ -19,7 +19,6 @@ from mangalist.models import FileHit, MangaEntry  # noqa: E402
 from mangalist.states import InventorySnapshot, State  # noqa: E402
 
 from ..states.helpers import TODAY, item  # noqa: E402
-from .conftest import qapp  # noqa: E402,F401
 from .finding_fakes import FakeFindingBackend, finding  # noqa: E402
 from .test_auto_modes_window import _sync  # noqa: E402
 from .test_series_actions import find_action, texts  # noqa: E402

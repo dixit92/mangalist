@@ -53,8 +53,7 @@ Endpoints and behaviors MangaList's client relies on beyond `/compat`:
   `updateAvailable`, `signatureHash`), `POST /extensions/update {pkg, repo?}`, `POST /extensions/uninstall {pkg}` (answers
   the extension), `GET /sources/{id}/preferences` (each with `position`), `POST /sources/{id}/preferences {key, value}`
   (answers the whole list). An extension whose signing key differs from the repository's `signingKey` is refused.
-- `GET /webview`, `POST /webview/start`; `POST /webview/debug-eval` is a diagnostics call (local API only; candidate to put
-  behind a flag).
+- `GET /webview`, `POST /webview/start`.
 - Host option `--download-parallel N` (sources downloading at once, default 2; one chapter at a time per source).
 - A manga whose source lists no chapters answers `200` with `chapters: []` (not an error).
 - `chapterNumber` is written in its shortest float form (`1.1`).
@@ -66,7 +65,7 @@ Endpoints and behaviors MangaList's client relies on beyond `/compat`:
 ## Repositories and updates
 
 - `GET /repos` (url, name, signing-key fingerprint, extension count, last fetch / error), `POST /repos {url}` (the index is
-  fetched and checked first; a non-index URL is refused), `DELETE /repos {url}` (also `POST /repos/remove`). Kept in the
+  fetched and checked first; a non-index URL is refused), `POST /repos/remove {url}`. Kept in the
   host's `repos.json`; `--repo` may be given more than once (keiyoushi's `index.json` stays the default).
 - `GET /repo` lists every repository's extensions; each entry carries `repo` (its index URL) and `repoName`; installed
   extensions carry the repository they came from and `repoListed` (false once that repository is removed: no updates).

@@ -1,11 +1,10 @@
 """The downloads' part of the main window (UI cycle: the Download tab took over the Wanted panel and the toolbar
 buttons): the series-id cache, the nyaa enable rule per row (it decides the "To get" list's ``findable``), the download
-records behind the details panel's Download line, and the existing dialogs the shell opens until lane B's Download tab
-and Settings replace them.
+records behind the details panel's Download line.
 
 The main window builds one :class:`VolumesController` only when downloads are switched on and a backend exists
 (:func:`~mangalist.gui.downloads_backend.create_backend`); without one there is no Download tab. The records are read
-off the UI thread (at start, after the dialogs close, after a send, and every minute while the window is open) and
+off the UI thread (at start, after a send, and every minute while the window is open) and
 cached; the details panel reads the cache.
 """
 
@@ -48,15 +47,6 @@ class VolumesController(QObject):
         self._call: Optional[BackgroundCall] = None
         self._again = False                     # a refresh was asked for while one was running
         self._detail_row: Optional[int] = None
-        # The dialog openers: tests (and the integrator) can swap them.
-        from .downloads_dialog import open_downloads_dialog
-        from .nyaa_dialog import open_nyaa_dialog
-        from .qbittorrent_dialog import open_qbittorrent_dialog
-
-        self.run_nyaa = open_nyaa_dialog
-        self.run_qbittorrent = open_qbittorrent_dialog
-        self.run_downloads = open_downloads_dialog
-
         detail.set_downloads_enabled(True)
         self._timer = QTimer(self)
         self._timer.setInterval(REFRESH_MS)
@@ -121,31 +111,6 @@ class VolumesController(QObject):
             state=self._model.state_at(src_row), held=self._model.held_volumes_at(src_row))
 
     # --- actions -------------------------------------------------------------------------------------
-
-    def open_find_volumes(self, src_row: int) -> bool:
-        availability = self.availability(src_row)
-        if not availability.enabled or availability.target is None:
-            self._set_status(availability.reason or "Nothing to look for.")
-            return False
-        dlg = self.run_nyaa(self._window, self.backend, availability.target)
-        if getattr(dlg, "sent_records", None):
-            self._set_status(f"Sent to qBittorrent: {dlg.sent_records[-1].title}")
-        self.refresh_records()
-        return True
-
-    def open_qbittorrent(self) -> None:
-        self.run_qbittorrent(self._window, self.backend)
-
-    def open_downloads(self) -> None:
-        self.run_downloads(self._window, self.backend, self._series_name)
-        self.refresh_records()
-
-    def _series_name(self, series_id: int) -> str:
-        for row in range(self._model.rowCount()):
-            entry = self._model.entry_at(row)
-            if entry is not None and self.series_id_for(entry) == series_id:
-                return entry.title
-        return f"Series #{series_id}"
 
     # --- download status -----------------------------------------------------------------------------
 

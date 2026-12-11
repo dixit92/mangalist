@@ -21,21 +21,16 @@ from typing import List, Tuple
 ORIGIN_HINTS = ("manga", "manhwa", "webcomic")  # or None: no hint
 ENFORCE_NAMING = ("off", "ask", "automatic")
 ENFORCE_NAMING_DEFAULT = "ask"  # Design Decisions C2 (owner: ask by default)
-SERIES_STATUS = ("present", "missing")
-ARCHIVE_STATUS = ("present", "missing")
-ARCHIVE_MOVE_HOW = ("scan", "pairing", "journal")            # how an archive move was recognised
-SERIES_CARRY_HOW = ("archives", "mangapixer", "manual", "fingerprint", "unit-folder", "journal")
 UNIT_KINDS = ("volume", "chapter", "extra", "oneshot", "unknown")
 SERIES_KIND_HINTS = ("volumes", "chapters")  # or None: not answered yet (C12)
 LEDGER_STATUS = ("queued", "dispatched", "completed", "failed", "cancelled",
                  # the volumes MVP's downloads (tool 'qbittorrent'; mangalist.downloads.contracts.DownloadStatus)
                  "sent", "downloaded", "filed", "removed")
-PLAN_STATUS = ("planned", "applying", "applied", "failed", "interrupted", "undoing", "undone", "undo_failed")
-STEP_STATE = ("planned", "intent", "done", "failed", "undo_intent", "undone")
-STEP_OPS = ("move", "link", "hold")                          # hold: a move OUT of the root into the holding folder
 REPLACEMENT_STATUS = ("nothing", "pending", "held", "restored", "purged", "deleted", "declined", "failed")
 REPLACEMENT_MODES = ("holding", "delete")
-LINK_HOW = ("link", "copy")                                  # how a link step created its name
+# Written without a Python-side list (the DDL below names most): journal_plans.status planned | applying | applied |
+# failed | interrupted | undoing | undone | undo_failed; journal_steps.op move | link | hold (hold: a move OUT of the root
+# into the holding folder), .state planned | intent | done | failed | undo_intent | undone, .how (a link step) link | copy.
 # Automatic downloads (schema 7): a series' mode, what a find pass found, how a pass was started.
 AUTO_MODES = ("off", "notify", "auto")                       # series.auto_mode; NULL = the default setting
 AUTO_MODE_DEFAULT = "notify"                                 # owner, 2026-10-10

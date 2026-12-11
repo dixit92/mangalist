@@ -183,14 +183,6 @@ def test_series_lookup_errors_disable_instead_of_crashing(make_window):
     assert not got.enabled and "rescan first" in got.reason
 
 
-def test_find_volumes_for_a_disabled_row_only_says_why(make_window):
-    win = make_window(_backend())
-    opened = []
-    win._volumes.run_nyaa = lambda *a: opened.append(a)
-    assert not win._volumes.open_find_volumes(_row(win, OWN))
-    assert opened == [] and "confirm" in win._status_label.text()
-
-
 def test_close_stops_the_refresh_timer(make_window):
     win = make_window(_backend())
     assert win._volumes._timer.isActive()

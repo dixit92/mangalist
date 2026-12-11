@@ -70,8 +70,7 @@ moves (an older build reads them as moves), with these specifics:
 - Across filesystems the rename is TRIED (owner, 2026-10-15: "MangaList should attempt to move it and raise an error to
   the user to make them move it themselves if refused by the system"): the two sides' devices are not compared when
   planning; a step whose rename meets ``EXDEV`` (another filesystem, or a FUSE / SMB share that cannot rename between its
-  shares) fails with :data:`ACROSS_FILESYSTEMS` - nothing is copied, nothing deleted. (:class:`AcrossFilesystems` is no
-  longer raised; kept for callers that still catch it.)
+  shares) fails with :data:`ACROSS_FILESYSTEMS` - nothing is copied, nothing deleted.
 """
 
 from __future__ import annotations
@@ -108,11 +107,6 @@ class StepRefused(JournalError):
 
 class ContentAndPathChange(StepRefused):
     """A step would change an archive's content and its path at once."""
-
-
-class AcrossFilesystems(StepRefused):
-    """A cross-root step whose two sides lie on different filesystems: a rename cannot do it (MangaList never copies +
-    deletes). No longer raised when planning since 2026-10-15 (the rename is tried; ``EXDEV`` fails the step)."""
 
 
 class PlanStateError(JournalError):

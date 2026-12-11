@@ -230,10 +230,4 @@ class MissingSeriesDialog(QDialog):
         return True
 
 
-def open_missing_series_dialog(parent, db, button_style: str = "") -> MissingSeriesDialog:
-    dlg = MissingSeriesDialog(db, parent, button_style=button_style)
-    dlg.exec()
-    return dlg
-
-
-__all__ = ["MissingSeriesDialog", "TargetPicker", "open_missing_series_dialog"]
+__all__ = ["MissingSeriesDialog", "TargetPicker"]

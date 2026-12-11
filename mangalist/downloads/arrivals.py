@@ -529,14 +529,6 @@ class _Pass:
             filed |= volumes_of(os.path.basename(s.src), hint)
         return filed
 
-    def _held_unreplaced(self, rec: DownloadRecord, batch) -> List[str]:
-        """The batch's files in the holding folder whose volumes the record's plan did not file."""
-        filed = self._filed_volumes(rec)
-        away = {os.path.normcase(s.src) for s in self.journal.get_plan(batch.plan_id).steps
-                if s.op == "hold" and s.state == "done"} if batch.plan_id is not None else set()
-        return [f.rel for f in batch.files if os.path.normcase(os.path.normpath(f.path)) in away
-                and not {Decimal(v) for v in f.volume.split(", ") if v} <= filed]
-
     def _replacement_failed(self, rec: DownloadRecord, batch, why: str) -> DownloadRecord:
         if batch is not None:
             self._put_back(rec, batch)

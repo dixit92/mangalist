@@ -9,7 +9,7 @@ series' "volumes or chapters?" answer; the generic layer is today's token heuris
 from __future__ import annotations
 
 import re
-from typing import Iterable, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 from .models import FileHit, MangaEntry, Verdict
 
@@ -206,10 +206,6 @@ def classify(entry: MangaEntry) -> MangaEntry:
 
     entry.reasons = reasons
     return entry
-
-
-def classify_all(entries: Iterable[MangaEntry]) -> List[MangaEntry]:
-    return [classify(e) for e in entries]
 
 
 # --- helpers -----------------------------------------------------------------

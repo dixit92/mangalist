@@ -7,7 +7,7 @@ placeholder says one is stored ("leave empty to keep"). It is never logged and n
 one"); the connection is not saved until Save.
 
 :class:`QbittorrentPanel` is the form as a widget (the Settings dialog's Connected services section embeds it, with its
-own Save / Cancel); :class:`QbittorrentDialog` wraps it with Save / Cancel buttons.
+own Save / Cancel).
 """
 
 from __future__ import annotations
@@ -18,8 +18,6 @@ from typing import Optional
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
-    QDialog,
-    QDialogButtonBox,
     QFormLayout,
     QHBoxLayout,
     QLabel,
@@ -30,7 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from .background import BackgroundCall, start_call
-from .download_style import apply_style, set_tone
+from .download_style import set_tone
 from .downloads_backend import DEFAULT_SAVE_PATH, BackendError, DownloadsBackend, QbtSettings
 
 PASSWORD_STORED_HINT = "A password is stored (hidden). Leave empty to keep it."
@@ -217,38 +215,3 @@ class QbittorrentPanel(QWidget):
     def stop(self) -> None:
         if self._call is not None:
             self._call.abandon()
-
-
-class QbittorrentDialog(QDialog):
-    def __init__(self, backend: DownloadsBackend, parent: Optional[QWidget] = None):
-        super().__init__(parent)
-        self.setWindowTitle("qBittorrent")
-        self.resize(640, 420)
-        self.panel = QbittorrentPanel(backend, self)
-        outer = QVBoxLayout(self)
-        outer.addWidget(self.panel, 1)
-        box = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        box.accepted.connect(self.accept)
-        box.rejected.connect(self.reject)
-        self.button_box = box
-        outer.addWidget(box)
-        apply_style(self)
-
-    @property
-    def saved(self) -> bool:
-        return self.panel.saved
-
-    def accept(self) -> None:
-        if self.panel.save():
-            super().accept()
-
-    def done(self, result: int) -> None:
-        self.panel.stop()
-        super().done(result)
-
-
-def open_qbittorrent_dialog(parent: Optional[QWidget], backend: DownloadsBackend) -> bool:
-    """Open the qBittorrent settings (modal). True when the owner saved."""
-    dlg = QbittorrentDialog(backend, parent)
-    dlg.exec()
-    return dlg.saved

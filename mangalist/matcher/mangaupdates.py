@@ -37,10 +37,6 @@ _I = regex.IGNORECASE
 _M = regex.MULTILINE
 
 
-def auto_search_filter(doujinshi_allowed: bool = False) -> List[str]:
-    return [t for t in AUTO_SEARCH_FILTER if not (doujinshi_allowed and t == "Doujinshi")]
-
-
 @dataclass(frozen=True)
 class SearchPage:
     """One page of ``/series/search``: the mapped hits and the provider's total hit count."""

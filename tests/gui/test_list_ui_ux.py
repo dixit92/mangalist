@@ -17,7 +17,6 @@ from mangalist.gui.quick_actions import QuickAction, QuickActionsDialog  # noqa:
 from mangalist.gui.table_model import COL_TITLE  # noqa: E402
 from mangalist.models import FileHit, MangaEntry  # noqa: E402
 
-from .conftest import qapp  # noqa: E402,F401
 from .test_library_picker import _series, lib  # noqa: E402,F401
 from .test_series_actions import find_action, submenu, texts  # noqa: E402
 

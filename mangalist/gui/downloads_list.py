@@ -697,12 +697,3 @@ def status_cell(record: DownloadRecord, tip: str) -> QWidget:
         lay.addStretch(1)
     holder.setLayout(lay)
     return holder
-
-
-def hbox_widget(inner: QWidget) -> QWidget:
-    """A table cell holding *inner* left-aligned (a pill must not stretch to the column)."""
-    holder = QWidget()
-    lay = hbox(inner, None, margins=(0, 0, 8, 0))
-    lay.setAlignment(inner, Qt.AlignmentFlag.AlignVCenter)
-    holder.setLayout(lay)
-    return holder
