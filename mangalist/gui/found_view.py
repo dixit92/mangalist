@@ -908,6 +908,7 @@ class FoundView(QWidget):
         self.title_label = label("Found", "h2")
         self.library_pill = pill("", "run")         # the library picked in the top bar (owner, 2026-12-07)
         self.library_pill.setObjectName("foundLibrary")
+        self.library_pill.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)     # a pill, not a column
         self.library_pill.setToolTip("Found lists the findings of the library picked in the top bar")
         self.library_pill.setVisible(False)
         self.count_label = label("", "muted")
