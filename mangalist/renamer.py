@@ -1265,7 +1265,7 @@ class Renamer:
     def scheme_name(self, root, series, name: str, *, size: int = 0) -> Optional[str]:
         """The scheme's name for an archive called *name* about to be filed into *series* (read like the series' own
         files: the root's scheme, the "volumes or chapters?" answer, the series title, its volume list, the length
-        rule) - None when the name cannot be read with certainty or the naming scheme is not in this build."""
+        rule) - None when the name cannot be read with certainty."""
         from .parsing import parse_name, with_series_head
 
         if matching_skip_prefix(name, skip_prefixes(self.db)) is not None:
