@@ -238,7 +238,7 @@ class ExtensionsHttpTest {
     fun `a body that is not sent as JSON is refused`() {
         val body = """{"url": "$repoUrl"}"""
         assertEquals(415, raw(listOf("POST /repos/remove HTTP/1.1", hostHeader, "Content-Type: text/plain"), body))
-        assertEquals(415, raw(listOf("DELETE /repos HTTP/1.1", hostHeader), body))
+        assertEquals(415, raw(listOf("POST /repos/remove HTTP/1.1", hostHeader), body)) // no Content-Type at all
         assertEquals(listOf(repoUrl), server.repos.urls())
         assertEquals(200, raw(listOf("POST /repos/remove HTTP/1.1", hostHeader, "Content-Type: application/json; charset=utf-8"), body))
         assertEquals(emptyList(), server.repos.urls())

@@ -23,7 +23,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /**
- * HTTP: several repositories - `GET/POST/DELETE /repos`, every repository's extensions in `GET /repo`, each
+ * HTTP: several repositories - `GET/POST /repos`, `POST /repos/remove`, every repository's extensions in `GET /repo`, each
  * repository's own signing key at install, an installed extension updated only from the repository it came from, the
  * same package in two repositories.
  */
@@ -125,7 +125,7 @@ class RepositoriesHttpTest {
         val update = call("POST", "/extensions/update", """{"pkg": "$PKG"}""")
         assertEquals(409, update.first, update.second.toString())
         assertTrue("no longer in the list" in error(update))
-        // POST /repos/remove does the same as DELETE (for clients that send no body with DELETE)
+        // the second repository goes the same way
         assertEquals(200, call("POST", "/repos/remove", """{"url": "$b"}""").first)
         assertEquals(0, call("GET", "/repos").second.jsonArray.size)
     }
