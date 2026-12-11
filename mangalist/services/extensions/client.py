@@ -312,14 +312,6 @@ class ExtensionHostClient:
             self._instance = str(got.get("instance") or "") if isinstance(got, Mapping) else ""
         return self._instance
 
-    def manga_by_id(self, manga_id: int) -> Dict[str, Any]:
-        """``GET /compat/manga/<id>``: the host's manga as stored - ``{id, title, url, sourceId, ...}`` (no request to
-        the source). :class:`NotFound` for an id the host does not have."""
-        got = self._call("GET", f"/compat/manga/{int(manga_id)}")
-        if not isinstance(got, Mapping) or not got.get("url"):
-            raise ExtensionHostError(f"the extension host's answer for manga {manga_id} has no url")
-        return dict(got)
-
     def repo(self, index_url: Optional[str] = None) -> List[RepoExtension]:
         """Every listed repository's extensions (each names its repository); *index_url*: that repository's only."""
         path = "/repo" + (f"?url={quote(index_url, safe='')}" if index_url else "")

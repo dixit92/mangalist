@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
 )
 
 from .colors import hex_color, qcolor
-from .download_style import FONT_MONO, badges, set_prop
+from .download_style import FONT_MONO, badges
 from .indicators import paint_radio
 from .palette import current
 
@@ -153,11 +153,6 @@ def pill(text: str, kind: str = "muted") -> QLabel:
     out.setProperty("badge", kind)
     out.setAlignment(Qt.AlignmentFlag.AlignCenter)
     return out
-
-
-def set_pill(out: QLabel, text: str, kind: str) -> None:
-    out.setText(text)
-    set_prop(out, "badge", kind)
 
 
 def button(text: str, *, primary: bool = False, link: bool = False, tip: str = "") -> QPushButton:

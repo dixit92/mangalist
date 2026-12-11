@@ -1235,10 +1235,6 @@ class ReleasesPanel(QWidget):
             return self.chosen_volumes(candidate)
         return tuple(wanted_volumes_for(candidate, self.target.missing)) if self.target is not None else ()
 
-    def _pack_wanted(self) -> Sequence[str]:
-        candidate = self.selected_candidate()
-        return self.wanted_for(candidate) if candidate and self.target else ()
-
     def pack_selection(self) -> Optional[PackSelection]:
         """The file list read for the selected release (None until it has been read; a selection with ``problem`` set
         when it could not be)."""

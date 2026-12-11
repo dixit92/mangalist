@@ -332,10 +332,6 @@ class SeriesPreview:
         return [f for f in self.files if f.needs_kind]
 
     @property
-    def left_alone(self) -> List[FilePlan]:
-        return self.of(LEFT_ALONE)
-
-    @property
     def excluded(self) -> List[FilePlan]:
         return self.of(EXCLUDED)
 
@@ -390,10 +386,6 @@ class RootDryRun:
 
     def count(self, status: str) -> int:
         return sum(len(s.of(status)) for s in self.series)
-
-    @property
-    def series_to_rename(self) -> List[SeriesPreview]:
-        return [s for s in self.series if s.renames or s.folder_rename]
 
     @property
     def folders_to_rename(self) -> List[SeriesPreview]:

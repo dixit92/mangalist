@@ -742,9 +742,6 @@ class DuplicatesView(QWidget):
         """... and the ones they hide (different chapters, plain splits, dismissed)."""
         return split_shown(self._overlaps, self._verdicts)[1]
 
-    def verdict_of(self, group: DuplicateGroup) -> Optional[Verdict]:
-        return self._verdicts.get(item_key(group))
-
     @property
     def checking_pages(self) -> bool:
         """Whether page hashes are being read for the content verdicts (or the verdicts re-read after a batch)."""

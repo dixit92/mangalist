@@ -92,11 +92,6 @@ class MissingSeries:
     def name(self) -> str:
         return self.rel_path.rsplit("/", 1)[-1]
 
-    @property
-    def has_data(self) -> bool:
-        return self.has_link or bool(self.kind_hint) or self.examined
-
-
 @dataclass
 class LiveSeries:
     id: int

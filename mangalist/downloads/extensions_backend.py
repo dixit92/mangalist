@@ -253,9 +253,6 @@ class ExtensionsBackendMixin:
         """Every repository's extensions (the host's list) with what is installed, each with its repository."""
         return self._host_call("reading the repositories", lambda h: extension_rows(h.repo(), h.extensions()))
 
-    def installed_extensions(self) -> List[Extension]:
-        return self._host_call("listing the extensions", lambda h: h.extensions())
-
     def install_extension(self, pkg: str, repo: Optional[str] = None) -> Extension:
         """Install *pkg* from *repo* (one of the host's repositories; None: the first that lists it). The host checks
         it against that repository's own signing key."""
@@ -364,32 +361,6 @@ class ExtensionsBackendMixin:
 
 #: A chapter check the headless runner started longer ago than this is not counted as running (a crashed runner).
 CHECK_STALE_HOURS = 2
-
-
-def passes_running(db) -> str:
-    """What holds a chapter program's client now - "a find pass" or "a chapter check" (in this process, or the
-    container's runner: its find run not finished, its state file's running job) - else ''."""
-    import json
-    from datetime import datetime, timedelta, timezone
-
-    from . import chapter_check, finder
-    from ..store.findings import FindingStore
-
-    if finder._PASS.locked() or finder._busy_elsewhere(FindingStore(db)):
-        return "a find pass"
-    if chapter_check._CHECK.locked():
-        return "a chapter check"
-    try:
-        from .. import paths
-        from ..headless.chapter_check_job import JOB_NAME
-        from ..headless.state import STATE_NAME
-
-        data = json.loads((paths.data_dir() / STATE_NAME).read_text(encoding="utf-8"))
-        since = datetime.fromisoformat(str(data["jobs"][JOB_NAME]["running_since"]).replace("Z", "+00:00"))
-    except (OSError, ValueError, KeyError, TypeError):
-        return ""
-    since = since if since.tzinfo else since.replace(tzinfo=timezone.utc)
-    return "a chapter check" if datetime.now(timezone.utc) - since < timedelta(hours=CHECK_STALE_HOURS) else ""
 
 
 def _close(client) -> None:

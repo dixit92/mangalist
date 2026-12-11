@@ -613,12 +613,6 @@ class MangaTableModel(QAbstractTableModel):
         got = self._evaluate(row)
         return got[2] if got else None
 
-    def ready_knowledge_at(self, row: int) -> Optional[SeriesKnowledge]:
-        """The knowledge behind *row*'s up-to-date state, or None when the state is not known yet."""
-        e = self.entry_at(row)
-        cached = self._state_cache.get(id(e)) if e is not None else None
-        return cached[1][2] if cached is not None and cached[0] is e else None
-
     def held_volumes_of(self, e: MangaEntry) -> Tuple[str, ...]:
         """The volume numbers *e*'s folder holds as volume archives (exact decimal strings, ascending; any thread)."""
         return held_volumes(self._inventory_for(e) or fallback_inventory_from_entry(e))

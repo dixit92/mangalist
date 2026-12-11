@@ -203,13 +203,6 @@ def _inspect_uncertain(ctx, candidates: Sequence[NyaaCandidate], skip: Set[str],
     return None, None, rejected
 
 
-def _uncertain_volume_release(ctx, candidates: Sequence[NyaaCandidate], skip: Set[str],
-                              fills: Sequence[str]) -> Optional[NyaaCandidate]:
-    """Backwards-compatible wrapper around :func:`_inspect_uncertain` returning only the chosen candidate."""
-    unsure, _sel, _rej = _inspect_uncertain(ctx, candidates, skip, fills)
-    return unsure
-
-
 def retire_filled(db, wanted: "Wanted" = None) -> int:
     """Retire (``gone``) the waiting findings none of whose numbers is still missing - a gap filled by a manual send or
     another release - without a search. A find pass retires them too, but only when it runs (owner, 2026-10-13: a

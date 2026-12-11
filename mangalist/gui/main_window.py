@@ -3280,13 +3280,6 @@ class MainWindow(QMainWindow):
 
     # --- Context menu ----------------------------------------------------
 
-    def _entry_at_view_row(self, view_row: int) -> MangaEntry | None:
-        proxy_index = self._proxy.index(view_row, 0)
-        if not proxy_index.isValid():
-            return None
-        src_index = self._proxy.mapToSource(proxy_index)
-        return self._model.entry_at(src_index.row())
-
     def _selected_source_rows(self) -> List[int]:
         """Return source-model row indices for all selected rows."""
         sel = self._table.selectionModel()
