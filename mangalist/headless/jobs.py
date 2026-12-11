@@ -31,15 +31,17 @@ root) remains for callers without a database.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import time
 from collections import Counter
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, runtime_checkable
+from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Tuple, runtime_checkable
 
-from .schedule import Schedule
+from .schedule import DailyAt, Schedule
 
 _log = logging.getLogger(__name__)
 
@@ -235,17 +237,126 @@ def automatic_renames(db: Any, ctx: JobContext) -> str:
     return Renamer(db).automatic_pass(should_stop=lambda: ctx.stop_requested).summary()
 
 
+RESCAN_JOURNAL_META = "headless.rescan.journal_mark"
+RESCAN_LAST_FULL_META = "headless.rescan.last_full_parse"
+DEFAULT_FULL_PARSE_INTERVAL = timedelta(hours=24)
+
+
+def _read_journal_mark(db: Any) -> Optional[Tuple[int, str]]:
+    if db is None or not hasattr(db, "get_meta"):
+        return None
+    try:
+        raw = db.get_meta(RESCAN_JOURNAL_META)
+        if not raw:
+            return None
+        data = json.loads(raw)
+        if isinstance(data, list) and len(data) == 2:
+            return (int(data[0]), str(data[1]))
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _write_journal_mark(db: Any, mark: Tuple[int, str]) -> None:
+    if db is None or not hasattr(db, "set_meta"):
+        return
+    try:
+        db.set_meta(RESCAN_JOURNAL_META, json.dumps([int(mark[0]), str(mark[1])]))
+    except Exception:  # noqa: BLE001
+        _log.debug("Rescan: could not persist the journal watermark", exc_info=True)
+
+
+def _read_last_full_parse(db: Any) -> Optional[datetime]:
+    if db is None or not hasattr(db, "get_meta"):
+        return None
+    try:
+        raw = db.get_meta(RESCAN_LAST_FULL_META)
+        if not raw:
+            return None
+        dt = datetime.fromisoformat(raw)
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _write_last_full_parse(db: Any, when: datetime) -> None:
+    if db is None or not hasattr(db, "set_meta"):
+        return
+    try:
+        db.set_meta(RESCAN_LAST_FULL_META, when.astimezone(timezone.utc).replace(microsecond=0).isoformat())
+    except Exception:  # noqa: BLE001
+        _log.debug("Rescan: could not persist the last full-parse time", exc_info=True)
+
+
+def _parser_version_bumped(db: Any) -> bool:
+    from ..scanner import PARSER_VERSION, PARSER_VERSION_META
+
+    if db is None or not hasattr(db, "get_meta"):
+        return False
+    try:
+        return db.get_meta(PARSER_VERSION_META) != str(PARSER_VERSION)
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _stamp_parser_version(db: Any) -> None:
+    from ..scanner import PARSER_VERSION, PARSER_VERSION_META
+
+    if db is None or not hasattr(db, "set_meta"):
+        return
+    try:
+        db.set_meta(PARSER_VERSION_META, str(PARSER_VERSION))
+    except Exception:  # noqa: BLE001
+        _log.debug("Rescan: could not persist the parser version", exc_info=True)
+
+
+def _full_parse_due(db: Any, now: datetime, interval: Optional[timedelta],
+                    env: Optional[Dict[str, str]] = None) -> bool:
+    """True when the periodic full-parse backstop is due: never recorded before, elapsed >= *interval* (default 24 h,
+    daily at most), or — when using the default interval with a ``DailyAt`` schedule — the next daily slot after the
+    last full parse has arrived (handles 23 h DST spring-forward days)."""
+    last = _read_last_full_parse(db)
+    if last is None:
+        return True
+    now_utc = now.astimezone(timezone.utc)
+    if interval is not None:
+        return (now_utc - last) >= interval
+    if (now_utc - last) >= DEFAULT_FULL_PARSE_INTERVAL:
+        return True
+    try:
+        from .schedule import parse_schedule
+        from .settings import SCHEDULE_BY_JOB, local_timezone, resolve_schedule
+
+        choice = resolve_schedule(SCHEDULE_BY_JOB["rescan"], db, env)
+        sched = parse_schedule(choice.text)
+        if isinstance(sched, DailyAt) and sched.next_after(last, local_timezone(env)) <= now_utc:
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
 def make_rescan(provider: RootsProvider,
                 scan: Optional[Callable[..., list]] = None, *, backfill: bool = True,
                 backfill_delay: Optional[float] = None,
-                renames: Optional[Callable[[Any, JobContext], str]] = automatic_renames) -> JobFunc:
-    """A rescan over ``provider.roots()``; ``scan`` defaults to :func:`mangalist.scanner.scan_root`.
+                renames: Optional[Callable[[Any, JobContext], str]] = automatic_renames,
+                full_parse_interval: Optional[timedelta] = None,
+                now: Optional[Callable[[], datetime]] = None,
+                force_full: bool = False) -> JobFunc:
+    """A periodic rescan over ``provider.roots()``; ``scan`` defaults to :func:`mangalist.scanner.scan_root`.
 
-    Roots of the library database (``provider.database()``) are recorded like the GUI records a scan:
-    series rows, units with the stored kind answers, archive rows, move detection and series carry-over
-    across all roots (:func:`mangalist.scanner.record_library_scan`), then the background signature backfill
-    (*backfill*), then *renames* (the renamer's automatic pass; None: none). Plain paths (``MANGALIST_ROOTS``
-    without a database row) are only scanned."""
+    For library database roots (``provider.database()``):
+    - Routine runs use the stat-only diff pass (:func:`mangalist.scanner.changed_top_folders`) unioned with the
+      persisted journal watermark (:func:`mangalist.scanner.journal_folders_since`), widening via
+      :func:`mangalist.scanner.widen_scopes` when many folders changed, and scanning + recording only the dirty
+      folders under the cross-process scan lock.
+    - A full parse backstop runs when any of these holds: *force_full*, a parser version bump
+      (:data:`mangalist.scanner.PARSER_VERSION_META`), the scheduled full re-read interval is due (default daily at
+      most, :data:`DEFAULT_FULL_PARSE_INTERVAL`), or per root when its naming scheme changed or it has no prior
+      whole-root coverage.
+    - After recording: MangaPixer pairing refresh (when a whole root ran or a series row changed), signature backfill
+      (*backfill*), filled-finding retirement, and *renames* (the renamer's automatic pass; None: none). Plain paths
+      (``MANGALIST_ROOTS`` without a database row) are only scanned."""
 
     def rescan(ctx: JobContext) -> JobResult:
         scan_root = scan
@@ -256,9 +367,33 @@ def make_rescan(provider: RootsProvider,
             return JobResult("skipped", "no library roots configured")
         db = _database(provider) if scan is None else None
         known = _known_root_ids(db)
+        started_at = (now() if now is not None else datetime.now(timezone.utc)).astimezone(timezone.utc)
         per_root: List[Dict[str, Any]] = []
         failed = 0
-        recorded = None
+        recorded: Optional[_Recorded] = None
+        any_db_root_ok = False
+        offline_deferred: List[Tuple[int, Any, float]] = []
+
+        full_reason: Optional[str] = None
+        new_mark: Optional[Tuple[int, str]] = None
+        journal_scopes: Dict[int, Any] = {}
+        if db is not None and known:
+            from ..scanner import (
+                folder_scopes,
+                journal_folders_since,
+            )
+
+            if force_full:
+                full_reason = "forced"
+            elif _parser_version_bumped(db):
+                full_reason = "parser_version"
+            elif _full_parse_due(db, started_at, full_parse_interval, getattr(provider, "_env", None)):
+                full_reason = "schedule"
+            old_mark = _read_journal_mark(db)
+            journal_paths, new_mark = journal_folders_since(db, old_mark)
+            if journal_paths:
+                db_roots = [spec for spec in roots if getattr(spec, "id", None) in known]
+                journal_scopes = folder_scopes(db_roots, journal_paths)
 
         def progress(done: int, total: int, name: str) -> None:  # noqa: ARG001
             ctx.check()
@@ -276,18 +411,100 @@ def make_rescan(provider: RootsProvider,
             # A database root carries exclusions: those paths are never scanned (A5).
             extra = {} if isinstance(spec, (str, os.PathLike)) else {
                 "exclusions": list(getattr(spec, "exclusions", None) or [])}
+            mode = "full"
+            dirty_count: Optional[int] = None
             try:
                 if record:
                     from ..scan_lock import scan_lock
-                    from ..scanner import scan_library
+                    from ..scanner import (
+                        LibraryScan,
+                        OfflineRootError,
+                        changed_top_folders,
+                        root_has_coverage,
+                        root_scheme_changed,
+                        scan_library,
+                        scan_one_root,
+                        widen_scopes,
+                    )
 
-                    with scan_lock(db, what=f"the rescan of {getattr(spec, 'name', '') or root}", tick=ctx.check):
-                        one = scan_library([spec], progress=progress, db=db)
-                        if one.roots and one.roots[0].error:
-                            raise OSError(one.roots[0].error)
-                        recorded = recorded or _Recorded()
-                        recorded.add(db, one)
-                    entries = one.entries
+                    root_full = full_reason
+                    if root_full is None:
+                        if not root_has_coverage(db, spec.id):
+                            root_full = "first_scan"
+                        elif root_scheme_changed(db, spec):
+                            root_full = "scheme_changed"
+
+                    if root_full is not None:
+                        with scan_lock(db, what=f"the rescan of {getattr(spec, 'name', '') or root}", tick=ctx.check):
+                            one = scan_library([spec], progress=progress, db=db)
+                            if one.roots and one.roots[0].offline:
+                                slot = len(per_root)
+                                per_root.append({"root": str(root)})
+                                offline_deferred.append((slot, spec, started))
+                                continue
+                            if one.roots and one.roots[0].error:
+                                raise OSError(one.roots[0].error)
+                            recorded = recorded or _Recorded()
+                            recorded.add(db, one)
+                        entries = one.entries
+                        any_db_root_ok = True
+                        mode = "full"
+                    else:
+                        has_j = spec.id in journal_scopes
+                        j_scope = journal_scopes.get(spec.id)
+                        if has_j and j_scope is None:
+                            with scan_lock(db, what=f"the rescan of {getattr(spec, 'name', '') or root}",
+                                           tick=ctx.check):
+                                one = scan_library([spec], progress=progress, db=db)
+                                if one.roots and one.roots[0].offline:
+                                    slot = len(per_root)
+                                    per_root.append({"root": str(root)})
+                                    offline_deferred.append((slot, spec, started))
+                                    continue
+                                if one.roots and one.roots[0].error:
+                                    raise OSError(one.roots[0].error)
+                                recorded = recorded or _Recorded()
+                                recorded.add(db, one)
+                            entries = one.entries
+                            any_db_root_ok = True
+                            mode = "full"
+                        else:
+                            try:
+                                dirty = changed_top_folders(spec, db, progress=progress)
+                            except OfflineRootError:
+                                slot = len(per_root)
+                                per_root.append({"root": str(root)})
+                                offline_deferred.append((slot, spec, started))
+                                continue
+                            combined = set(dirty) | set(j_scope or ())
+                            dirty_count = len(combined)
+                            if not combined:
+                                entries = []
+                                any_db_root_ok = True
+                                mode = "diff"
+                                seconds = round(time.monotonic() - started, 2)
+                                _log.info("Rescan: %s - unchanged (diff pass in %.1f s)", root, seconds)
+                                per_root.append({"root": str(root), "series": 0, "archives": 0, "verdicts": {},
+                                                 "seconds": seconds, "recorded": True, "mode": "diff",
+                                                 "dirty_folders": 0})
+                                continue
+                            effective = widen_scopes(db, {spec.id: combined})[spec.id]
+                            with scan_lock(db, what=f"the rescan of {getattr(spec, 'name', '') or root}",
+                                           tick=ctx.check):
+                                rs = scan_one_root(spec, progress=progress, db=db, only=effective, known=db)
+                                if rs.offline:
+                                    slot = len(per_root)
+                                    per_root.append({"root": str(root)})
+                                    offline_deferred.append((slot, spec, started))
+                                    continue
+                                if rs.error:
+                                    raise OSError(rs.error)
+                                one = LibraryScan(roots=[rs])
+                                recorded = recorded or _Recorded()
+                                recorded.add(db, one)
+                            entries = one.entries
+                            any_db_root_ok = True
+                            mode = "widened" if effective is None else "diff"
                 else:
                     entries = scan_root(root, progress=progress, **extra)
             except Cancelled:
@@ -303,15 +520,78 @@ def make_rescan(provider: RootsProvider,
             seconds = round(time.monotonic() - started, 2)
             _log.info("Rescan: %s - %d series, %d archives in %.1f s", root, len(entries), files,
                       seconds)
-            per_root.append({"root": str(root), "series": len(entries), "archives": files,
-                             "verdicts": dict(sorted(verdicts.items())), "seconds": seconds,
-                             "recorded": record})
+            item: Dict[str, Any] = {"root": str(root), "series": len(entries), "archives": files,
+                                    "verdicts": dict(sorted(verdicts.items())), "seconds": seconds,
+                                    "recorded": record}
+            if record:
+                item["mode"] = mode
+                if dirty_count is not None:
+                    item["dirty_folders"] = dirty_count
+            per_root.append(item)
+
+        if offline_deferred and db is not None:
+            from ..scan_lock import scan_lock
+            from ..scanner import OFFLINE_EMPTY, _moved_away, scan_library
+
+            for slot, spec, started in offline_deferred:
+                root = _root_path(spec)
+                if _moved_away(db, spec.id):
+                    try:
+                        with scan_lock(db, what=f"the rescan of {getattr(spec, 'name', '') or root}", tick=ctx.check):
+                            one = scan_library([spec], progress=progress, db=db)
+                            if one.roots and one.roots[0].error:
+                                raise OSError(one.roots[0].error)
+                            recorded = recorded or _Recorded()
+                            recorded.add(db, one)
+                        entries = one.entries
+                        any_db_root_ok = True
+                        seconds = round(time.monotonic() - started, 2)
+                        per_root[slot] = {"root": str(root), "series": len(entries), "archives": 0,
+                                          "verdicts": {}, "seconds": seconds, "recorded": True, "mode": "full"}
+                        continue
+                    except Cancelled:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        _log.exception("Rescan of %s failed", root)
+                        per_root[slot] = {"root": str(root), "error": str(exc) or type(exc).__name__}
+                        failed += 1
+                        continue
+                per_root[slot] = {"root": str(root), "error": OFFLINE_EMPTY}
+                failed += 1
+
+        if db is not None and known and failed == 0:
+            if new_mark is not None:
+                _write_journal_mark(db, new_mark)
+            if full_reason is not None and any_db_root_ok:
+                _stamp_parser_version(db)
+                _write_last_full_parse(db, started_at)
+
         ok = len(roots) - failed
         status = "ok" if failed == 0 else "error"
         extra_out: Dict[str, Any] = {"roots": per_root}
+        if db is not None and known:
+            extra_out["mode"] = "full" if full_reason is not None else "diff"
+            if full_reason is not None:
+                extra_out["full_parse_reason"] = full_reason
         message = f"{ok} of {len(roots)} roots scanned"
-        if recorded is not None and db is not None:
-            extra_out["identity"] = recorded.finish(db, ctx, backfill, backfill_delay)
+        if db is not None and (recorded is not None or any_db_root_ok):
+            if recorded is not None:
+                extra_out["identity"] = recorded.finish(db, ctx, backfill, backfill_delay)
+            elif backfill and db.unsigned_count() > 0:
+                ctx.check()
+                from ..identity.backfill import DEFAULT_DELAY, backfill_signatures
+
+                try:
+                    bf = backfill_signatures(db, per_file_delay=DEFAULT_DELAY if backfill_delay is None else backfill_delay,
+                                             should_stop=lambda: ctx.stop_requested)
+                    extra_out["identity"] = {
+                        "signatures": {"signed": bf.signed, "skipped": bf.skipped, "remaining": bf.remaining,
+                                       "kib_read": bf.bytes_read // 1024, "seconds": bf.seconds,
+                                       "paired": bf.paired, "carried": sum(1 for c in bf.carries if c.carried)}
+                    }
+                except Exception as exc:  # noqa: BLE001
+                    _log.exception("Rescan: the signature backfill failed")
+                    extra_out["identity"] = {"signatures": {"error": str(exc) or type(exc).__name__}}
             if renames is not None:
                 ctx.check()
                 try:
@@ -355,6 +635,8 @@ class _Recorded:
         self.out: Dict[str, Any] = {"renamed": 0}
         self.errors: List[str] = []
         self.any = False
+        self.any_whole_root = False
+        self.series_changed = False
 
     def add(self, db: Any, one: Any) -> None:
         from ..scanner import record_library_scan
@@ -366,6 +648,10 @@ class _Recorded:
             self.errors.append(str(exc) or type(exc).__name__)
             return
         self.any = True
+        if not getattr(one, "folders_only", False):
+            self.any_whole_root = True
+        if getattr(one, "series_changed", False) or renamed:
+            self.series_changed = True
         self.out["renamed"] += len(renamed)
         rep = getattr(one, "identity", None)
         if rep is not None:
@@ -376,18 +662,20 @@ class _Recorded:
                 self.out[key] = self.out.get(key, 0) + value
 
     def finish(self, db: Any, ctx: JobContext, backfill: bool, delay: Optional[float]) -> Dict[str, Any]:
-        """MangaPixer's pairing once, then the signature backfill (counts for the log)."""
+        """MangaPixer's pairing once (when a whole root ran or a series row changed), then the signature backfill
+        (counts for the log)."""
         if not self.any:
             return {"error": "; ".join(self.errors) or "nothing recorded"}
         out = dict(self.out)
         if self.errors:
             out["errors"] = list(self.errors)
-        from ..scanner import refresh_mangapixer_pairing
+        if self.any_whole_root or self.series_changed:
+            from ..scanner import refresh_mangapixer_pairing
 
-        try:
-            refresh_mangapixer_pairing(db)
-        except Exception:  # noqa: BLE001 - the scan is recorded; the daily sync pairs again
-            _log.warning("Rescan: pairing the roots with MangaPixer's libraries failed", exc_info=True)
+            try:
+                refresh_mangapixer_pairing(db)
+            except Exception:  # noqa: BLE001 - the scan is recorded; the daily sync pairs again
+                _log.warning("Rescan: pairing the roots with MangaPixer's libraries failed", exc_info=True)
         if backfill:
             ctx.check()
             from ..identity.backfill import DEFAULT_DELAY, backfill_signatures

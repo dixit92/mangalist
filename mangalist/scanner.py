@@ -19,6 +19,7 @@ between roots are still carried.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import stat
@@ -26,7 +27,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Collection, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Collection, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from .classifier import annotate_file, classify, parse_folder_name
 from .models import FileHit, MangaEntry
@@ -442,6 +443,17 @@ def root_is_empty(folder: Path) -> bool:
 #: A root scan's error when the library's folder is empty but the database knows series in it (owner, 2026-10-16,
 #: question 71: "add a guard"): an unmounted share looks exactly like an empty library.
 OFFLINE_EMPTY = "the folder is empty - is the share mounted? Nothing was changed"
+
+#: Bump whenever archive-name parsing or classification rules change so the next periodic rescan runs a full parse
+#: across every root instead of relying on the stat-only diff pass (stored in ``meta`` under :data:`PARSER_VERSION_META`).
+PARSER_VERSION = "1"
+PARSER_VERSION_META = "scanner.parser_version"
+ROOT_SCHEME_META = "scanner.root_scheme."
+KIND_HINTS_META = "scanner.kind_hints."
+
+
+class OfflineRootError(NotADirectoryError):
+    """A root's folder is empty while the database knows present series in it (likely an unmounted share)."""
 
 
 def _known_series(db, root_id: Optional[int]) -> int:
@@ -924,6 +936,97 @@ def _root_of(db, root_id: int):
         return None
 
 
+def _norm_scheme(scheme: Optional[str]) -> str:
+    return scheme.strip() if isinstance(scheme, str) else ""
+
+
+def root_has_coverage(db, root_id: Optional[int]) -> bool:
+    """True when *root_id* has had at least one whole-root scan recorded (``identity.covered.<root_id>`` in ``meta``)."""
+    if db is None or root_id is None or not hasattr(db, "get_meta"):
+        return False
+    try:
+        from .identity.moves import COVERED_META
+
+        return bool(db.get_meta(f"{COVERED_META}{root_id}"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def recorded_root_scheme(db, root_id: Optional[int]) -> Optional[str]:
+    """The naming scheme last full-parsed for *root_id* (None when never recorded)."""
+    if db is None or root_id is None or not hasattr(db, "get_meta"):
+        return None
+    try:
+        return db.get_meta(f"{ROOT_SCHEME_META}{root_id}")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def root_scheme_changed(db, root) -> bool:
+    """True when *root*'s naming scheme differs from the one last full-parsed (or was never recorded)."""
+    rid = getattr(root, "id", None)
+    if db is None or rid is None:
+        return False
+    stored = recorded_root_scheme(db, rid)
+    if stored is None:
+        return True
+    return stored != _norm_scheme(getattr(root, "naming_scheme", None))
+
+
+def _read_recorded_kind_hints(db, root_id: Optional[int]) -> Optional[Dict[str, str]]:
+    if db is None or root_id is None or not hasattr(db, "get_meta"):
+        return None
+    try:
+        raw = db.get_meta(f"{KIND_HINTS_META}{root_id}")
+        if raw is None:
+            return None
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            return {str(k): str(v) for k, v in data.items() if v}
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _write_recorded_kind_hints(db, root_id: Optional[int], rows: Mapping[str, Any],
+                               scope: Optional[Iterable[str]]) -> None:
+    if db is None or root_id is None or not hasattr(db, "set_meta"):
+        return
+    from .store.series import in_scope
+
+    try:
+        if scope is None:
+            hints = {rel: row.kind_hint for rel, row in rows.items()
+                     if getattr(row, "status", "present") == "present" and row.kind_hint}
+        else:
+            existing = _read_recorded_kind_hints(db, root_id)
+            if existing is None:
+                hints = {rel: row.kind_hint for rel, row in rows.items()
+                         if getattr(row, "status", "present") == "present" and row.kind_hint}
+            else:
+                hints = {rel: val for rel, val in existing.items() if not in_scope(rel, scope)}
+                for rel, row in rows.items():
+                    if getattr(row, "status", "present") == "present" and row.kind_hint and in_scope(rel, scope):
+                        hints[rel] = row.kind_hint
+        db.set_meta(f"{KIND_HINTS_META}{root_id}", json.dumps(hints, sort_keys=True))
+    except Exception:  # noqa: BLE001
+        _log.debug("Storing recorded kind hints for root %s failed", root_id, exc_info=True)
+
+
+def _update_single_kind_hint_meta(db, root_id: int, rel_path: str, kind: Optional[str]) -> None:
+    existing = _read_recorded_kind_hints(db, root_id)
+    if existing is None:
+        return
+    if kind:
+        existing[rel_path] = kind
+    else:
+        existing.pop(rel_path, None)
+    try:
+        db.set_meta(f"{KIND_HINTS_META}{root_id}", json.dumps(existing, sort_keys=True))
+    except Exception:  # noqa: BLE001
+        _log.debug("Updating recorded kind hint for %s in root %s failed", rel_path, root_id, exc_info=True)
+
+
 def _record_units(db, rs: RootScan, scheme: Optional[str] = None) -> None:
     from .inventory import units_of_entry
     from .store.series import in_scope
@@ -942,6 +1045,12 @@ def _record_units(db, rs: RootScan, scheme: Optional[str] = None) -> None:
         if row.status == "missing" and row.id not in by_series and in_scope(row.rel_path, rs.scope):
             by_series[row.id] = {}
     db.sync_units(by_series)
+    _write_recorded_kind_hints(db, rs.root_id, rows, rs.scope)
+    if rs.scope is None and rs.root_id is not None and hasattr(db, "set_meta"):
+        try:
+            db.set_meta(f"{ROOT_SCHEME_META}{rs.root_id}", _norm_scheme(scheme))
+        except Exception:  # noqa: BLE001
+            _log.debug("Storing recorded scheme for root %s failed", rs.root_id, exc_info=True)
 
 
 def answer_series_kind(db, entry: MangaEntry, kind: Optional[str]) -> bool:
@@ -960,6 +1069,7 @@ def answer_series_kind(db, entry: MangaEntry, kind: Optional[str]) -> bool:
         return False
     row = db.get_series(*located)
     db.sync_units({row.id: units_of_entry(entry)})
+    _update_single_kind_hint_meta(db, located[0], located[1], k)
     _log.info("Series kind answered: %s is %s", Path(entry.folder).name, k or "not set (answer forgotten)")
     return True
 
@@ -1106,3 +1216,333 @@ def journal_folders_since(db, mark: Optional[JournalMark]) -> Tuple[List[str], J
                                  (int(mark[0]), str(mark[1]))):
                 paths.extend(p for p in (r["src"], r["dst"]) if p)
     return paths, now
+
+
+# --- stat-only diff pass & selective scanning (Stage 2) ----------------------------------------------------------
+
+def _stat_top_folder(root_folder: Path, folder: Path, ex: _Excl) -> Tuple[Dict[str, Tuple[int, int]], Set[str]]:
+    """Stat-only mirror of :func:`_scan_top_folder`: returns ``({archive rel_path: (size, mtime_ns)},
+    {series rel_path})`` using the scanner's own walk rules (exclusions, symlinks, ``MAX_DEPTH``, unit subfolders,
+    franchise subseries) with zero archive-name parsing."""
+    tree = _scan_dir_tree(folder, max_depth=MAX_DEPTH, ex=ex, top_level=True, mtime=0.0)
+    subseries_nodes: List[_DirNode] = []
+    has_unit_archive = False
+    for sub in tree.subdirs:
+        if not sub.has_any_archive:
+            continue
+        if _is_unit_subfolder(sub.name):
+            has_unit_archive = True
+            continue
+        subseries_nodes.append(sub)
+    has_direct = bool(tree.files) or (bool(subseries_nodes) and has_unit_archive)
+
+    archives: Dict[str, Tuple[int, int]] = {}
+
+    def collect(node: _DirNode, depth: int, skip_subs: Set[int]) -> None:
+        if depth > MAX_DEPTH:
+            return
+        for f in node.files:
+            if f.mtime_ns is None:
+                continue
+            rel = rel_posix(f.path, root_folder)
+            if rel and not rel.startswith(".."):
+                archives[rel] = (int(f.size), int(f.mtime_ns))
+        if depth < MAX_DEPTH:
+            for sub in node.subdirs:
+                if id(sub) in skip_subs:
+                    continue
+                collect(sub, depth + 1, skip_subs)
+
+    series_rels: Set[str] = set()
+    if not has_direct and subseries_nodes:
+        for sub in subseries_nodes:
+            series_rels.add(rel_posix(folder / sub.name, root_folder))
+            collect(sub, 0, set())
+    elif has_direct and subseries_nodes:
+        series_rels.add(rel_posix(folder, root_folder))
+        skip = {id(sub) for sub in subseries_nodes}
+        collect(tree, 0, skip)
+        for sub in subseries_nodes:
+            series_rels.add(rel_posix(folder / sub.name, root_folder))
+            collect(sub, 0, set())
+    else:
+        series_rels.add(rel_posix(folder, root_folder))
+        collect(tree, 0, set())
+    return archives, series_rels
+
+
+def changed_top_folders(
+    root,
+    db,
+    *,
+    progress: Optional[Callable[[int, int, str], None]] = None,
+    elsewhere: Collection[Tuple[str, int]] = (),
+) -> Set[str]:
+    """Stat-only diff pass for one ``store.Root``-like object against *db*: walk *root* using the scanner's own
+    exclusions, hidden-folder and depth rules without parsing any archive names, compare archive paths, sizes and
+    mtimes against present ``archives`` rows (plus new/vanished top-level folders, franchise structure changes, and
+    changed stored ``kind_hint`` answers), and return the set of dirty direct-child folder names.
+
+    Both sides of a rename or move are detected automatically (the vanished old name is in the database but not on
+    disk; the new name is on disk but not in the database). On a settled database returns an empty set with zero
+    false positives.
+
+    Raises :class:`OfflineRootError` (a :class:`NotADirectoryError` subclass) if the root folder is empty (or holds
+    only hidden entries) while the database knows present series in it and they did not move away (the offline-share
+    guard), and :class:`NotADirectoryError` if the root is missing or cannot be read.
+    """
+    from .store.series import top_of
+
+    folder = Path(root.path)
+    try:
+        folder = folder.resolve()
+    except OSError:
+        pass
+    if not folder.is_dir():
+        raise NotADirectoryError(f"Not a directory: {folder}")
+    try:
+        with os.scandir(folder) as it:
+            entries_in_root = list(it)
+    except OSError as exc:
+        raise NotADirectoryError(f"Cannot read {folder}: {exc}") from exc
+
+    rid = getattr(root, "id", None)
+    empty = all(e.name.startswith(".") for e in entries_in_root)
+    if empty and _known_series(db, rid) and not _moved_away(db, rid, elsewhere):
+        name = getattr(root, "name", "") or str(folder)
+        _log.warning("Diff pass: the folder of root %s (%s) is empty but its series are known - is the share "
+                     "mounted? Nothing recorded", name, folder)
+        raise OfflineRootError(OFFLINE_EMPTY)
+
+    top = _Excl(_as_exclusion_set(getattr(root, "exclusions", None)), "")
+    disk_top_names: Set[str] = set()
+    for entry in entries_in_root:
+        try:
+            is_dir = entry.is_dir()
+        except OSError:
+            continue
+        if is_dir and not entry.name.startswith(".") and not top.hides(entry.name, True):
+            disk_top_names.add(entry.name)
+
+    db_series_by_top: Dict[str, Set[str]] = {}
+    db_archives_by_top: Dict[str, Dict[str, Tuple[int, int]]] = {}
+    current_hints: Dict[str, str] = {}
+    if db is not None and rid is not None:
+        with db.connect() as con:
+            for r in con.execute(
+                "SELECT rel_path, kind_hint FROM series WHERE root_id = ? AND status = 'present'", (rid,)
+            ):
+                rel = r["rel_path"]
+                if not rel:
+                    continue
+                db_series_by_top.setdefault(top_of(rel), set()).add(rel)
+                if r["kind_hint"]:
+                    current_hints[rel] = r["kind_hint"]
+            for r in con.execute(
+                "SELECT rel_path, size, mtime_ns FROM archives WHERE root_id = ? AND status = 'present'", (rid,)
+            ):
+                rel = r["rel_path"]
+                if not rel:
+                    continue
+                db_archives_by_top.setdefault(top_of(rel), {})[rel] = (int(r["size"]), int(r["mtime_ns"]))
+
+    db_top_names = set(db_series_by_top) | set(db_archives_by_top)
+    dirty: Set[str] = (disk_top_names - db_top_names) | (db_top_names - disk_top_names)
+
+    stored_hints = _read_recorded_kind_hints(db, rid)
+    if stored_hints is not None:
+        for rel in set(current_hints) | set(stored_hints):
+            if current_hints.get(rel) != stored_hints.get(rel):
+                dirty.add(top_of(rel))
+
+    ordered = sorted(disk_top_names, key=str.lower)
+    total = len(ordered)
+    for i, name in enumerate(ordered, start=1):
+        if progress:
+            progress(i - 1, total, name)
+        if name in dirty:
+            continue
+        disk_archives, disk_series = _stat_top_folder(folder, folder / name, top.child(name))
+        if (disk_archives != db_archives_by_top.get(name, {})
+                or disk_series != db_series_by_top.get(name, set())):
+            dirty.add(name)
+    if progress:
+        progress(total, total, "")
+    return dirty
+
+
+def scan_changed(
+    roots: Sequence,
+    db,
+    *,
+    progress: Optional[Callable[[int, int, str], None]] = None,
+    on_start: Optional[Callable[[int, int, str], None]] = None,
+    on_root: Optional[Callable[[RootScan, List[tuple]], None]] = None,
+    on_wait: Optional[Callable[[], None]] = None,
+    extra_scopes: Optional[Mapping[int, Optional[Iterable[str]]]] = None,
+    pair: bool = True,
+    widen: bool = True,
+) -> LibraryScan:
+    """Run :func:`changed_top_folders` over *roots* (unioning any *extra_scopes*, e.g. from the journal watermark),
+    optionally widen long folder lists via :func:`widen_scopes`, and scan + record only the dirty folders via
+    :func:`scan_and_record_library`.
+
+    Clean roots (0 dirty folders) are neither parsed nor rewritten; unreadable or offline-empty roots report their
+    error without touching the database. If an offline-empty root had all its series moved into another root scanned
+    in the same call, it is re-checked and recorded after the destination root so identity carries over.
+    """
+    roots = list(roots)
+    slots: List[Optional[RootScan]] = [None] * len(roots)
+    dirty_indices: List[int] = []
+    dirty_scopes: Scopes = {}
+    offline_indices: List[int] = []
+
+    for idx, root in enumerate(roots):
+        rid = getattr(root, "id", None)
+        name = getattr(root, "name", "") or str(root.path)
+        folder = Path(root.path)
+        try:
+            folder = folder.resolve()
+        except OSError:
+            pass
+        has_extra = extra_scopes is not None and rid in extra_scopes
+        extra = extra_scopes.get(rid) if has_extra else None
+        if has_extra and extra is None:
+            dirty_indices.append(idx)
+            dirty_scopes[rid] = None
+            continue
+        try:
+            dirty = changed_top_folders(root, db, progress=progress)
+        except OfflineRootError as exc:
+            slots[idx] = RootScan(root_id=rid, root_name=name, folder=folder,
+                                  error=str(exc) or OFFLINE_EMPTY, offline=True)
+            offline_indices.append(idx)
+            continue
+        except (OSError, NotADirectoryError) as exc:
+            slots[idx] = RootScan(root_id=rid, root_name=name, folder=folder, error=str(exc))
+            continue
+        combined = set(dirty) | set(extra or ())
+        if combined:
+            dirty_indices.append(idx)
+            dirty_scopes[rid] = combined
+        else:
+            slots[idx] = RootScan(root_id=rid, root_name=name, folder=folder, scope=frozenset())
+
+    result = LibraryScan()
+    recorded = False
+    if dirty_indices:
+        dirty_roots = [roots[i] for i in dirty_indices]
+        effective = widen_scopes(db, dirty_scopes) if widen else dirty_scopes
+        sub = scan_and_record_library(
+            dirty_roots, db, progress=progress, on_start=on_start, on_root=on_root,
+            scopes=effective, on_wait=on_wait, pair=False,
+        )
+        for idx, rs in zip(dirty_indices, sub.roots):
+            slots[idx] = rs
+            if not rs.error and rs.root_id is not None:
+                recorded = True
+        result.loose.extend(sub.loose)
+        result.renamed.extend(sub.renamed)
+        result.series_changed = result.series_changed or sub.series_changed
+        result.identity = sub.identity
+
+    for idx in offline_indices:
+        rs = slots[idx]
+        if rs is not None and rs.offline and db is not None and _moved_away(db, rs.root_id):
+            retry_sub = scan_and_record_library(
+                [roots[idx]], db, progress=progress, on_root=on_root, on_wait=on_wait, pair=False,
+            )
+            if retry_sub.roots:
+                slots[idx] = retry_sub.roots[0]
+                if not retry_sub.roots[0].error and retry_sub.roots[0].root_id is not None:
+                    recorded = True
+            result.loose.extend(retry_sub.loose)
+            result.renamed.extend(retry_sub.renamed)
+            result.series_changed = result.series_changed or retry_sub.series_changed
+            if retry_sub.identity is not None:
+                result.identity = retry_sub.identity
+
+    result.roots = [rs for rs in slots if rs is not None]
+    if recorded and pair and (not result.folders_only or result.series_changed or result.renamed):
+        try:
+            refresh_mangapixer_pairing(db)
+        except Exception:  # noqa: BLE001 - the scan is recorded; the daily sync pairs again
+            _log.warning("Pairing the roots with MangaPixer's libraries failed", exc_info=True)
+    return result
+
+
+@dataclass
+class RootsChangePlan:
+    """What needs to be rescanned after Settings > Library edits the roots (Qt-free)."""
+
+    scan_roots: List[Any] = field(default_factory=list)
+    scopes: Scopes = field(default_factory=dict)
+    removed_ids: Set[int] = field(default_factory=set)
+    fallback_all: bool = False
+    rename_counts_changed: bool = False
+
+
+def plan_roots_changed(before: Optional[Sequence], after: Sequence, db=None) -> RootsChangePlan:
+    """Compare *before* and *after* root lists to decide the smallest scan needed:
+
+    - New root added -> full-parse only the new root.
+    - Root path or naming scheme changed -> full-parse only that root.
+    - Root exclusion list changed -> stat-only diff pass (:func:`changed_top_folders`) on that root to scan only the
+      affected folders (or full-parse that root if it has no prior coverage or cannot be diffed).
+    - Root removed / display name / enforce_naming / order changed -> no filesystem scan needed.
+    - Missing snapshot, roots without ids, or no detectable difference despite ``roots_changed`` -> ``fallback_all``.
+    """
+    if before is None:
+        return RootsChangePlan(fallback_all=True)
+    before_list, after_list = list(before), list(after)
+    if any(getattr(r, "id", None) is None for r in before_list) or any(getattr(r, "id", None) is None for r in after_list):
+        return RootsChangePlan(fallback_all=True)
+
+    before_by_id = {r.id: r for r in before_list}
+    after_by_id = {r.id: r for r in after_list}
+    plan = RootsChangePlan(removed_ids=set(before_by_id) - set(after_by_id))
+    any_change = bool(plan.removed_ids)
+
+    for r in after_list:
+        if r.id not in before_by_id:
+            plan.scan_roots.append(r)
+            plan.scopes[r.id] = None
+            any_change = True
+            continue
+        old = before_by_id[r.id]
+        if (old.path != r.path
+                or _norm_scheme(getattr(old, "naming_scheme", None)) != _norm_scheme(getattr(r, "naming_scheme", None))):
+            plan.scan_roots.append(r)
+            plan.scopes[r.id] = None
+            any_change = True
+            continue
+        if list(getattr(old, "exclusions", None) or []) != list(getattr(r, "exclusions", None) or []):
+            any_change = True
+            if db is None or not root_has_coverage(db, r.id):
+                plan.scan_roots.append(r)
+                plan.scopes[r.id] = None
+            else:
+                try:
+                    dirty = changed_top_folders(r, db)
+                except (OSError, NotADirectoryError):
+                    plan.scan_roots.append(r)
+                    plan.scopes[r.id] = None
+                else:
+                    if dirty:
+                        plan.scan_roots.append(r)
+                        plan.scopes[r.id] = set(dirty)
+            continue
+        if getattr(old, "enforce_naming", None) != getattr(r, "enforce_naming", None):
+            plan.rename_counts_changed = True
+            any_change = True
+        if ((getattr(old, "name", None), getattr(old, "position", None),
+             getattr(old, "origin_hint", None), getattr(old, "staging_folder", None),
+             getattr(old, "auto_mode", None))
+                != (getattr(r, "name", None), getattr(r, "position", None),
+                    getattr(r, "origin_hint", None), getattr(r, "staging_folder", None),
+                    getattr(r, "auto_mode", None))):
+            any_change = True
+
+    if not any_change and not plan.scan_roots:
+        plan.fallback_all = True
+    return plan

@@ -49,6 +49,7 @@ from ..scanner import (
     folder_scopes,
     journal_mark,
     merge_scopes,
+    plan_roots_changed,
     scan_and_record_library,
     series_scopes,
     widen_scopes,
@@ -934,30 +935,36 @@ class MainWindow(QMainWindow):
             prefixes_before = renamer.skip_prefixes(self._db)
         except Exception:  # noqa: BLE001
             prefixes_before = ()
+        try:
+            roots_before = list(self._roots())
+        except Exception:  # noqa: BLE001
+            roots_before = None
         result = lanes.open_settings_function()(self, self._db, self._volumes_backend, section or None)
-        self._apply_settings_result(result, before)
+        scanned = self._apply_settings_result(result, before, roots_before=roots_before)
         try:
             prefixes_after = renamer.skip_prefixes(self._db)
         except Exception:  # noqa: BLE001
             prefixes_after = prefixes_before
-        if prefixes_after != prefixes_before and not getattr(result, "roots_changed", False):
+        if prefixes_after != prefixes_before and not scanned:
             self._count_rename_pending()
         if self._download_tab is not None and callable(getattr(self._download_tab, "refresh_extension_notice", None)):
             self._download_tab.refresh_extension_notice()
 
-    def _apply_settings_result(self, result, carry_before: int = 0) -> None:
+    def _apply_settings_result(self, result, carry_before: int = 0, *,
+                               roots_before: Optional[Sequence[Root]] = None) -> bool:
         """After the Settings dialog: re-read the settings it may have written, then rescan / re-read MangaPixer /
-        reload the downloads as it says."""
+        reload the downloads as it says. Returns True when a rescan was started."""
         self._cfg = config.load()           # every change this window makes is saved at once: nothing is lost
         if result is None:
-            return
+            return False
         changed = [name for name, flag in (("roots", "roots_changed"), ("MangaPixer", "mangapixer_changed"),
                                            ("downloads", "downloads_changed")) if getattr(result, flag, False)]
         _log.info("Settings closed%s", f"; changed: {', '.join(changed)}" if changed else "")
         if getattr(result, "mangapixer_changed", False):
             self._after_mangapixer_changed(carry_before)
+        scanned = False
         if getattr(result, "roots_changed", False):
-            self._after_roots_changed(rescan=True)
+            scanned = self._after_roots_changed(rescan=True, before=roots_before)
             self._refresh_auto_modes(force=True)            # a library's default mode may have changed
         if getattr(result, "downloads_changed", False) and self._volumes is not None:
             self._volumes.refresh_records()
@@ -967,6 +974,7 @@ class MainWindow(QMainWindow):
                 self._download_tab.refresh_source_label()
             if callable(getattr(self._download_tab, "reload_found", None)):
                 self._download_tab.reload_found()
+        return scanned
 
     def _on_details_toggled(self, visible: bool) -> None:
         self._cfg[self._CFG_DETAILS] = visible
@@ -2227,12 +2235,43 @@ class MainWindow(QMainWindow):
         chapter belongs to (mangalist.volume_contents; read once per scan)."""
         return wanted.inventory_of(entry, self._mp_item_for(entry), self._recorded.of(entry.folder))
 
-    def _after_roots_changed(self, rescan: bool = False) -> None:
+    def _after_roots_changed(self, rescan: bool = False,
+                             before: Optional[Sequence[Root]] = None) -> bool:
+        """Refresh the library picker and, when *rescan* is True, scan only what actually changed:
+        a newly added root scans only that root, a naming-scheme or path change full-parses only that root, and a
+        changed exclusion list runs the stat-only diff pass to scan only the affected folders (widening to all roots
+        only when no before-snapshot is available or the change cannot be narrowed). Returns True when a scan started."""
         self._show_roots()
-        if rescan and self._roots():
+        after = self._roots()
+        if not rescan:
+            if after and self._model.rowCount():
+                self._status_label.setText("Library folders changed - Rescan to apply")
+            return False
+        if not after:
+            self._forget_vanished_roots()
+            self._refresh_derived()
+            self._update_missing_count()
+            return False
+        plan = plan_roots_changed(before, after, self._db)
+        if plan.removed_ids:
+            self._forget_vanished_roots()
+        if plan.fallback_all:
             self._start_scan()
-        elif self._roots() and self._model.rowCount():
-            self._status_label.setText("Library folders changed - Rescan to apply")
+            return True
+        if plan.scan_roots:
+            if any(v is not None for v in plan.scopes.values()):
+                self._start_scan(plan.scan_roots, plan.scopes)
+            else:
+                self._start_scan(plan.scan_roots)
+            return True
+        if plan.removed_ids:
+            self._refresh_derived()
+            self._update_missing_count()
+            self._count_duplicate_files()
+            self._count_rename_pending()
+        elif plan.rename_counts_changed:
+            self._count_rename_pending()
+        return False
 
     def _on_rescan(self) -> None:
         """The Rescan button: the library the picker shows (owner, 2026-10-10), else every library folder."""
