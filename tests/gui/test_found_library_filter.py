@@ -127,6 +127,8 @@ def test_the_picked_library_is_named_after_to_get_and_found_lists_only_its_findi
     tab.set_library(TWO, "Shelf Two")
     assert [f.id for f in tab.found.shown()] == [4] and tab.group_chips[GROUP_FOUND].count == 1
     assert [name for name, _c in left_rows(tab)[1]] == ["Gamma Tales"]
+    tab.set_library(TWO, "Shelf 2")                     # renamed in Settings: both pills follow
+    assert tab.library_label.text() == "Shelf 2" and tab.found.library_pill.text() == "Shelf 2"
 
     tab.set_library(None, "All libraries")             # the picker's All libraries: every finding, named in To get
     assert tab.library_label.text() == "All libraries" and tab.found.library_pill.isHidden()

@@ -1143,7 +1143,7 @@ class DownloadTab(QWidget):
         while none is picked; '' hides it - one library). Found follows it as the To get groups do (owner, 2026-12-07);
         the To get list itself comes scoped from the window (:meth:`set_wanted`)."""
         name = (name or "").strip()
-        changed = root_id != self._library
+        changed = (root_id, name) != (self._library, self._library_name)      # (a renamed library: its pill in Found)
         self._library, self._library_name = root_id, name
         self.library_label.setText(name)
         self.library_label.setVisible(bool(name))
