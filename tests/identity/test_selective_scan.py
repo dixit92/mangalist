@@ -52,7 +52,7 @@ def dump(store_: store.Store) -> dict:
     sid = {r["id"]: r["rel_path"] for r in con.execute("SELECT id, rel_path FROM series")}
     root = {r["id"]: r["name"] for r in con.execute("SELECT id, name FROM roots")}
     out = {
-        "series": sorted(json.dumps([root[r["root_id"]], r["rel_path"], r["fingerprint"], r["n_archives"], r["status"],
+        "series": sorted(json.dumps([root[r["root_id"]], r["rel_path"], r["n_archives"], r["status"],
                                      r["kind_hint"], r["mu_id"]]) for r in con.execute("SELECT * FROM series")),
         "archives": sorted(json.dumps([root[r["root_id"]], r["rel_path"], sid.get(r["series_id"]), r["size"],
                                        r["status"], r["signature"]]) for r in con.execute("SELECT * FROM archives")),

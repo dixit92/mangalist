@@ -209,7 +209,7 @@ def test_schema_11_adds_the_cache_and_the_dismissals_to_a_schema_10_database(tmp
     con.commit()
     con.close()
     st = store.Store(path, import_legacy=False)
-    assert st.schema_version() == 11 == schema.SCHEMA_VERSION
+    assert st.schema_version() == schema.SCHEMA_VERSION >= 11
     assert [r.name for r in st.list_roots()] == ["M"]
     with st.connect() as c:
         tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}

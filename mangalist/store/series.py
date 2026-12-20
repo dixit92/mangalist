@@ -1,9 +1,8 @@
-"""Series rows: root-relative identity, folder fingerprint, MangaUpdates identity, and the journal re-link of a
-moved series folder. A folder renamed or moved by hand is recognised by its archives (:mod:`mangalist.identity`)."""
+"""Series rows: root-relative identity, MangaUpdates identity, and the journal re-link of a moved series folder.
+A folder renamed or moved by hand is recognised by its archives (:mod:`mangalist.identity`)."""
 
 from __future__ import annotations
 
-import hashlib
 import os
 import sqlite3
 from dataclasses import dataclass, field
@@ -14,29 +13,12 @@ from .db import utcnow
 from .exclusions import rel_posix
 from .schema import SERIES_KIND_HINTS
 
-FINGERPRINT_VERSION = "v1"
-
-
-def folder_fingerprint(sizes: Iterable[int]) -> Optional[str]:
-    """A series folder's fingerprint: the multiset of its archive sizes.
-
-    Names are left out on purpose, so renaming the folder (or the files inside it) keeps the
-    fingerprint; adding, removing or changing an archive changes it. ``None`` for a folder without
-    archives (nothing to recognise it by).
-    """
-    ordered = sorted(int(s) for s in sizes)
-    if not ordered:
-        return None
-    digest = hashlib.sha256(",".join(map(str, ordered)).encode("ascii")).hexdigest()[:32]
-    return f"{FINGERPRINT_VERSION}:{len(ordered)}:{digest}"
-
 
 @dataclass
 class Series:
     id: int
     root_id: int
     rel_path: str
-    fingerprint: Optional[str]
     n_archives: int
     mu_id: Optional[int]
     mu_confirmed: bool
@@ -52,7 +34,6 @@ class SeriesSeen:
     """One series folder found by a scan."""
 
     rel_path: str
-    fingerprint: Optional[str]
     n_archives: int
 
 
@@ -65,7 +46,7 @@ class ScanRecord:
 
 
 def _row(r: sqlite3.Row) -> Series:
-    return Series(id=r["id"], root_id=r["root_id"], rel_path=r["rel_path"], fingerprint=r["fingerprint"],
+    return Series(id=r["id"], root_id=r["root_id"], rel_path=r["rel_path"],
                   n_archives=r["n_archives"], mu_id=r["mu_id"], mu_confirmed=bool(r["mu_confirmed"]),
                   status=r["status"], first_seen_at=r["first_seen_at"], last_seen_at=r["last_seen_at"],
                   kind_hint=r["kind_hint"] if "kind_hint" in r.keys() else None,
@@ -126,15 +107,13 @@ class SeriesMixin:
         walked, resolved). *scope*: the root's direct children the scan read (a folder-level scan); only rows below
         them can be missing or let go - None (a whole root) judges every row of the root.
 
-        - A known folder: fingerprint / count / last seen refreshed.
+        - A known folder: count / last seen refreshed.
         - New folders: new rows. Vanished folders: kept, marked ``missing`` (``missing_since`` set) - unless the root
           now EXCLUDES the folder (the owner chose not to track it; owner 2026-10-09: excluding must not ask "missing,
           forget it?"): the row is let go like a forget, but the folder's MangaUpdates link and examined mark stay,
           so lifting the exclusion brings the series back as it was. A series with download records stays missing.
           Whether a vanished series moved is decided by its archives, across all roots
           (:mod:`mangalist.identity`), after this.
-        - No re-link here any more: the folder fingerprint (the multiset of archive sizes) is still stored,
-          but sizes alone never pair (schema 4 replaced the fingerprint re-link by the archive identity).
         - Every present row takes its MangaUpdates identity (id + confirmed) from the links cache.
         """
         seen = {s.rel_path: s for s in seen}
@@ -150,12 +129,12 @@ class SeriesMixin:
 
             for s in seen.values():
                 if s.rel_path in rows:
-                    con.execute("UPDATE series SET fingerprint=?, n_archives=?, status='present', last_seen_at=?,"
-                                " missing_since=NULL WHERE id=?", (s.fingerprint, s.n_archives, now, rows[s.rel_path].id))
+                    con.execute("UPDATE series SET n_archives=?, status='present', last_seen_at=?,"
+                                " missing_since=NULL WHERE id=?", (s.n_archives, now, rows[s.rel_path].id))
                 else:
-                    con.execute("INSERT INTO series (root_id, rel_path, fingerprint, n_archives, status,"
-                                " first_seen_at, last_seen_at) VALUES (?,?,?,?, 'present', ?, ?)",
-                                (root_id, s.rel_path, s.fingerprint, s.n_archives, now, now))
+                    con.execute("INSERT INTO series (root_id, rel_path, n_archives, status,"
+                                " first_seen_at, last_seen_at) VALUES (?,?,?, 'present', ?, ?)",
+                                (root_id, s.rel_path, s.n_archives, now, now))
                     rec.added.append(s.rel_path)
             for s in gone:
                 if excl and excl.excludes(s.rel_path, True) and not con.execute(
@@ -179,12 +158,11 @@ class SeriesMixin:
     def ensure_series(self, root_id: int, rel_path: str) -> Series:
         """The series row of a folder that exists but has not been scanned yet (Add a series: the owner's new empty
         folder), made 'present' with no archives; the existing row when there is one. The next scan refreshes it like
-        any other (fingerprint, count, last seen), so the id the Suwayomi choice and the other per-series settings
-        hang on is there from the start."""
+        any other (count, last seen), so the id the per-series settings hang on is there from the start."""
         now = utcnow()
         with self.connect() as con:
-            con.execute("INSERT OR IGNORE INTO series (root_id, rel_path, fingerprint, n_archives, status,"
-                        " first_seen_at, last_seen_at) VALUES (?,?,NULL,0,'present',?,?)",
+            con.execute("INSERT OR IGNORE INTO series (root_id, rel_path, n_archives, status,"
+                        " first_seen_at, last_seen_at) VALUES (?,?,0,'present',?,?)",
                         (root_id, rel_path, now, now))
         row = self.get_series(root_id, rel_path)
         if row is None:
@@ -298,6 +276,5 @@ def seen_from_entries(root_dir: Path, entries: Iterable) -> List[SeriesSeen]:
         rel = rel_posix(Path(e.folder), Path(root_dir))
         if not rel or rel.startswith(".."):
             continue
-        sizes = [f.size for f in e.files]
-        out[rel] = SeriesSeen(rel, folder_fingerprint(sizes), len(sizes))
+        out[rel] = SeriesSeen(rel, len(e.files))
     return list(out.values())

@@ -141,7 +141,7 @@ def test_the_job_is_skipped_while_off_and_clears_by_the_chosen_period(db, tmp_pa
 
     now = datetime.now(timezone.utc)
     root = db.add_root(str(tmp_path / "lib"), "Lib")
-    db.record_scan(root.id, tmp_path / "lib", [store.SeriesSeen("S1", None, 0)])
+    db.record_scan(root.id, tmp_path / "lib", [store.SeriesSeen("S1", 0)])
     sid = db.list_series()[0].id
     for n, (status, age) in enumerate([(S.REMOVED, 20), (S.CANCELLED, 3), (S.REMOVED, 0.2), (S.FILED, 90), (S.SENT, 0)], 1):
         _record(db, status, age, n, sid, now)

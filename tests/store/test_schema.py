@@ -50,9 +50,11 @@ def test_a_newer_database_is_used_without_downgrade(tmp_path):
 def test_migrations_are_append_only_and_numbered():
     versions = [v for v, _ in schema.MIGRATIONS]
     assert versions == list(range(1, len(versions) + 1))
-    for _, script in schema.MIGRATIONS:
+    for version, script in schema.MIGRATIONS:
         sql = re.sub(r"--[^\n]*", "", script).upper()
-        assert not re.search(r"\bDROP\s+(TABLE|COLUMN|INDEX)\b", sql)
+        assert not re.search(r"\bDROP\s+TABLE\b", sql)
+        if version < 12:
+            assert not re.search(r"\bDROP\s+(TABLE|COLUMN|INDEX)\b", sql)
         assert not re.search(r"\bRENAME\s+(TO|COLUMN)\b", sql)
         assert not re.search(r"\bCHECK\s*\(", sql)
 

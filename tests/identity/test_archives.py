@@ -17,7 +17,8 @@ def test_schema_4_adds_the_identity_tables(db):
         tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         cols = {r[1] for r in con.execute("PRAGMA table_info(series)")}
     assert {"archives", "archive_moves", "series_carries", "mangapixer_carries"} <= tables
-    assert {"fingerprint", "missing_since", "kind_hint"} <= cols
+    assert {"missing_since", "kind_hint"} <= cols
+    assert "fingerprint" not in cols
 
 
 def test_a_schema_3_database_upgrades_to_4_and_keeps_its_rows(tmp_path):
@@ -33,7 +34,7 @@ def test_a_schema_3_database_upgrades_to_4_and_keeps_its_rows(tmp_path):
     st = store.Store(path, import_legacy=False)
     assert st.schema_version() == schema.SCHEMA_VERSION
     (row,) = st.list_series(1)
-    assert row.rel_path == "Old Series" and row.kind_hint == "volumes" and row.fingerprint == "v1:1:ab"
+    assert row.rel_path == "Old Series" and row.kind_hint == "volumes"
     assert row.missing_since is None and st.list_archives() == []
 
 

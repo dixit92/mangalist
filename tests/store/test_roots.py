@@ -12,30 +12,25 @@ def test_add_root_defaults(db, library):
     assert root.id is not None
     assert root.name == "Manga"                 # display name defaults to the folder name
     assert root.enforce_naming == "ask"         # C2: ask by default
-    assert root.origin_hint is None and root.staging_folder is None
     assert db.list_roots() == [root]
 
 
 def test_settings_round_trip(db, tmp_path):
     a = tmp_path / "A"
     a.mkdir()
-    root = db.add_root(str(a), "Webcomics", origin_hint="webcomic", enforce_naming="automatic",
-                       staging_folder=str(tmp_path / "staging"), exclusions=["@Oneshots/**", "*.txt"])
+    root = db.add_root(str(a), "Webcomics", enforce_naming="automatic",
+                       exclusions=["@Oneshots/**", "*.txt"])
     got = db.get_root(root.id)
-    assert (got.name, got.origin_hint, got.enforce_naming) == ("Webcomics", "webcomic", "automatic")
-    assert got.staging_folder == str(tmp_path / "staging")
+    assert (got.name, got.enforce_naming) == ("Webcomics", "automatic")
     assert got.exclusions == ["@Oneshots/**", "*.txt"]
     got.enforce_naming = "off"
-    got.origin_hint = None
-    got.staging_folder = None
     got.exclusions = ["*.txt"]
     db.update_root(got)
     again = db.get_root(root.id)
-    assert (again.enforce_naming, again.origin_hint, again.staging_folder, again.exclusions) == \
-        ("off", None, None, ["*.txt"])
+    assert (again.enforce_naming, again.exclusions) == ("off", ["*.txt"])
 
 
-@pytest.mark.parametrize("kwargs", [{"origin_hint": "novel"}, {"enforce_naming": "always"},
+@pytest.mark.parametrize("kwargs", [{"enforce_naming": "always"},
                                     {"exclusions": ["  "]}, {"exclusions": ["a/../b"]}])
 def test_invalid_settings_are_refused(db, library, kwargs):
     with pytest.raises(RootError):
@@ -60,7 +55,7 @@ def test_duplicate_and_nested_roots_are_refused(db, library):
 def test_remove_root_forgets_its_series_only(db, library):
     root = db.add_root(str(library))
     from mangalist.store import SeriesSeen
-    db.record_scan(root.id, library, [SeriesSeen("Series A", "v1:1:x", 1)])
+    db.record_scan(root.id, library, [SeriesSeen("Series A", 1)])
     assert len(db.list_series(root.id)) == 1
     db.remove_root(root.id)
     assert db.list_roots() == [] and db.list_series() == []

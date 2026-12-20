@@ -37,7 +37,7 @@ class Library:
 
     def scan(self) -> "Library":
         """Parse every added archive and store the units (what a scan leaves in the database)."""
-        self.db.record_scan(self.root.id, self.dir, [SeriesSeen(s, f"fp-{s}", len(r)) for s, r in self.files.items()])
+        self.db.record_scan(self.root.id, self.dir, [SeriesSeen(s, len(r)) for s, r in self.files.items()])
         by_series = {}
         for series, rels in self.files.items():
             sid = self.db.get_series(self.root.id, series).id
