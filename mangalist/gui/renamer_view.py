@@ -685,6 +685,10 @@ class RenamerWindow(QDialog):
         self.btn_duplicates = QPushButton("Review duplicates…")
         self.btn_duplicates.setToolTip("Two files of this series would get one name: the duplicates review shows them")
         self.btn_duplicates.clicked.connect(self._review_duplicates)
+        self.btn_align = QPushButton("Align with source…")
+        self.btn_align.setToolTip("Match held chapter titles against the active chapter source to fix numbering offsets "
+                                  "and recompute volume labels (undoable)")
+        self.btn_align.clicked.connect(self.align_with_source)
         self.btn_library = QPushButton("Rename its whole library…")
         self.btn_library.setToolTip("Done the pilot and the read marks are still there in MangaPixer? Look at the whole "
                                     "library next")
@@ -700,7 +704,7 @@ class RenamerWindow(QDialog):
         self.btn_apply.setDefault(False)
         self.btn_apply.setAutoDefault(False)
         self.btn_apply.clicked.connect(self.apply)
-        for b in (self.btn_duplicates, self.btn_library, self.btn_undo):
+        for b in (self.btn_duplicates, self.btn_align, self.btn_library, self.btn_undo):
             bar.addWidget(b)
         bar.addStretch(1)
         bar.addWidget(self.btn_close)
@@ -754,6 +758,7 @@ class RenamerWindow(QDialog):
         current = self._current_series()
         self.btn_duplicates.setVisible(current is not None and bool(current.collisions))
         self.btn_duplicates.setEnabled(not self._busy)
+        self.btn_align.setEnabled(not self._busy and current is not None and current.series_id is not None)
         self.btn_library.setEnabled(not self._busy and self._dry is not None and bool(self._dry.roots))
         self._update_selection_bar()
 
@@ -1263,6 +1268,17 @@ class RenamerWindow(QDialog):
                 top.addChild(child)
             self.notes.addTopLevelItem(top)
             top.setExpanded(len(folders) <= 20)
+        drifted = [s for s in dry.series if getattr(s, "drift_warning", None)]
+        if drifted:
+            total += len(drifted)
+            top = QTreeWidgetItem([f"Chapter numbering drift from source ({len(drifted)})", ""])
+            for s in drifted:
+                child = QTreeWidgetItem([s.title, s.drift_warning or ""])
+                child.setToolTip(0, s.folder)
+                child.setToolTip(1, s.drift_warning or "")
+                top.addChild(child)
+            self.notes.addTopLevelItem(top)
+            top.setExpanded(len(drifted) <= 20)
         self.tabs.setTabText(1, f"To check ({total})" if total else "To check")
 
     # --- file numbers & deletion (single and batch) ---------------------------------------------------------------
@@ -1296,7 +1312,7 @@ class RenamerWindow(QDialog):
         menu = QMenu(self.preview)
         act_open = menu.addAction(OPEN_FOLDER_LABEL)
         act_open.setToolTip("Show the folder this file is in")
-        act_set = act_forget = act_delete = act_dupes = None
+        act_set = act_forget = act_delete = act_dupes = act_align = None
         batch = len(targets) > 1
         target_paths = [it.data(0, ROLE_PATH) for it in targets]
         settable_paths = [it.data(0, ROLE_PATH) for it in targets
@@ -1326,6 +1342,8 @@ class RenamerWindow(QDialog):
                 act_delete.setToolTip("A stray file - a hiatus notice, an announcement page: delete it for good")
             if self._current_series() is not None:
                 act_dupes = menu.addAction("Review duplicates of this series…")
+                if self._current_series().series_id is not None:
+                    act_align = menu.addAction("Align with source…")
         chosen = self._exec_menu(menu, self.preview.viewport().mapToGlobal(pos))
         if chosen is None:
             return
@@ -1345,6 +1363,8 @@ class RenamerWindow(QDialog):
                 self.delete_file(path)
         elif chosen is act_dupes:
             self.duplicates_requested.emit(self._current_series().folder)
+        elif act_align is not None and chosen is act_align:
+            self.align_with_source()
 
     def _on_preview_double_click(self, item, _column: int) -> None:
         path = item.data(0, ROLE_PATH) if item is not None else None
@@ -1697,6 +1717,34 @@ class RenamerWindow(QDialog):
         if s is not None:
             self.duplicates_requested.emit(s.folder)
 
+    def _open_align_dialog(self, series: SeriesPreview, *, fetch_source=None) -> Optional[BatchResult]:
+        dialog = ChapterAlignDialog(
+            self._renamer,
+            series,
+            self,
+            confirm=self._confirm,
+            run=self._run,
+            fetch_source=fetch_source,
+        )
+        try:
+            dialog.exec()
+            return dialog.applied_result
+        finally:
+            dialog.deleteLater()
+
+    def align_with_source(self, *, fetch_source=None) -> Optional[BatchResult]:
+        """Open the Align with source… preview/apply dialog for the currently selected series."""
+        s = self._current_series()
+        if self._busy or s is None or s.series_id is None:
+            return None
+        result = self._open_align_dialog(s, fetch_source=fetch_source)
+        if result is not None and result.renamed > 0:
+            self._say("ok" if result.status == "applied" else "bad",
+                      result.message + (f" {result.after}" if result.after else ""))
+            self._after_change(sorted(result.root_ids) if result.root_ids else (
+                [s.root_id] if s.root_id is not None else []))
+        return result
+
     def _cleanup_on_close(self) -> None:
         call = self._call
         if call is not None and hasattr(call, "abandon"):
@@ -1728,4 +1776,243 @@ class RenamerWindow(QDialog):
             event.ignore()
             return
         self._cleanup_on_close()
+        super().closeEvent(event)
+
+
+def _fmt_align_num(val: Optional[Decimal]) -> str:
+    if val is None:
+        return "—"
+    return str(int(val)) if val == val.to_integral_value() else format(val.normalize(), "f")
+
+
+class ChapterAlignDialog(QDialog):
+    """Preview and apply source-based chapter number alignment for one series (off the UI thread; journaled undo)."""
+
+    def __init__(self, renamer, series: SeriesPreview, parent: Optional[QWidget] = None, *,
+                 confirm: Optional[Callable[[str, str], bool]] = None, run: Optional[Runner] = None,
+                 fetch_source: Optional[Callable[[int, Sequence[str]], Tuple[str, Sequence[object]]]] = None):
+        super().__init__(parent)
+        self.setObjectName("ChapterAlignDialog")
+        self.setWindowTitle(f"Align with source: {series.title}")
+        self.resize(980, 580)
+        self._renamer = renamer
+        self._series = series
+        self._confirm = confirm or self._ask
+        self._run = run or _thread_runner
+        self._fetch_source = fetch_source
+        self._call = None
+        self._busy = False
+        self._closed = False
+        self.plan = None
+        self.applied_result: Optional[BatchResult] = None
+        self._build()
+        self.load()
+
+    def _build(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setSpacing(10)
+
+        self.heading = QLabel(f"Align chapter numbering: {self._series.title}")
+        self.heading.setProperty("role", "h2")
+        self.intro = QLabel(
+            "Matches held chapter titles against the active chapter source to detect numbering offsets "
+            "(e.g. a +1 shift from an inserted special). Volume labels are recomputed from the series' volume list. "
+            "Renames run through the journal and can be undone with \"Undo last batch\"."
+        )
+        self.intro.setWordWrap(True)
+        self.intro.setProperty("role", "muted")
+        outer.addWidget(self.heading)
+        outer.addWidget(self.intro)
+
+        busy = QHBoxLayout()
+        self.busy_bar = QProgressBar()
+        self.busy_bar.setRange(0, 0)
+        self.busy_bar.setTextVisible(False)
+        self.busy_bar.setFixedWidth(180)
+        self.busy_label = QLabel("")
+        busy.addWidget(self.busy_bar)
+        busy.addWidget(self.busy_label, 1)
+        outer.addLayout(busy)
+
+        self.summary_label = QLabel("")
+        self.summary_label.setWordWrap(True)
+        outer.addWidget(self.summary_label)
+
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["Current file", "New file", "Chapter", "Volume", "Match reason"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        resizable_columns(self.table, {0: 270, 1: 270, 2: 110, 3: 110, 4: 190})
+        outer.addWidget(self.table, 1)
+
+        self.show_unchanged = QCheckBox("Show chapters already aligned")
+        self.show_unchanged.toggled.connect(lambda _on: self._fill_table())
+        outer.addWidget(self.show_unchanged)
+
+        self.result_label = QLabel("")
+        self.result_label.setWordWrap(True)
+        outer.addWidget(self.result_label)
+
+        bar = QHBoxLayout()
+        self.btn_refresh = QPushButton("Refresh from source")
+        self.btn_refresh.clicked.connect(self.load)
+        self.btn_close = QPushButton("Close")
+        self.btn_close.clicked.connect(self.close)
+        self.btn_apply = QPushButton("Align chapters…")
+        self.btn_apply.setProperty("primary", True)
+        self.btn_apply.setProperty("variant", "primary")
+        self.btn_apply.clicked.connect(self.apply)
+        bar.addWidget(self.btn_refresh)
+        bar.addStretch(1)
+        bar.addWidget(self.btn_close)
+        bar.addWidget(self.btn_apply)
+        outer.addLayout(bar)
+        self._set_busy(None)
+
+    @staticmethod
+    def _ask(title: str, text: str) -> bool:
+        box = QMessageBox(QMessageBox.Icon.Question, title, text)
+        yes = box.addButton("Align", QMessageBox.ButtonRole.AcceptRole)
+        no = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(no)
+        box.exec()
+        return box.clickedButton() is yes
+
+    def _set_busy(self, text: Optional[str]) -> None:
+        self._busy = text is not None
+        self.busy_bar.setVisible(self._busy)
+        self.busy_label.setText(text or "")
+        self.busy_label.setVisible(self._busy)
+        self._update_buttons()
+
+    def _update_buttons(self) -> None:
+        n = len(self.plan.renames) if self.plan is not None else 0
+        self.btn_refresh.setEnabled(not self._busy)
+        self.btn_apply.setText(f"Align {_plural(n, 'chapter')}…" if n else "Align chapters")
+        self.btn_apply.setEnabled(not self._busy and n > 0 and self.applied_result is None)
+
+    def _titles_for_lookup(self) -> Tuple[str, ...]:
+        titles = [t for t in (self._series.series_title, self._series.title) if t]
+        return tuple(dict.fromkeys(titles))
+
+    def load(self) -> None:
+        """Fetch chapters from the active source and compute the alignment plan off the UI thread."""
+        if self._busy or self._series.series_id is None:
+            return
+        from ..chapter_align import fetch_source_chapters, plan_series_alignment
+
+        sid = self._series.series_id
+        titles = self._titles_for_lookup()
+        renamer = self._renamer
+        fetcher = self._fetch_source
+
+        def work():
+            if fetcher is not None:
+                source_name, source_chapters = fetcher(sid, titles)
+            else:
+                source_name, source_chapters = fetch_source_chapters(renamer.db, sid, titles)
+            return plan_series_alignment(renamer, sid, source_chapters, source_name=source_name)
+
+        self.result_label.setText("")
+        self.applied_result = None
+        self._set_busy("Fetching chapter list from source…")
+        self._call = self._run(work, self._on_loaded, self._on_error)
+
+    def _on_loaded(self, plan) -> None:
+        self._call = None
+        if self._closed:
+            return
+        self.plan = plan
+        self._set_busy(None)
+        self.summary_label.setText(plan.summary)
+        self._fill_table()
+        self._update_buttons()
+
+    def _on_error(self, message: str) -> None:
+        self._call = None
+        if self._closed:
+            return
+        self._set_busy(None)
+        self.result_label.setProperty("tone", "bad")
+        self.result_label.setText(message)
+        self._update_buttons()
+
+    def _fill_table(self) -> None:
+        self.table.setRowCount(0)
+        plan = self.plan
+        if plan is None:
+            return
+        show_all = self.show_unchanged.isChecked() or not plan.renames
+        rows = [s for s in plan.steps if s.changed or s.collision or show_all]
+        colors = status_colors()
+        self.table.setRowCount(len(rows))
+        for r, step in enumerate(rows):
+            ch_text = (f"{_fmt_align_num(step.old_number)} → {_fmt_align_num(step.new_number)}"
+                       if step.number_changed else _fmt_align_num(step.old_number))
+            vol_text = (f"{_fmt_align_num(step.old_volume)} → {_fmt_align_num(step.new_volume)}"
+                        if step.volume_changed else _fmt_align_num(step.old_volume))
+            reason = f"Collision: {step.collision_reason}" if step.collision else step.reason
+            vals = (step.old_name, step.target_name if step.changed else "(unchanged)", ch_text, vol_text, reason)
+            status = COLLISION if step.collision else (RENAME if step.changed else UNCHANGED)
+            brush = QBrush(QColor(colors[status]))
+            for col, text in enumerate(vals):
+                item = QTableWidgetItem(text)
+                item.setForeground(brush)
+                self.table.setItem(r, col, item)
+
+    def confirmation_text(self) -> str:
+        plan = self.plan
+        if plan is None:
+            return ""
+        n = len(plan.renames)
+        return (
+            f"Rename {_plural(n, 'chapter')} of \"{self._series.title}\" to match {plan.source_name or 'the source'}?\n\n"
+            f"{plan.summary}.\n\n"
+            "Only file names change — file contents stay untouched, and the batch can be undone with \"Undo last batch\"."
+        )
+
+    def apply(self) -> bool:
+        """Apply the previewed alignment plan through the journal off the UI thread."""
+        if self._busy or self.plan is None or not self.plan.renames:
+            return False
+        if not self._confirm("Align chapter numbering?", self.confirmation_text()):
+            return False
+        from ..chapter_align import apply_alignment
+
+        plan = self.plan
+        renamer = self._renamer
+        root_path = self._series.root_path
+
+        def work():
+            return apply_alignment(
+                renamer.db,
+                plan,
+                root_path=root_path,
+                journal_factory=getattr(renamer, "_journal_factory", None),
+                rescan=getattr(renamer, "_rescan", None),
+                request_scans=getattr(renamer, "_request_scans", None),
+            )
+
+        self._set_busy(f"Aligning {_plural(len(plan.renames), 'chapter')}…")
+        self._call = self._run(work, self._on_applied, self._on_error)
+        return True
+
+    def _on_applied(self, result: BatchResult) -> None:
+        self._call = None
+        if self._closed:
+            return
+        self.applied_result = result
+        self._set_busy(None)
+        self.result_label.setProperty("tone", "ok" if result.status == "applied" else "bad")
+        self.result_label.setText(result.message + (f" ({result.after})" if result.after else ""))
+        self._update_buttons()
+
+    def closeEvent(self, event) -> None:
+        self._closed = True
+        call = self._call
+        if call is not None and hasattr(call, "abandon"):
+            call.abandon()
+        self._call = None
         super().closeEvent(event)

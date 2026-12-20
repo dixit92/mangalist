@@ -1024,6 +1024,41 @@ class ChaptersPanel(QWidget):
 
     # --- sending ---------------------------------------------------------------------------------------
 
+    def _duplicate_title_conflicts(self, picks: Sequence[SuwayomiChapter]):
+        """Check *picks* against the series' held chapter files for matching titles under a different chapter number."""
+        from ..chapter_align import check_series_duplicate_titles, find_duplicate_title_conflicts
+
+        if self._series_id is None or not picks:
+            return []
+        held_fn = getattr(self._backend, "held_chapter_files", None)
+        if callable(held_fn):
+            try:
+                return find_duplicate_title_conflicts(picks, held_fn(self._series_id))
+            except Exception:  # noqa: BLE001 - best-effort guard; never blocks normal sends
+                return []
+        db = getattr(self._backend, "db", None)
+        if db is None:
+            return []
+        try:
+            return check_series_duplicate_titles(db, self._series_id, picks)
+        except Exception:  # noqa: BLE001 - best-effort guard; never blocks normal sends
+            return []
+
+    def duplicate_title_warning(self, conflicts) -> str:
+        """Clear confirmation warning when selected chapter(s) match a held file's title under a different number."""
+        shown = "\n".join(f"  • {c.reason}" for c in conflicts[:10])
+        more = f"\n  … and {len(conflicts) - 10} more" if len(conflicts) > 10 else ""
+        plural = len(conflicts) != 1
+        return (
+            f"Possible duplicate chapter{'s' if plural else ''} detected for \"{self._title}\"!\n\n"
+            f"{len(conflicts)} selected chapter{'s have titles' if plural else ' has a title'} that already "
+            f"match{'es' if not plural else ''} a held file under a different chapter number:\n"
+            f"{shown}{more}\n\n"
+            "This series may have a chapter numbering offset relative to the source. "
+            "Use \"Align with source…\" in the Renamer to fix numbering offsets without downloading duplicates.\n\n"
+            "Download anyway?"
+        )
+
     def confirmation_text(self, picks: Sequence[SuwayomiChapter], target_dir: str) -> str:
         lookup = self.lookup
         assert lookup is not None and lookup.match is not None
@@ -1039,6 +1074,10 @@ class ChaptersPanel(QWidget):
             return False
         lookup, picks, target = self.lookup, self.picks(), self.chosen_target_dir()
         assert lookup is not None and lookup.match is not None and target
+        conflicts = self._duplicate_title_conflicts(picks)
+        if conflicts:
+            if not self._confirm(self, self.duplicate_title_warning(conflicts)):
+                return False
         if not self._confirm(self, self.confirmation_text(picks, target)):
             return False
         sid, backend, match = self._series_id, self._backend, lookup.match
