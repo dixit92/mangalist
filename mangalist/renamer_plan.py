@@ -217,6 +217,7 @@ class FilePlan:
     needs_kind: bool = False        # left alone: a bare number whose kind only the series' "volumes or chapters?" settles
     title_held: bool = False        # renamed: the scheme's series title changed the name (waits for the owner's Rename)
     format_held: bool = False       # renamed: the new volume format ("Vol. 001", no series title) changed the name (waits)
+    volume_disagrees: bool = False  # chapter's filename volume label disagrees with the series' volume list
 
     @property
     def held(self) -> bool:
@@ -258,6 +259,7 @@ class SeriesPreview:
     folder_target: Optional[str] = None          # the scheme's folder name ``<romaji> [<English>]``
     folder_status: Optional[str] = None          # UNCHANGED | RENAME | LEFT_ALONE | COLLISION
     folder_reason: str = ""                      # left alone / collision: why
+    drift_warning: Optional[str] = None          # chapter numbering drift relative to active source (optional)
 
     def of(self, status: str) -> List[FilePlan]:
         return [f for f in self.files if f.status == status]
@@ -592,12 +594,43 @@ def _has_new_title(name: str, title: Optional[str]) -> bool:
     return bool(title) and name.casefold().startswith(title.casefold().rstrip() + " ")
 
 
+def _volume_list_disagreement(parsed: Any, volume_of: Optional[Callable[[Decimal], Optional[Decimal]]]
+                              ) -> Optional[Decimal]:
+    """Return the volume list's volume for a chapter when it disagrees with *parsed.volume*, else None."""
+    if volume_of is None or _is_volume(parsed):
+        return None
+    ch = getattr(parsed, "chapter", None)
+    vol = getattr(parsed, "volume", None)
+    if ch is None or vol is None or getattr(vol, "is_range", False):
+        return None
+    try:
+        list_vol = volume_of(ch.start)
+        if list_vol is not None and getattr(ch, "is_range", False) and volume_of(ch.end) != list_vol:
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+    if list_vol is None:
+        return None
+    return list_vol if list_vol != vol.start else None
+
+
+def flag_series_drift(preview: SeriesPreview, held_files: Sequence[Tuple[str, Any]],
+                      source_chapters: Sequence[Any], *, min_shifted: int = 1) -> Optional[str]:
+    """Check *held_files* against *source_chapters* for chapter numbering drift and record it on *preview*."""
+    from .chapter_align import detect_numbering_drift
+
+    report = detect_numbering_drift(held_files, source_chapters, min_shifted=min_shifted)
+    preview.drift_warning = report.summary if report.drifted else None
+    return preview.drift_warning
+
+
 def plan_files(files: Sequence[Tuple[str, Any]], *, namer: Namer, series_title: Optional[str],
                volume_of: Optional[Callable[[Decimal], Optional[Decimal]]] = None, limits: Any = None,
                listdir: Callable[[str], Iterable[str]] = os.listdir,
                exists: Callable[[str], bool] = os.path.lexists, legacy_title: Optional[str] = None,
                skip_prefixes: Sequence[str] = (),
-               islink: Optional[Callable[[str], bool]] = None) -> List[FilePlan]:
+               islink: Optional[Callable[[str], bool]] = None,
+               prefer_volume_list: bool = False) -> List[FilePlan]:
     """What the scheme makes of each ``(absolute path, ParsedName)``: see the module docstring. Collisions are found per
     folder, comparing names case-insensitively, against the other files of the series AND everything else in the
     folder (a file that is not part of the series is never displaced).
@@ -670,15 +703,21 @@ def plan_files(files: Sequence[Tuple[str, Any]], *, namer: Namer, series_title: 
             first.append(FilePlan(path, None, LEFT_ALONE, layer, "the name could not be read"))
             continue
         ext = os.path.splitext(name)[1]
+        disagreed_vol = _volume_list_disagreement(parsed, volume_of)
+        effective_parsed = parsed
+        if disagreed_vol is not None and prefer_volume_list:
+            from .parsing.model import UnitRange
+
+            effective_parsed = replace(parsed, volume=UnitRange(disagreed_vol, disagreed_vol))
         try:
-            target = namer.target_name(parsed, ext=ext, series_title=series_title, volume_of=volume_of,
+            target = namer.target_name(effective_parsed, ext=ext, series_title=series_title, volume_of=volume_of,
                                        folder=os.path.dirname(path), limits=limits)
         except Exception as exc:  # noqa: BLE001 - one odd name must not stop the series
             _log.warning("Renamer: naming %s failed (%s); left alone", path, type(exc).__name__, exc_info=True)
             first.append(FilePlan(path, None, LEFT_ALONE, layer, f"naming failed ({type(exc).__name__})"))
             continue
         if target is None:
-            unkept = _unkept_reason(namer, parsed)
+            unkept = _unkept_reason(namer, effective_parsed)
             if unkept:
                 first.append(FilePlan(path, None, LEFT_ALONE, layer, unkept))
                 continue
@@ -697,8 +736,9 @@ def plan_files(files: Sequence[Tuple[str, Any]], *, namer: Namer, series_title: 
             first.append(FilePlan(path, None, LEFT_ALONE, layer, f"{problem} ({target!r})"))
             continue
         title = getattr(parsed, "title", None)
-        flags = dict(title_cut=_cut_title(parsed, target), group_cut=_cut_group(parsed, target),
-                     unit_words=bool(title and _UNIT_WORDS.search(title)))
+        flags = dict(title_cut=_cut_title(effective_parsed, target), group_cut=_cut_group(effective_parsed, target),
+                     unit_words=bool(title and _UNIT_WORDS.search(title)),
+                     volume_disagrees=disagreed_vol is not None)
         status = UNCHANGED if target == name else RENAME
         if status == RENAME and _is_volume(parsed):
             flags["format_held"] = _format_held(namer, parsed, name, ext=ext, series_title=series_title,
