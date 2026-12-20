@@ -108,7 +108,9 @@ def test_sync_now_mapping_and_override(qapp, cache, fake, sleeps, db, tmp_path):
     assert dlg.last_result.status == "ok", dlg.last_result.message
     assert dlg.sync_label.text().startswith("Last sync:")
     assert dlg.lib_table.rowCount() == 2
-    assert dlg.lib_table.item(1, 3).text() == "no (kind)"
+    assert dlg.lib_table.item(0, 3).text() == "Yes"
+    assert dlg.lib_table.item(1, 3).text() == "Skipped (type)"
+    assert dlg.lib_table.item(1, 3).toolTip()
     assert [dlg.map_table.item(0, c).text() for c in range(5)] == ["Shonen", "Manga (automatic)", "Shonen", "2", "1"]
 
     dlg.map_table.selectRow(0)
@@ -156,3 +158,15 @@ def test_the_panel_says_what_changed_and_warns_when_the_token_cannot_request_sca
     assert panel.scan_label.isVisibleTo(panel) and "cannot request library scans" in panel.scan_label.text()
     panel.forget_token()
     assert len(changed) == 2
+
+
+def test_plain_language_labels_replace_internal_jargon(qapp, cache, sleeps):
+    panel = MangaPixerPanel(cache, client_factory=_factory(sleeps))
+    lib_headers = [panel.lib_table.horizontalHeaderItem(c).text() for c in range(panel.lib_table.columnCount())]
+    map_headers = [panel.map_table.horizontalHeaderItem(c).text() for c in range(panel.map_table.columnCount())]
+    assert lib_headers == ["Library", "Type", "Items", "Synced", "Last sync"]
+    assert map_headers == ["Library folder", "MangaPixer library", "Subfolder", "Matched", "Unmatched"]
+    assert "Inside (trail)" not in map_headers
+    assert panel.any_kind_check.text() == "Include even if library type is skipped"
+    assert panel.any_kind_check.toolTip()
+    assert panel.map_table.horizontalHeaderItem(2).toolTip()

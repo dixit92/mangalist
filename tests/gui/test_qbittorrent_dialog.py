@@ -147,3 +147,26 @@ def test_the_panel_says_when_it_saved_and_when_the_test_worked(qapp):
     panel.test_connection()
     wait_until(qapp, lambda: panel.btn_test.isEnabled())
     assert seen == ["saved", "v5.2.4"]
+
+
+def test_tls_checkbox_hidden_for_http_and_shown_for_https(qapp):
+    backend = FakeBackend()
+    backend.settings = QbtSettings(base_url="http://qbt.example:8080", verify_tls=True)
+    panel = QbittorrentPanel(backend)
+    assert not panel.tls_check.isVisibleTo(panel)
+
+    panel.url_edit.setText("https://qbt.example:8443")
+    assert panel.tls_check.isVisibleTo(panel)
+
+    panel.url_edit.setText("HTTP://192.168.1.10:8080")
+    assert not panel.tls_check.isVisibleTo(panel)
+
+    panel.url_edit.setText("  HTTPS://qbt.example  ")
+    assert panel.tls_check.isVisibleTo(panel)
+
+    panel.url_edit.setText("")
+    assert not panel.tls_check.isVisibleTo(panel)
+
+    backend.settings = QbtSettings(base_url="https://qbt.example:8443", verify_tls=True)
+    https_panel = QbittorrentPanel(backend)
+    assert https_panel.tls_check.isVisibleTo(https_panel)

@@ -350,3 +350,48 @@ def test_the_empty_states_icon_follows_the_theme(themed):
     theme.apply_theme(themed, "dark")
     assert fill() == DARK.accent_tint
     lst.close()
+
+
+def test_first_run_setup_checklist_order_and_live_status(qapp):
+    lst = ListTab()
+    lst.show_page(PAGE_EMPTY)
+    assert list(lst.setup_step_labels.keys()) == ["roots", "scan", "mangapixer", "downloads"]
+    assert "1. Add library folder(s)" in lst.setup_step_labels["roots"].text()
+    assert "2. Scan library" in lst.setup_step_labels["scan"].text()
+    assert "3. Connect MangaPixer (optional)" in lst.setup_step_labels["mangapixer"].text()
+    assert "4. Connect qBittorrent / Extensions (optional)" in lst.setup_step_labels["downloads"].text()
+    assert "before connecting MangaPixer" in lst.setup_hint.text()
+    assert all(lbl.text().startswith("○") for lbl in lst.setup_step_labels.values())
+
+    lst.set_setup_status(has_roots=True, scanning=True)
+    assert lst.setup_step_labels["roots"].text().startswith("✓")
+    assert "(scanning…)" in lst.setup_step_labels["scan"].text()
+    assert lst.setup_step_labels["mangapixer"].text().startswith("○")
+
+    lst.set_setup_status(has_roots=True, has_scanned=True, has_mangapixer=True, has_downloads=True)
+    assert all(lbl.text().startswith("✓") for lbl in lst.setup_step_labels.values())
+    lst.close()
+
+
+def test_first_run_window_updates_checklist_from_live_state(make_window, qapp, tmp_path):
+    win = make_window(entries=False)
+    win.resize(1200, 700)
+    win.show()
+    qapp.processEvents()
+    lst = win._list
+    assert lst.setup_checklist.isVisible()
+    assert lst.setup_step_labels["roots"].text().startswith("○")
+    assert lst.setup_step_labels["scan"].text().startswith("○")
+    assert lst.setup_step_labels["mangapixer"].text().startswith("○")
+
+    folder = tmp_path / "EmptyLib"
+    folder.mkdir()
+    win._db.add_root(str(folder))
+    from mangalist.services.mangapixer import open_cache
+
+    open_cache(win._db).set_connection(base_url="http://127.0.0.1:8080", token="mpx_example")
+    win._update_page()
+    qapp.processEvents()
+    assert lst.setup_step_labels["roots"].text().startswith("✓")
+    assert lst.setup_step_labels["scan"].text().startswith("○")
+    assert lst.setup_step_labels["mangapixer"].text().startswith("✓")
