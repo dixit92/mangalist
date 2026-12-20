@@ -20,6 +20,7 @@ from .test_series_actions import find_action  # noqa: E402
 def _set_states(w, states_by_title, knowledge_by_title):
     """Install deterministic state/knowledge overrides on *w* for the given synthetic titles."""
     orig_state = w._model.state_at
+    orig_shown = w._model.shown_state_at
     orig_knowledge = w._model.knowledge_at
 
     def state_at(row):
@@ -28,6 +29,12 @@ def _set_states(w, states_by_title, knowledge_by_title):
             return states_by_title[e.title]
         return orig_state(row)
 
+    def shown_state_at(row):
+        e = w._model.entry_at(row)
+        if e is not None and e.title in states_by_title:
+            return states_by_title[e.title]
+        return orig_shown(row)
+
     def knowledge_at(row):
         e = w._model.entry_at(row)
         if e is not None and e.title in knowledge_by_title:
@@ -35,8 +42,9 @@ def _set_states(w, states_by_title, knowledge_by_title):
         return orig_knowledge(row)
 
     w._model.state_at = state_at
+    w._model.shown_state_at = shown_state_at
     w._model.knowledge_at = knowledge_at
-    w._proxy.invalidateFilter()
+    w._proxy.invalidate()
 
 
 def test_roots_editor_concluded_target_combo_persists_and_cleans_up_on_remove(qapp, db, tmp_path):
