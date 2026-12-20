@@ -7,6 +7,15 @@ push the tag. CI refuses a tag without its section here and uses the section as 
 
 ## [Unreleased]
 
+## [2026.12.6] - 2026-12-20
+
+The seventy-sixth MangaList release (testing build): Optimize Library refinements — exclude majority-animated archives, filterable size/dimension criteria, and webcomic-safe resize modes.
+
+- **Optimize Library: animated archive guard, filterable criteria, and webcomic-safe resizing.**
+  - Excluded archives whose image pages are a strict majority animated (animated GIF / WebP / APNG) from both candidate scanning (reported as skipped) and optimization, while continuing to preserve individual animated pages verbatim without resizing or re-encoding in mixed archives.
+  - Made candidate matching filterable via a new **Match criteria** selector (`Avg size / image` default, `Avg size OR target dimension`, `Avg size AND target dimension`, or `Target dimension only`) so small-MB/page archives are no longer flagged purely for exceeding a pixel dimension unless opted in.
+  - Made **Max height** skip continuous webcomic long strips (`height / width > 2.5`) during both scanning and resizing so strips are not crushed to an unreadable width, and added **Max width (good for webcomics)** (`800` / `1200` / `1600` / `2400 px` + custom) and **Max longest side** (`1800` / `2400` / `3200 px` + custom) resize modes.
+
 ## [2026.12.5] - 2026-12-20
 
 The seventy-fifth MangaList release (testing build): Optimize Library for `.cbz`/`.zip` re-encoding and resizing, first-run and setup UX refinement, opt-in concluded-root moves, source-based chapter numbering alignment, and optional post-filing duplicate page checks.
