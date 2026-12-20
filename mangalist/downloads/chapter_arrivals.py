@@ -642,6 +642,7 @@ class _ChapterPass:
             self._replaced(rec)
             _log.info("Chapter arrivals: download %d (%s) filed%s: %s", rec.id, rec.title,
                       f" by copy ({self.name}'s folder is on another filesystem)" if copied else "", ", ".join(filed))
+            self._check_filed_duplicates(rec, plan, series_dir)
             return rec
         failed = next((s for s in plan.steps if s.state == "failed"), None)
         why = (f"filing stopped at {posixpath.basename(failed.dst.replace(os.sep, '/'))}: {failed.error}"
@@ -651,6 +652,23 @@ class _ChapterPass:
     @staticmethod
     def _filed(plan, series_dir: str) -> List[str]:
         return [os.path.relpath(s.dst, series_dir).replace(os.sep, "/") for s in plan.done_steps]
+
+    def _check_filed_duplicates(self, rec: DownloadRecord, plan, series_dir: str) -> None:
+        """Optional post-filing page-hash duplicate check (:func:`mangalist.duplicate_verdicts.check_filed_chapter`).
+        Runs only when ``duplicates.check_after_filing`` is enabled; never raises or breaks filing."""
+        from ..duplicate_verdicts import check_after_filing_enabled, check_filed_chapter
+
+        if not check_after_filing_enabled(self.db):
+            return
+        number = rec.wanted_chapters[0] if rec.wanted_chapters else None
+        for step in plan.done_steps:
+            try:
+                result = check_filed_chapter(self.db, rec.series_id, series_dir, step.dst, chapter_number=number)
+            except Exception:  # noqa: BLE001 - post-filing check must never fail chapter filing
+                _log.warning("Chapter arrivals: post-filing duplicate check failed for %s", step.dst, exc_info=True)
+                continue
+            if result.deleted:
+                self._discards = None       # refresh discard cache so _remove_copy sees auto-deleted files
 
     # --- completing the move: Suwayomi deletes its copy ------------------------------------------------------------
 
