@@ -51,8 +51,9 @@ import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from .states import State
 from .store.journal import ACROSS_FILESYSTEMS, Journal, PlanStateError, StepRefused
 
 #: The journal's error for a rename the system refused for another reason than ``EXDEV`` (``Journal._apply_step``).
@@ -514,5 +515,177 @@ def undo_move(db, plan_id: int, *, journal: Optional[Journal] = None, scan_wait:
     return res
 
 
-__all__ = ["MOVE_REASON", "EXDEV_TEXT", "REFUSED_TEXT", "HELD_REASON", "SCAN_RUNNING", "IN_PROGRESS", "MoveItem", "MoveCheck", "MoveResult", "MoveRecord",
-           "check_move", "place_choices", "confirm_text", "refused_lines", "move_series", "last_move", "undo_move"]
+#: Settings key prefix for the opt-in per-root concluded move target (``roots.concluded_target.<root_id>``).
+CONCLUDED_TARGET_PREFIX = "roots.concluded_target."
+
+
+@dataclass(frozen=True)
+class FinishedCandidate:
+    """A series eligible for an on-demand concluded-root move (locally Complete and finished in origin)."""
+
+    folder: str
+    title: str
+    root_id: int
+    target_root_id: Optional[int] = None
+
+
+def _concluded_target_key(root_id: int) -> str:
+    return f"{CONCLUDED_TARGET_PREFIX}{int(root_id)}"
+
+
+def concluded_target(db, root_id: int, *, roots: Optional[Dict[int, object]] = None) -> Optional[int]:
+    """The configured opt-in concluded target root id for *root_id*, or None when unset / invalid / removed."""
+    rid = int(root_id)
+    raw = db.get_setting(_concluded_target_key(rid))
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        tid = int(raw)
+    except (TypeError, ValueError):
+        return None
+    if tid == rid:
+        return None
+    by_id = roots if roots is not None else _roots_by_id(db)
+    return tid if tid in by_id else None
+
+
+def set_concluded_target(db, root_id: int, target_root_id: Optional[int]) -> Optional[int]:
+    """Store (or clear when *target_root_id* is None) the opt-in concluded target root for *root_id* in ``settings``."""
+    rid = int(root_id)
+    key = _concluded_target_key(rid)
+    if target_root_id is None:
+        db.delete_setting(key)
+        return None
+    if isinstance(target_root_id, bool):
+        raise ValueError("target_root_id must be an integer root id or None")
+    tid = int(target_root_id)
+    if tid == rid:
+        raise ValueError("a library cannot move finished series into itself")
+    by_id = _roots_by_id(db)
+    if tid not in by_id:
+        raise ValueError("that target library folder is no longer configured")
+    db.set_setting(key, tid)
+    return tid
+
+
+def cleanup_concluded_targets(db, removed_root_id: int) -> int:
+    """Remove any concluded-target settings belonging to or pointing at *removed_root_id*. Returns how many were cleared."""
+    rid = int(removed_root_id)
+    own_key = _concluded_target_key(rid)
+    cleared = 0
+    for key, val in db.all_settings().items():
+        if not key.startswith(CONCLUDED_TARGET_PREFIX):
+            continue
+        if key == own_key:
+            db.delete_setting(key)
+            cleared += 1
+            continue
+        if not isinstance(val, bool):
+            try:
+                if int(val) == rid:
+                    db.delete_setting(key)
+                    cleared += 1
+            except (TypeError, ValueError):
+                continue
+    return cleared
+
+
+def _is_complete_state(state_obj: Any) -> bool:
+    if state_obj is None:
+        return False
+    inner = getattr(state_obj, "state", state_obj)
+    if inner == State.COMPLETE:
+        return True
+    if isinstance(inner, str):
+        return inner.strip().casefold() == State.COMPLETE.value.casefold()
+    return False
+
+
+def _is_finished_in_origin(entry: Any, knowledge: Any = None) -> bool:
+    if knowledge is not None:
+        val = getattr(knowledge, "finished_in_origin", None)
+        if val is not None:
+            return bool(val)
+    val = getattr(entry, "finished_in_origin", None)
+    if val is not None:
+        return bool(val)
+    return getattr(entry, "completed_in_origin", None) is True
+
+
+def finished_move_candidates(
+    db,
+    entries: Iterable[Any],
+    roots: Optional[Sequence[object]] = None,
+    *,
+    state_for: Optional[Callable[[Any], Any]] = None,
+    knowledge_for: Optional[Callable[[Any], Any]] = None,
+    target_root_id: Optional[int] = None,
+    only_configured: bool = False,
+) -> List[FinishedCandidate]:
+    """Return series that are BOTH locally Complete AND finished/ended in origin.
+
+    Single-root libraries always return an empty list. Each element of *entries* may be a :class:`MangaEntry` (or
+    duck-typed object), a ``(entry, state)`` pair, or a ``(entry, state, knowledge)`` triple.
+
+    - When *target_root_id* is given, returns every Complete + finished-in-origin series not already in *target_root_id*.
+    - When *only_configured* is True, returns only series whose root has a configured ``concluded_target`` (and not
+      already in that target).
+    - Otherwise returns all Complete + finished-in-origin series (tagged with their root's configured target if any).
+    """
+    by_id = ({r.id: r for r in roots if getattr(r, "id", None) is not None}
+             if roots is not None else _roots_by_id(db))
+    if len(by_id) < 2:
+        return []
+    manual_target: Optional[int] = None
+    if target_root_id is not None:
+        manual_target = int(target_root_id)
+        if manual_target not in by_id:
+            return []
+    targets_by_root = {rid: concluded_target(db, rid, roots=by_id) for rid in by_id}
+    out: List[FinishedCandidate] = []
+    for item in entries:
+        state_obj = None
+        knowledge_obj = None
+        if isinstance(item, tuple):
+            entry = item[0]
+            if len(item) >= 2:
+                state_obj = item[1]
+            if len(item) >= 3:
+                knowledge_obj = item[2]
+        else:
+            entry = item
+        if state_obj is None:
+            state_obj = state_for(entry) if state_for is not None else getattr(entry, "state", None)
+        if knowledge_obj is None and knowledge_for is not None:
+            knowledge_obj = knowledge_for(entry)
+        if not _is_complete_state(state_obj):
+            continue
+        if not _is_finished_in_origin(entry, knowledge_obj):
+            continue
+        folder = str(entry.folder)
+        root_id = getattr(entry, "root_id", None)
+        if root_id is None or root_id not in by_id:
+            loc = db._locate(folder)
+            root_id = loc[0] if loc is not None else None
+        if root_id is None or root_id not in by_id:
+            continue
+        configured = targets_by_root.get(root_id)
+        if manual_target is not None:
+            if root_id == manual_target:
+                continue
+            effective_target: Optional[int] = manual_target
+        elif only_configured:
+            if configured is None or configured == root_id:
+                continue
+            effective_target = configured
+        else:
+            effective_target = configured if (configured is not None and configured != root_id) else None
+        title = str(getattr(entry, "title", "") or Path(folder).name)
+        out.append(FinishedCandidate(folder=folder, title=title, root_id=root_id, target_root_id=effective_target))
+    return out
+
+
+__all__ = ["MOVE_REASON", "EXDEV_TEXT", "REFUSED_TEXT", "HELD_REASON", "SCAN_RUNNING", "IN_PROGRESS",
+           "CONCLUDED_TARGET_PREFIX", "MoveItem", "MoveCheck", "MoveResult", "MoveRecord", "FinishedCandidate",
+           "check_move", "place_choices", "confirm_text", "refused_lines", "move_series", "last_move", "undo_move",
+           "concluded_target", "set_concluded_target", "cleanup_concluded_targets", "finished_move_candidates"]
