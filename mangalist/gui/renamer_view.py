@@ -1312,7 +1312,7 @@ class RenamerWindow(QDialog):
         menu = QMenu(self.preview)
         act_open = menu.addAction(OPEN_FOLDER_LABEL)
         act_open.setToolTip("Show the folder this file is in")
-        act_set = act_forget = act_delete = act_dupes = act_align = None
+        act_set = act_forget = act_delete = act_dupes = None
         batch = len(targets) > 1
         target_paths = [it.data(0, ROLE_PATH) for it in targets]
         settable_paths = [it.data(0, ROLE_PATH) for it in targets
@@ -1342,8 +1342,6 @@ class RenamerWindow(QDialog):
                 act_delete.setToolTip("A stray file - a hiatus notice, an announcement page: delete it for good")
             if self._current_series() is not None:
                 act_dupes = menu.addAction("Review duplicates of this series…")
-                if self._current_series().series_id is not None:
-                    act_align = menu.addAction("Align with source…")
         chosen = self._exec_menu(menu, self.preview.viewport().mapToGlobal(pos))
         if chosen is None:
             return
@@ -1363,8 +1361,6 @@ class RenamerWindow(QDialog):
                 self.delete_file(path)
         elif chosen is act_dupes:
             self.duplicates_requested.emit(self._current_series().folder)
-        elif act_align is not None and chosen is act_align:
-            self.align_with_source()
 
     def _on_preview_double_click(self, item, _column: int) -> None:
         path = item.data(0, ROLE_PATH) if item is not None else None

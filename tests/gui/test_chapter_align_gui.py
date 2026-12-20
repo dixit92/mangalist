@@ -132,6 +132,12 @@ def test_renamer_view_shows_drift_warning_in_to_check_tab(qapp, db, tmp_path):
 
 
 def test_chapters_panel_duplicate_title_send_guard_warns_and_allows_cancel_or_proceed(qapp):
+    from mangalist.downloads import chapters as chm
+    from mangalist.downloads.contracts import Placement
+
+    from ..downloads.suwayomi_fakes import MANGA, MANGADEX
+    from .chapter_fakes import FOLDER
+
     ctx = ParseContext(series_title="Example Webcomic")
     held_path = "/library/Example Webcomic/Ch. 0040.00 (The Hidden Gate) [Alpha Scans].cbz"
     held_parsed = parse_name("Ch. 0040.00 (The Hidden Gate) [Alpha Scans].cbz", ctx)
@@ -140,7 +146,20 @@ def test_chapters_panel_duplicate_title_send_guard_warns_and_allows_cancel_or_pr
         SuwayomiChapter(id=41, manga_id=10, name="Ch. 41 - The Hidden Gate", number="41", scanlator="Alpha Scans"),
         SuwayomiChapter(id=42, manga_id=10, name="Ch. 42 - Fresh Trail", number="42", scanlator="Alpha Scans"),
     ]
-    backend = FakeChapterBackend(lookup=lookup_for(4, ("41", "42"), chapters=chapters))
+    match = chm.MangaMatch(MANGADEX, MANGA, chm.HOW_MANGADEX)
+    custom_lookup = chm.ChapterLookup(
+        series_id=4,
+        missing=("41", "42"),
+        match=match,
+        manga_title="Example Webcomic",
+        source_name=MANGADEX.display_name,
+        groups={"Alpha Scans": 2},
+        group=chm.GroupChoice("Alpha Scans", "the most of these chapters"),
+        rows=chm.chapter_rows(chapters, ("41", "42"), "Alpha Scans", {}),
+        placement=Placement(FOLDER, FOLDER, "chapters live in the series folder"),
+    )
+    backend = FakeChapterBackend()
+    backend.chapter_lookup = lambda sid, missing, titles, **_kw: custom_lookup
     backend.held_chapter_files = lambda sid: [(held_path, held_parsed)] if sid == 4 else []
 
     # Case 1: user cancels at the duplicate-title warning -> nothing is sent
@@ -155,7 +174,7 @@ def test_chapters_panel_duplicate_title_send_guard_warns_and_allows_cancel_or_pr
         assert "The Hidden Gate" in prompts[0]
         assert "Ch. 40" in prompts[0]
         assert "Align with source" in prompts[0]
-        assert backend.sent == []
+        assert backend.chapter_sends == []
     finally:
         panel.stop()
         panel.deleteLater()
@@ -171,7 +190,7 @@ def test_chapters_panel_duplicate_title_send_guard_warns_and_allows_cancel_or_pr
         assert len(prompts2) == 2
         assert "Possible duplicate chapter" in prompts2[0]
         assert "Send 2 chapters" in prompts2[1]
-        assert len(backend.sent) == 1
+        assert len(backend.chapter_sends) == 1
     finally:
         panel2.stop()
         panel2.deleteLater()
