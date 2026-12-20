@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from mangalist import library_move, mu_cache
-from mangalist.knowledge import SeriesKnowledge
+from mangalist.knowledge import SOURCE_OWN_MATCHER, SeriesKnowledge
 from mangalist.states import SeriesState, State
 from mangalist.store.findings import FindingStore
 from mangalist.store.series import link_key
@@ -84,13 +84,13 @@ def test_finished_move_candidates_filters_only_complete_and_finished_in_origin(d
     e_unconfigured = _entry(r3_dir / "Iron Petals", "Iron Petals", r3.id, completed_in_origin=True)
 
     triples = [
-        (e_eligible, SeriesState(State.COMPLETE), SeriesKnowledge(completed_in_origin=True)),
-        (e_origin_ongoing, SeriesState(State.COMPLETE), SeriesKnowledge(completed_in_origin=False)),
-        (e_origin_unknown, SeriesState(State.COMPLETE), SeriesKnowledge(completed_in_origin=None)),
-        (e_not_complete, SeriesState(State.UP_TO_DATE), SeriesKnowledge(completed_in_origin=True)),
-        (e_missing, SeriesState(State.MISSING_VOLUMES), SeriesKnowledge(completed_in_origin=True)),
-        (e_in_target, SeriesState(State.COMPLETE), SeriesKnowledge(completed_in_origin=True)),
-        (e_unconfigured, SeriesState(State.COMPLETE), SeriesKnowledge(completed_in_origin=True)),
+        (e_eligible, SeriesState(State.COMPLETE), SeriesKnowledge(SOURCE_OWN_MATCHER, completed_in_origin=True)),
+        (e_origin_ongoing, SeriesState(State.COMPLETE), SeriesKnowledge(SOURCE_OWN_MATCHER, completed_in_origin=False)),
+        (e_origin_unknown, SeriesState(State.COMPLETE), SeriesKnowledge(SOURCE_OWN_MATCHER, completed_in_origin=None)),
+        (e_not_complete, SeriesState(State.UP_TO_DATE), SeriesKnowledge(SOURCE_OWN_MATCHER, completed_in_origin=True)),
+        (e_missing, SeriesState(State.MISSING_VOLUMES), SeriesKnowledge(SOURCE_OWN_MATCHER, completed_in_origin=True)),
+        (e_in_target, SeriesState(State.COMPLETE), SeriesKnowledge(SOURCE_OWN_MATCHER, completed_in_origin=True)),
+        (e_unconfigured, SeriesState(State.COMPLETE), SeriesKnowledge(SOURCE_OWN_MATCHER, completed_in_origin=True)),
     ]
 
     # Default mode: all Complete + finished-in-origin series, tagged with their root's configured target if any.

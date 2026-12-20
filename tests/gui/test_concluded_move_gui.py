@@ -9,7 +9,7 @@ pytest.importorskip("PySide6")
 from mangalist import library_move  # noqa: E402
 from mangalist.gui.main_window_menus import MOVE_FINISHED_LABEL  # noqa: E402
 from mangalist.gui.roots_dialog import RootsEditor  # noqa: E402
-from mangalist.knowledge import SeriesKnowledge  # noqa: E402
+from mangalist.knowledge import SOURCE_OWN_MATCHER, SeriesKnowledge  # noqa: E402
 from mangalist.states import SeriesState, State  # noqa: E402
 
 from .test_library_picker import Lib, _series, lib  # noqa: E402,F401
@@ -92,6 +92,11 @@ def test_single_root_never_shows_move_finished_action_or_prompts(lib):
     w = lib.make_window()
     w._db.add_root(str(lib.tmp / "libs" / "Solo"), "Solo")
     lib.scan_synchronously(w)
+    _set_states(
+        w,
+        {"Lone Reed": SeriesState(State.COMPLETE)},
+        {"Lone Reed": SeriesKnowledge(SOURCE_OWN_MATCHER, completed_in_origin=True)},
+    )
     told = []
     w.tell_move = lambda title, text: told.append((title, text))
 
@@ -115,10 +120,10 @@ def test_complete_filter_move_finished_preselects_configured_target_and_requires
             "Iron Petals": SeriesState(State.COMPLETE),
         },
         {
-            "Amber Tide": SeriesKnowledge(completed_in_origin=True),
-            "Cinder Vale": SeriesKnowledge(completed_in_origin=False),
-            "Moss Lantern": SeriesKnowledge(completed_in_origin=True),
-            "Iron Petals": SeriesKnowledge(completed_in_origin=True),
+            "Amber Tide": SeriesKnowledge(SOURCE_OWN_MATCHER, completed_in_origin=True),
+            "Cinder Vale": SeriesKnowledge(SOURCE_OWN_MATCHER, completed_in_origin=False),
+            "Moss Lantern": SeriesKnowledge(SOURCE_OWN_MATCHER, completed_in_origin=True),
+            "Iron Petals": SeriesKnowledge(SOURCE_OWN_MATCHER, completed_in_origin=True),
         },
     )
 
@@ -161,10 +166,10 @@ def test_complete_filter_unconfigured_target_lets_user_pick_root_and_offers_cont
             "Iron Petals": SeriesState(State.COMPLETE),
         },
         {
-            "Amber Tide": SeriesKnowledge(completed_in_origin=True),
-            "Cinder Vale": SeriesKnowledge(completed_in_origin=True),
-            "Moss Lantern": SeriesKnowledge(completed_in_origin=False),
-            "Iron Petals": SeriesKnowledge(completed_in_origin=True),
+            "Amber Tide": SeriesKnowledge(SOURCE_OWN_MATCHER, completed_in_origin=True),
+            "Cinder Vale": SeriesKnowledge(SOURCE_OWN_MATCHER, completed_in_origin=True),
+            "Moss Lantern": SeriesKnowledge(SOURCE_OWN_MATCHER, completed_in_origin=False),
+            "Iron Petals": SeriesKnowledge(SOURCE_OWN_MATCHER, completed_in_origin=True),
         },
     )
 
