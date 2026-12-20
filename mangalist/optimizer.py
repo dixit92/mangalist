@@ -45,9 +45,27 @@ VALID_IMAGE_OUTPUTS = frozenset({OUTPUT_IMAGE_WEBP, OUTPUT_IMAGE_JPEG})
 RESIZE_NONE = "none"
 RESIZE_PERCENT = "percent"
 RESIZE_TARGET_HEIGHT = "target_height"
-VALID_RESIZE_MODES = frozenset({RESIZE_NONE, RESIZE_PERCENT, RESIZE_TARGET_HEIGHT})
+RESIZE_TARGET_WIDTH = "target_width"
+RESIZE_TARGET_LONGEST = "target_longest"
+TARGET_DIM_RESIZE_MODES = frozenset({RESIZE_TARGET_HEIGHT, RESIZE_TARGET_WIDTH, RESIZE_TARGET_LONGEST})
+VALID_RESIZE_MODES = frozenset({
+    RESIZE_NONE,
+    RESIZE_PERCENT,
+    RESIZE_TARGET_HEIGHT,
+    RESIZE_TARGET_WIDTH,
+    RESIZE_TARGET_LONGEST,
+})
+
+LONG_STRIP_ASPECT_RATIO = 2.5
+
+FILTER_SIZE = "size"
+FILTER_SIZE_OR_DIM = "size_or_dim"
+FILTER_SIZE_AND_DIM = "size_and_dim"
+FILTER_DIM = "dim"
+VALID_CANDIDATE_FILTERS = frozenset({FILTER_SIZE, FILTER_SIZE_OR_DIM, FILTER_SIZE_AND_DIM, FILTER_DIM})
 
 HEIGHT_PRESETS: Tuple[int, ...] = (1800, 2400, 3200)
+WIDTH_PRESETS: Tuple[int, ...] = (800, 1200, 1600, 2400)
 PERCENT_PRESETS: Tuple[int, ...] = (50, 75, 85)
 
 DEFAULT_AVG_MB_THRESHOLD = 3.0
@@ -81,6 +99,7 @@ class OptimizeOptions:
 
     avg_mb_threshold: float = DEFAULT_AVG_MB_THRESHOLD
     include_lossless: bool = True
+    candidate_filter: str = FILTER_SIZE
     image_format: str = OUTPUT_IMAGE_WEBP
     quality: int = DEFAULT_QUALITY
     resize_mode: str = RESIZE_NONE
@@ -88,6 +107,11 @@ class OptimizeOptions:
     target_height: int = 2400
     output_archive_format: str = OUTPUT_ARCHIVE_SAME
     force_extension_change: bool = False
+
+    @property
+    def target_dimension(self) -> int:
+        """Target pixel limit for max-height / max-width / max-longest-side resize modes."""
+        return self.target_height
 
     def __post_init__(self) -> None:
         fmt = self.image_format.lower().strip()
@@ -107,6 +131,11 @@ class OptimizeOptions:
             raise ValueError(f"Unsupported resize mode: {self.resize_mode!r}")
         object.__setattr__(self, "resize_mode", mode)
 
+        cfilter = self.candidate_filter.lower().strip()
+        if cfilter not in VALID_CANDIDATE_FILTERS:
+            raise ValueError(f"Unsupported candidate filter: {self.candidate_filter!r}")
+        object.__setattr__(self, "candidate_filter", cfilter)
+
         if not (MIN_QUALITY <= int(self.quality) <= MAX_QUALITY):
             raise ValueError(f"Quality must be between {MIN_QUALITY} and {MAX_QUALITY}, got {self.quality}")
         object.__setattr__(self, "quality", int(self.quality))
@@ -115,8 +144,8 @@ class OptimizeOptions:
             raise ValueError(f"Resize percent must be between 10 and 99, got {self.resize_percent}")
         object.__setattr__(self, "resize_percent", int(self.resize_percent))
 
-        if mode == RESIZE_TARGET_HEIGHT and int(self.target_height) <= 0:
-            raise ValueError(f"Target height must be positive, got {self.target_height}")
+        if mode in TARGET_DIM_RESIZE_MODES and int(self.target_height) <= 0:
+            raise ValueError(f"Target dimension must be positive, got {self.target_height}")
         object.__setattr__(self, "target_height", int(self.target_height))
 
         object.__setattr__(self, "avg_mb_threshold", float(self.avg_mb_threshold))
@@ -134,6 +163,9 @@ class CandidateRecord:
     max_page_height: int
     reasons: Tuple[str, ...] = ()
     root_id: Optional[int] = None
+    max_page_width: int = 0
+    max_longest_side: int = 0
+    animated_count: int = 0
 
     @property
     def reason(self) -> str:
@@ -250,8 +282,22 @@ def _is_cancelled(stop_event: Optional[threading.Event]) -> bool:
     return stop_event is not None and stop_event.is_set()
 
 
+def is_long_strip(width: int, height: int) -> bool:
+    """Return True when an image's height-to-width ratio exceeds :data:`LONG_STRIP_ASPECT_RATIO` (webcomic strip)."""
+    return width > 0 and height > 0 and (height / float(width)) > LONG_STRIP_ASPECT_RATIO
+
+
+def _is_animated_image(img: Any) -> bool:
+    """Return True when a Pillow image has multiple animation frames (animated GIF / WebP / APNG)."""
+    return bool(getattr(img, "is_animated", False)) and int(getattr(img, "n_frames", 1)) > 1
+
+
 def compute_target_size(width: int, height: int, options: OptimizeOptions) -> Tuple[int, int]:
-    """Return ``(new_width, new_height)`` preserving aspect ratio and never upscaling."""
+    """Return ``(new_width, new_height)`` preserving aspect ratio and never upscaling.
+
+    In :data:`RESIZE_TARGET_HEIGHT` mode, continuous long-strip pages (aspect ratio > :data:`LONG_STRIP_ASPECT_RATIO`)
+    are returned unchanged so webcomics are not crushed to an unreadable width.
+    """
     if width <= 0 or height <= 0:
         return width, height
     if options.resize_mode == RESIZE_NONE:
@@ -264,11 +310,27 @@ def compute_target_size(width: int, height: int, options: OptimizeOptions) -> Tu
         new_h = max(1, min(height, int(round(height * scale))))
         return new_w, new_h
     if options.resize_mode == RESIZE_TARGET_HEIGHT:
-        if height <= options.target_height:
+        if is_long_strip(width, height) or height <= options.target_height:
             return width, height
         scale = options.target_height / float(height)
         new_w = max(1, min(width, int(round(width * scale))))
         return new_w, options.target_height
+    if options.resize_mode == RESIZE_TARGET_WIDTH:
+        if width <= options.target_height:
+            return width, height
+        scale = options.target_height / float(width)
+        new_h = max(1, min(height, int(round(height * scale))))
+        return options.target_height, new_h
+    if options.resize_mode == RESIZE_TARGET_LONGEST:
+        longest = max(width, height)
+        if longest <= options.target_height:
+            return width, height
+        scale = options.target_height / float(longest)
+        if height >= width:
+            new_w = max(1, min(width, int(round(width * scale))))
+            return new_w, options.target_height
+        new_h = max(1, min(height, int(round(height * scale))))
+        return options.target_height, new_h
     return width, height
 
 
@@ -368,35 +430,76 @@ def inspect_archive(path: Path, options: OptimizeOptions, *,
                 return None, SkippedArchive(path, "Archive contains no image pages")
             page_count = len(entries)
             lossless_count = 0
+            animated_count = 0
             max_height = 0
+            max_width = 0
+            max_longest = 0
             for info in entries:
                 if _is_cancelled(stop_event):
                     return None, None
                 entry_ext = posixpath.splitext(info.filename)[1].lower()
                 is_lossless = entry_ext in LOSSLESS_EXTS
+                is_animated = False
                 try:
                     with zf.open(info, "r") as fh:
                         with Image.open(fh) as img:
-                            fmt = (img.format or "").upper()
-                            if fmt in LOSSLESS_FORMATS:
-                                is_lossless = True
-                            if img.height > max_height:
-                                max_height = int(img.height)
+                            is_animated = _is_animated_image(img)
+                            if not is_animated:
+                                fmt = (img.format or "").upper()
+                                if fmt in LOSSLESS_FORMATS:
+                                    is_lossless = True
+                                w, h = int(img.width), int(img.height)
+                                if not is_long_strip(w, h) and h > max_height:
+                                    max_height = h
+                                if w > max_width:
+                                    max_width = w
+                                longest = max(w, h)
+                                if longest > max_longest:
+                                    max_longest = longest
                 except Exception:  # noqa: BLE001 - fall back to extension check for lossless
                     pass
-                if is_lossless:
+                if is_animated:
+                    animated_count += 1
+                elif is_lossless:
                     lossless_count += 1
     except (zipfile.BadZipFile, zipfile.LargeZipFile, OSError, EOFError, RuntimeError) as exc:
         return None, SkippedArchive(path, f"Unreadable zip archive ({type(exc).__name__})")
 
+    if animated_count * 2 > page_count:
+        return None, SkippedArchive(path, f"Majority animated pages ({animated_count}/{page_count}); skipped")
+
     avg_mb = (current_size / float(page_count)) / float(_MIB)
+    size_match = options.avg_mb_threshold > 0 and avg_mb >= options.avg_mb_threshold
+    lossless_match = options.include_lossless and lossless_count > 0
+
+    dim_label = ""
+    measured_dim = 0
+    dim_limit = 0
+    if options.resize_mode == RESIZE_TARGET_HEIGHT:
+        dim_label, measured_dim, dim_limit = "Max height", max_height, options.target_height
+    elif options.resize_mode == RESIZE_TARGET_WIDTH:
+        dim_label, measured_dim, dim_limit = "Max width", max_width, options.target_height
+    elif options.resize_mode == RESIZE_TARGET_LONGEST:
+        dim_label, measured_dim, dim_limit = "Max longest side", max_longest, options.target_height
+    dim_match = dim_limit > 0 and measured_dim > dim_limit
+
+    cfilter = options.candidate_filter
+    include_size_reason = size_match and (
+        cfilter in (FILTER_SIZE, FILTER_SIZE_OR_DIM)
+        or (cfilter == FILTER_SIZE_AND_DIM and dim_match)
+    )
+    include_dim_reason = dim_match and (
+        cfilter in (FILTER_SIZE_OR_DIM, FILTER_DIM)
+        or (cfilter == FILTER_SIZE_AND_DIM and size_match)
+    )
+
     reasons: List[str] = []
-    if options.avg_mb_threshold > 0 and avg_mb >= options.avg_mb_threshold:
+    if include_size_reason:
         reasons.append(f"Avg {avg_mb:.2f} MB/page >= {options.avg_mb_threshold:.1f} MB")
-    if options.include_lossless and lossless_count > 0:
+    if lossless_match:
         reasons.append(f"{lossless_count} lossless page{'s' if lossless_count != 1 else ''}")
-    if options.resize_mode == RESIZE_TARGET_HEIGHT and max_height > options.target_height:
-        reasons.append(f"Max height {max_height} px > {options.target_height} px")
+    if include_dim_reason:
+        reasons.append(f"{dim_label} {measured_dim} px > {dim_limit} px")
 
     if not reasons:
         return None, None
@@ -410,6 +513,9 @@ def inspect_archive(path: Path, options: OptimizeOptions, *,
         max_page_height=max_height,
         reasons=tuple(reasons),
         root_id=_root_id_for_path(db, path),
+        max_page_width=max_width,
+        max_longest_side=max_longest,
+        animated_count=animated_count,
     ), None
 
 
@@ -460,7 +566,7 @@ def _reencode_page(raw_bytes: bytes, entry_name: str, options: OptimizeOptions) 
     """
     Image, ImageOps = _require_pillow()
     with Image.open(io.BytesIO(raw_bytes)) as img:
-        if getattr(img, "is_animated", False) and getattr(img, "n_frames", 1) > 1:
+        if _is_animated_image(img):
             return raw_bytes, entry_name
 
         try:
@@ -635,6 +741,30 @@ def optimize_archive(source_path: Path | str, options: Optional[OptimizeOptions]
                 return ArchiveResult(src, src, STATUS_SKIPPED, original_size, original_size,
                                      reason="Archive contains no image pages")
             expected_pages = len(image_infos)
+            Image, _ImageOps = _require_pillow()
+            animated_count = 0
+            for info in image_infos:
+                if _is_cancelled(stop_event):
+                    return ArchiveResult(src, src, STATUS_CANCELLED, original_size, original_size,
+                                         page_count=expected_pages, reason="Cancelled")
+                try:
+                    with zin.open(info, "r") as fh, Image.open(fh) as img:
+                        if _is_animated_image(img):
+                            animated_count += 1
+                except Exception:  # noqa: BLE001
+                    pass
+            if animated_count * 2 > expected_pages:
+                return ArchiveResult(
+                    source_path=src,
+                    output_path=src,
+                    status=STATUS_SKIPPED,
+                    original_size=original_size,
+                    new_size=original_size,
+                    page_count=expected_pages,
+                    reason=f"Majority animated pages ({animated_count}/{expected_pages}); skipped",
+                    root_id=_root_id_for_path(db, src),
+                )
+
             image_names = {info.filename for info in image_infos}
             non_image_count = sum(1 for info in all_infos if not info.is_dir() and info.filename not in image_names)
 
@@ -767,7 +897,12 @@ def optimize_archives(paths: Sequence[Path | str], options: Optional[OptimizeOpt
 __all__ = [
     "DEFAULT_AVG_MB_THRESHOLD",
     "DEFAULT_QUALITY",
+    "FILTER_DIM",
+    "FILTER_SIZE",
+    "FILTER_SIZE_AND_DIM",
+    "FILTER_SIZE_OR_DIM",
     "HEIGHT_PRESETS",
+    "LONG_STRIP_ASPECT_RATIO",
     "LOSSLESS_EXTS",
     "LOSSLESS_FORMATS",
     "MAX_QUALITY",
@@ -781,6 +916,8 @@ __all__ = [
     "RESIZE_NONE",
     "RESIZE_PERCENT",
     "RESIZE_TARGET_HEIGHT",
+    "RESIZE_TARGET_LONGEST",
+    "RESIZE_TARGET_WIDTH",
     "SKIPPED_ARCHIVE_EXTS",
     "STATUS_CANCELLED",
     "STATUS_FAILED",
@@ -788,6 +925,9 @@ __all__ = [
     "STATUS_OPTIMIZED",
     "STATUS_SKIPPED",
     "SUPPORTED_ARCHIVE_EXTS",
+    "TARGET_DIM_RESIZE_MODES",
+    "VALID_CANDIDATE_FILTERS",
+    "WIDTH_PRESETS",
     "ArchiveResult",
     "CandidateRecord",
     "OptimizeOptions",
@@ -799,6 +939,7 @@ __all__ = [
     "format_bytes",
     "inspect_archive",
     "invalidate_page_hashes",
+    "is_long_strip",
     "optimize_archive",
     "optimize_archives",
     "request_mangapixer_scan_for_roots",

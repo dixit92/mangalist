@@ -36,6 +36,10 @@ from .. import optimizer
 from ..optimizer import (
     DEFAULT_AVG_MB_THRESHOLD,
     DEFAULT_QUALITY,
+    FILTER_DIM,
+    FILTER_SIZE,
+    FILTER_SIZE_AND_DIM,
+    FILTER_SIZE_OR_DIM,
     HEIGHT_PRESETS,
     MAX_QUALITY,
     MIN_QUALITY,
@@ -48,7 +52,11 @@ from ..optimizer import (
     RESIZE_NONE,
     RESIZE_PERCENT,
     RESIZE_TARGET_HEIGHT,
+    RESIZE_TARGET_LONGEST,
+    RESIZE_TARGET_WIDTH,
     STATUS_FAILED,
+    TARGET_DIM_RESIZE_MODES,
+    WIDTH_PRESETS,
     CandidateRecord,
     OptimizeOptions,
     OptimizeSummary,
@@ -232,6 +240,13 @@ class OptimizeDialog(QDialog):
         self.threshold_spin.setToolTip("Include archives whose average size per image meets or exceeds this threshold")
         left_form.addRow("Avg size / image:", self.threshold_spin)
 
+        self.filter_combo = QComboBox()
+        self.filter_combo.addItem("Avg size / image", FILTER_SIZE)
+        self.filter_combo.addItem("Avg size OR target dimension", FILTER_SIZE_OR_DIM)
+        self.filter_combo.addItem("Avg size AND target dimension", FILTER_SIZE_AND_DIM)
+        self.filter_combo.addItem("Target dimension only", FILTER_DIM)
+        left_form.addRow("Match criteria:", self.filter_combo)
+
         self.include_lossless_check = QCheckBox("Always include lossless (PNG / BMP / TIFF)")
         self.include_lossless_check.setChecked(True)
         left_form.addRow("", self.include_lossless_check)
@@ -251,7 +266,9 @@ class OptimizeDialog(QDialog):
         self.resize_mode_combo = QComboBox()
         self.resize_mode_combo.addItem("None (re-encode only)", RESIZE_NONE)
         self.resize_mode_combo.addItem("Percent", RESIZE_PERCENT)
-        self.resize_mode_combo.addItem("Target height", RESIZE_TARGET_HEIGHT)
+        self.resize_mode_combo.addItem("Max height (skips webcomic strips)", RESIZE_TARGET_HEIGHT)
+        self.resize_mode_combo.addItem("Max width (good for webcomics)", RESIZE_TARGET_WIDTH)
+        self.resize_mode_combo.addItem("Max longest side", RESIZE_TARGET_LONGEST)
         self.resize_mode_combo.currentIndexChanged.connect(self._update_resize_controls)
         right_form.addRow("Resize:", self.resize_mode_combo)
 
@@ -281,10 +298,25 @@ class OptimizeDialog(QDialog):
         self.height_spin.setValue(2400)
         self.height_spin.setSuffix(" px")
 
+        self.width_combo = QComboBox()
+        for w in WIDTH_PRESETS:
+            self.width_combo.addItem(f"{w} px", w)
+        self.width_combo.addItem("Custom…", _HEIGHT_CUSTOM)
+        self.width_combo.setCurrentIndex(2)  # 1600 px
+        self.width_combo.currentIndexChanged.connect(self._on_width_preset_changed)
+
+        self.width_spin = QSpinBox()
+        self.width_spin.setRange(400, 12000)
+        self.width_spin.setSingleStep(100)
+        self.width_spin.setValue(1600)
+        self.width_spin.setSuffix(" px")
+
         resize_val_row.addWidget(self.percent_combo)
         resize_val_row.addWidget(self.percent_spin)
         resize_val_row.addWidget(self.height_combo)
         resize_val_row.addWidget(self.height_spin)
+        resize_val_row.addWidget(self.width_combo)
+        resize_val_row.addWidget(self.width_spin)
         self.resize_value_label = QLabel("Scale:")
         right_form.addRow(self.resize_value_label, resize_val_row)
 
@@ -396,19 +428,46 @@ class OptimizeDialog(QDialog):
         else:
             self.height_spin.setVisible(True)
 
+    def _on_width_preset_changed(self) -> None:
+        val = self.width_combo.currentData()
+        if isinstance(val, int) and val > 0:
+            self.width_spin.setValue(val)
+            self.width_spin.setVisible(False)
+        else:
+            self.width_spin.setVisible(True)
+
     def _update_resize_controls(self) -> None:
         mode = self.resize_mode_combo.currentData()
         is_pct = mode == RESIZE_PERCENT
-        is_h = mode == RESIZE_TARGET_HEIGHT
-        self.resize_value_label.setVisible(is_pct or is_h)
+        is_h_or_long = mode in (RESIZE_TARGET_HEIGHT, RESIZE_TARGET_LONGEST)
+        is_w = mode == RESIZE_TARGET_WIDTH
+        has_dim = mode in TARGET_DIM_RESIZE_MODES
+        self.resize_value_label.setVisible(is_pct or is_h_or_long or is_w)
         self.percent_combo.setVisible(is_pct)
         self.percent_spin.setVisible(is_pct and self.percent_combo.currentData() == -1)
-        self.height_combo.setVisible(is_h)
-        self.height_spin.setVisible(is_h and self.height_combo.currentData() == _HEIGHT_CUSTOM)
+        self.height_combo.setVisible(is_h_or_long)
+        self.height_spin.setVisible(is_h_or_long and self.height_combo.currentData() == _HEIGHT_CUSTOM)
+        self.width_combo.setVisible(is_w)
+        self.width_spin.setVisible(is_w and self.width_combo.currentData() == _HEIGHT_CUSTOM)
         if is_pct:
             self.resize_value_label.setText("Percent:")
-        elif is_h:
+        elif mode == RESIZE_TARGET_HEIGHT:
             self.resize_value_label.setText("Max height:")
+        elif is_w:
+            self.resize_value_label.setText("Max width:")
+        elif mode == RESIZE_TARGET_LONGEST:
+            self.resize_value_label.setText("Max longest side:")
+
+        busy = self._worker is not None and self._worker.isRunning()
+        self.filter_combo.setEnabled((not busy) and has_dim)
+        if has_dim:
+            self.filter_combo.setToolTip(
+                "Choose whether candidate scanning filters by average size/image, target dimension, or both"
+            )
+        else:
+            self.filter_combo.setToolTip(
+                "Select a Max height, Max width, or Max longest side resize mode to filter by dimensions"
+            )
 
     def _update_extension_note(self) -> None:
         changing_ext = self.archive_format_combo.currentData() != OUTPUT_ARCHIVE_SAME
@@ -431,16 +490,26 @@ class OptimizeDialog(QDialog):
         resize_mode = str(self.resize_mode_combo.currentData())
         pct_data = self.percent_combo.currentData()
         resize_percent = int(pct_data) if isinstance(pct_data, int) and pct_data > 0 else int(self.percent_spin.value())
-        h_data = self.height_combo.currentData()
-        target_height = int(h_data) if isinstance(h_data, int) and h_data > 0 else int(self.height_spin.value())
+        if resize_mode == RESIZE_TARGET_WIDTH:
+            w_data = self.width_combo.currentData()
+            target_dim = int(w_data) if isinstance(w_data, int) and w_data > 0 else int(self.width_spin.value())
+        else:
+            h_data = self.height_combo.currentData()
+            target_dim = int(h_data) if isinstance(h_data, int) and h_data > 0 else int(self.height_spin.value())
+        candidate_filter = (
+            str(self.filter_combo.currentData())
+            if resize_mode in TARGET_DIM_RESIZE_MODES
+            else FILTER_SIZE
+        )
         return OptimizeOptions(
             avg_mb_threshold=float(self.threshold_spin.value()),
             include_lossless=bool(self.include_lossless_check.isChecked()),
+            candidate_filter=candidate_filter,
             image_format=str(self.image_format_combo.currentData()),
             quality=int(self.quality_spin.value()),
             resize_mode=resize_mode,
             resize_percent=resize_percent,
-            target_height=target_height,
+            target_height=target_dim,
             output_archive_format=str(self.archive_format_combo.currentData()),
         )
 
@@ -535,6 +604,7 @@ class OptimizeDialog(QDialog):
             self.source_combo,
             self.btn_choose_folder,
             self.threshold_spin,
+            self.filter_combo,
             self.include_lossless_check,
             self.image_format_combo,
             self.quality_spin,
@@ -543,12 +613,16 @@ class OptimizeDialog(QDialog):
             self.percent_spin,
             self.height_combo,
             self.height_spin,
+            self.width_combo,
+            self.width_spin,
             self.archive_format_combo,
             self.btn_scan,
             self.btn_select_all,
             self.btn_select_none,
         ):
             w.setEnabled(not busy)
+        if not busy:
+            self._update_resize_controls()
         self.btn_cancel_op.setVisible(busy)
         self.btn_cancel_op.setEnabled(busy)
         self.progress_bar.setVisible(busy)
