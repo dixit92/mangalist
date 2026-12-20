@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..library_move import cleanup_concluded_targets, concluded_target, set_concluded_target
 from ..renamer import ENFORCE_LABELS
 from ..store import Root, RootError
 from ..store.exclusions import InvalidPattern, TreeListing, list_tree, normalize_pattern, preview
@@ -59,6 +60,9 @@ PREVIEW_LIMIT = 500
 AUTO_TIP = ("Automatic downloads for this library's series that have no mode of their own (set one per series in the "
             "List's row menu):\n" + "\n".join(f"{MODE_LABELS[m]} - {MODE_HELP[m]}" for m in AUTO_MODES) +
             "\nUse the default - the one in Settings > Automation.")
+CONCLUDED_TIP = ("Optional: when a series in this library is both Complete and finished in its country of origin, "
+                 "pre-select this target library in the on-demand 'Move finished to…' action (Complete filter). "
+                 "Never moves automatically.")
 
 
 def global_default_mode(db) -> str:
@@ -88,6 +92,14 @@ class RootsEditor(QWidget):
         self._background = background or start_call
         self._drafts: List[Root] = [copy.deepcopy(r) for r in db.list_roots()]
         self._saved = {r.id: copy.deepcopy(r) for r in self._drafts}
+        self._saved_concluded: Dict[int, Optional[int]] = {
+            r.id: concluded_target(db, r.id) for r in self._drafts if r.id is not None
+        }
+        by_root_id = {r.id: id(r) for r in self._drafts if r.id is not None}
+        self._concluded_drafts: Dict[int, Optional[int]] = {
+            id(r): by_root_id.get(self._saved_concluded.get(r.id)) if r.id is not None else None
+            for r in self._drafts
+        }
         self._removed: List[int] = []
         self._listings: Dict[str, Optional[TreeListing]] = {}
         self._preview_call: Any = None
@@ -102,6 +114,7 @@ class RootsEditor(QWidget):
         self.changed = False
         self.modes_changed = False                  # the last commit changed a library's automatic-download mode
         self.others_changed = False                 # ... and something else (a rescan is due)
+        self.concluded_changed = False              # the last commit changed a library's concluded-move target
         self._build_ui()
         self._refresh_list(select=select)
 
@@ -175,6 +188,12 @@ class RootsEditor(QWidget):
         self.auto_combo.currentIndexChanged.connect(self._on_form_edited)
         form.addRow("Automatic downloads:", self.auto_combo)       # row 3: right under the naming row
         form.setRowVisible(3, self._auto_modes)
+        self.concluded_combo = QComboBox()
+        self.concluded_combo.setObjectName("rootConcludedTarget")
+        self.concluded_combo.setAccessibleName("When finished, move to")
+        self.concluded_combo.setToolTip(CONCLUDED_TIP)
+        self.concluded_combo.currentIndexChanged.connect(self._on_form_edited)
+        form.addRow("When finished, move to…:", self.concluded_combo)
         rv.addWidget(settings)
 
         excl = QGroupBox("Exclusions")
@@ -255,6 +274,21 @@ class RootsEditor(QWidget):
             self.root_list.setCurrentRow(max(0, min(select, len(self._drafts) - 1)))
         self._on_root_selected(self.root_list.currentRow())
 
+    def _refresh_concluded_combo(self, current_root: Optional[Root]) -> None:
+        self.concluded_combo.clear()
+        self.concluded_combo.addItem("(None)", None)
+        if current_root is None:
+            self.concluded_combo.setCurrentIndex(0)
+            return
+        for other in self._drafts:
+            if other is current_root:
+                continue
+            label = other.name or Path(other.path).name or other.path
+            self.concluded_combo.addItem(label, id(other))
+        target_obj_id = self._concluded_drafts.get(id(current_root))
+        idx = self.concluded_combo.findData(target_obj_id)
+        self.concluded_combo.setCurrentIndex(idx if idx >= 0 else 0)
+
     def _on_root_selected(self, _row: int) -> None:
         if self._loading:
             return
@@ -262,13 +296,14 @@ class RootsEditor(QWidget):
         self._loading = True
         enabled = r is not None
         for w in (self.name_edit, self.path_edit, self.enforce_combo,
-                  self.auto_combo, self.excl_list, self.pattern_edit):
+                  self.auto_combo, self.concluded_combo, self.excl_list, self.pattern_edit):
             w.setEnabled(enabled)
         self.name_edit.setText(r.name if r else "")
         self.path_edit.setText(r.path if r else "")
         self.enforce_combo.setCurrentIndex(
             max(0, self.enforce_combo.findData(r.enforce_naming if r else ENFORCE_NAMING_DEFAULT)))
         self.auto_combo.setCurrentIndex(max(0, self.auto_combo.findData(r.auto_mode if r else None)))
+        self._refresh_concluded_combo(r)
         self.excl_list.clear()
         for pat in (r.exclusions if r else []):
             self.excl_list.addItem(pat)
@@ -286,6 +321,7 @@ class RootsEditor(QWidget):
         r.path = self.path_edit.text().strip()
         r.enforce_naming = self.enforce_combo.currentData()
         r.auto_mode = self.auto_combo.currentData()
+        self._concluded_drafts[id(r)] = self.concluded_combo.currentData()
         item = self.root_list.currentItem()
         if item is not None:
             item.setText(f"{r.name or Path(r.path).name}\n{r.path}")
@@ -314,6 +350,7 @@ class RootsEditor(QWidget):
             return None
         self.error_label.clear()
         self._drafts.append(draft)
+        self._concluded_drafts[id(draft)] = None
         self.changed = True
         self._refresh_list(select=len(self._drafts) - 1)
         return draft
@@ -323,6 +360,11 @@ class RootsEditor(QWidget):
         if not (0 <= i < len(self._drafts)):
             return
         r = self._drafts.pop(i)
+        removed_obj_id = id(r)
+        self._concluded_drafts.pop(removed_obj_id, None)
+        for k, v in list(self._concluded_drafts.items()):
+            if v == removed_obj_id:
+                self._concluded_drafts[k] = None
         if r.id is not None:
             self._removed.append(r.id)
         self.changed = True
@@ -502,9 +544,11 @@ class RootsEditor(QWidget):
             self.error_label.setText(str(exc))
             return False
         self.modes_changed, self.others_changed = self._what_changed()
+        self.concluded_changed = self._concluded_changed()
         try:
             for root_id in self._removed:
                 self._db.remove_root(root_id)
+                cleanup_concluded_targets(self._db, root_id)
             for r in self._drafts:
                 if r.id is None:
                     saved = self._db.add_root(r.path, r.name,
@@ -513,18 +557,41 @@ class RootsEditor(QWidget):
                     r.id = saved.id
                 else:
                     self._db.update_root(r)
+            obj_to_id = {id(r): r.id for r in self._drafts if r.id is not None}
+            for r in self._drafts:
+                if r.id is None:
+                    continue
+                target_obj_id = self._concluded_drafts.get(id(r))
+                target_root_id = obj_to_id.get(target_obj_id) if target_obj_id is not None else None
+                set_concluded_target(self._db, r.id, target_root_id)
         except RootError as exc:
             self.error_label.setText(str(exc))
             return False
         self._removed.clear()
         self._saved = {r.id: copy.deepcopy(r) for r in self._drafts}
+        self._saved_concluded = {r.id: concluded_target(self._db, r.id) for r in self._drafts if r.id is not None}
         self.changed = True
         self.error_label.clear()
         return True
 
     def has_unsaved_edits(self) -> bool:
         """The drafts differ from what is stored (a root added, removed or edited) - not merely shown or selected."""
-        return any(self._what_changed())
+        return any(self._what_changed()) or self._concluded_changed()
+
+    def _concluded_changed(self) -> bool:
+        obj_to_id = {id(r): r.id for r in self._drafts}
+        for r in self._drafts:
+            target_obj_id = self._concluded_drafts.get(id(r))
+            draft_target = obj_to_id.get(target_obj_id) if target_obj_id is not None else None
+            if r.id is None:
+                if target_obj_id is not None:
+                    return True
+                continue
+            if target_obj_id is not None and draft_target is None:
+                return True
+            if draft_target != self._saved_concluded.get(r.id):
+                return True
+        return False
 
     def _what_changed(self) -> tuple:
         """(a library's automatic-download mode changed, anything else changed): a change of the modes alone needs no

@@ -9,11 +9,12 @@ from urllib.parse import quote
 
 from PySide6.QtCore import QModelIndex, QPoint, Qt
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import QMenu, QMessageBox
+from PySide6.QtWidgets import QMenu, QMessageBox, QPushButton
 
 from .. import config, mu_cache, process_pool
 from ..models import MangaEntry
 from ..scanner import folder_scopes, series_scopes
+from ..states import State
 from ..store import Root
 from . import lanes
 from .background import describe_error
@@ -31,6 +32,9 @@ from .top_bar import TAB_DOWNLOAD, TAB_LIST
 from .volumes_target import search_titles
 
 _log = logging.getLogger("mangalist.gui.main_window")
+MOVE_FINISHED_LABEL = "Move finished to…"
+MOVE_FINISHED_TIP = ("Preview moving Complete series that have ended in their country of origin to another library "
+                     "(never moves automatically)")
 
 
 class _MainWindowMenusMixin:
@@ -308,6 +312,8 @@ class _MainWindowMenusMixin:
 
         actions.append(QuickAction("Rescan library", "Library", self._on_rescan))
         actions.append(QuickAction("Rename library…", "Library", self.rename_library))
+        if self._list.current_filter() == State.COMPLETE.value and len(self._roots()) > 1:
+            actions.append(QuickAction(MOVE_FINISHED_LABEL, "Library", self._on_move_finished_clicked))
         actions.append(QuickAction("Add series…", "Library", self._on_add_series))
         actions.append(QuickAction("Open Settings…", "App", self._on_settings))
         return actions
@@ -873,6 +879,7 @@ class _MainWindowMenusMixin:
         act_get = act_new = act_aside = act_replace = None
         act_dupes = None
         act_exclude = None
+        act_move_finished = None
         act_rename = None
         act_copy_path = None
         act_confirm_toggle = None
@@ -939,6 +946,9 @@ class _MainWindowMenusMixin:
                                  "volume list, or estimated ranges): listed for you to confirm, then moved to the "
                                  "holding folder (restorable)")
             series.add_move_to_library(menu=files_menu)
+            if self._list.current_filter() == State.COMPLETE.value and len(self._roots()) > 1:
+                act_move_finished = files_menu.addAction(MOVE_FINISHED_LABEL)
+                act_move_finished.setToolTip(MOVE_FINISHED_TIP)
             act_exclude = files_menu.addAction("Exclude from its library…")
             act_exclude.setToolTip("Add this folder to its library's exclusions: MangaList stops scanning it (its files "
                                    "are not touched; Settings > Library undoes it)")
@@ -984,6 +994,9 @@ class _MainWindowMenusMixin:
             files_menu.setToolTipsVisible(True)
             act_rename = files_menu.addAction(f"Rename {n} series to the scheme…")
             series.add_move_to_library(menu=files_menu)
+            if self._list.current_filter() == State.COMPLETE.value and len(self._roots()) > 1:
+                act_move_finished = files_menu.addAction(MOVE_FINISHED_LABEL)
+                act_move_finished.setToolTip(MOVE_FINISHED_TIP)
             act_exclude = files_menu.addAction(f"Exclude {n} folders from their libraries…")
 
             meta_menu = menu.addMenu("Metadata & MU")
@@ -1027,6 +1040,10 @@ class _MainWindowMenusMixin:
             self._open_url(link_actions[chosen])
         elif act_exclude is not None and chosen is act_exclude:
             self.exclude_from_library(entries)
+        elif act_move_finished is not None and chosen is act_move_finished:
+            said = self.move_finished_series()
+            if said:
+                self._status_label.setText(said)
         elif act_rename is not None and chosen is act_rename:
             self.rename_series(entries)
         elif chosen is act_get and act_get is not None:
@@ -1325,10 +1342,102 @@ class _MainWindowMenusMixin:
                 out.add(sid)
         return out
 
+    # --- Concluded-root move: opt-in on-demand action in the Complete filter ---------------------------------
+
+    def _setup_concluded_move_action(self) -> None:
+        """Attach the on-demand 'Move finished to…' button to the List filter bar (shown only on Complete + >1 root)."""
+        if getattr(self, "_btn_move_finished", None) is not None:
+            return
+        btn = QPushButton(MOVE_FINISHED_LABEL)
+        btn.setObjectName("btnMoveFinished")
+        btn.setToolTip(MOVE_FINISHED_TIP)
+        btn.setVisible(False)
+        btn.clicked.connect(self._on_move_finished_clicked)
+        layout = self._list.filter_bar.layout()
+        if layout is not None:
+            idx = layout.indexOf(self._list.btn_rename)
+            if idx >= 0:
+                layout.insertWidget(idx, btn, 0, Qt.AlignmentFlag.AlignTop)
+            else:
+                layout.addWidget(btn, 0, Qt.AlignmentFlag.AlignTop)
+        self._btn_move_finished = btn
+        self._list.filter_changed.connect(self._update_move_finished_button)
+        self._top.library_changed.connect(lambda _id=None: self._update_move_finished_button())
+
+    def _update_move_finished_button(self, filter_key=None) -> None:
+        btn = getattr(self, "_btn_move_finished", None)
+        if btn is None:
+            return
+        active = self._list.current_filter() if filter_key is None else filter_key
+        btn.setVisible(active == State.COMPLETE.value and len(self._roots()) > 1)
+
+    def _on_move_finished_clicked(self) -> None:
+        said = self.move_finished_series(anchor=getattr(self, "_btn_move_finished", None))
+        if said:
+            self._status_label.setText(said)
+
+    def _finished_move_candidates(self, *, target_root_id: Optional[int] = None):
+        from .. import library_move
+
+        roots = self._roots()
+        triples = []
+        for r in range(self._model.rowCount()):
+            e = self._model.entry_at(r)
+            if e is None:
+                continue
+            if self._library is not None and getattr(e, "root_id", None) != self._library:
+                continue
+            triples.append((e, self._model.state_at(r), self._model.knowledge_at(r)))
+        return library_move.finished_move_candidates(self._db, triples, roots, target_root_id=target_root_id)
+
+    def move_finished_series(self, *, anchor=None, target_root_id: Optional[int] = None) -> str:
+        """On-demand move of locally Complete + finished-in-origin series via the previewed journal move dialog.
+
+        Never runs automatically and never prompts single-library users. When a single configured concluded target
+        applies, pre-selects it in the preview dialog; otherwise lets the user pick any other library root first."""
+        roots = self._roots()
+        if len(roots) < 2:
+            return ""
+        candidates = self._finished_move_candidates(target_root_id=target_root_id)
+        if not candidates:
+            self.tell_move(MOVE_FINISHED_LABEL,
+                           "No series in this view are both Complete and finished in their country of origin.")
+            return "Move finished: no finished complete series to move."
+        chosen_target = target_root_id
+        if chosen_target is None:
+            configured = sorted({c.target_root_id for c in candidates if c.target_root_id is not None})
+            if len(configured) == 1:
+                chosen_target = configured[0]
+            else:
+                eligible = [r for r in roots if any(c.root_id != r.id for c in candidates)]
+                if not eligible:
+                    self.tell_move(MOVE_FINISHED_LABEL, "No other library folder is available for these series.")
+                    return "Move finished: no eligible target library."
+                menu = QMenu(anchor or self._table)
+                menu.setToolTipsVisible(True)
+                actions = {}
+                for r in eligible:
+                    act = menu.addAction(r.name)
+                    act.setToolTip(f"{r.path} (configured target)" if r.id in configured else str(r.path))
+                    actions[act] = r.id
+                pos = (anchor.mapToGlobal(QPoint(0, anchor.height())) if anchor is not None
+                       else self.mapToGlobal(QPoint(0, 0)))
+                chosen = self._exec_menu(menu, pos)
+                if chosen is None or chosen not in actions:
+                    return ""
+                chosen_target = actions[chosen]
+        to_move = [c for c in candidates if c.root_id != chosen_target]
+        if not to_move:
+            target_name = next((r.name for r in roots if r.id == chosen_target), "the target library")
+            self.tell_move(MOVE_FINISHED_LABEL, f"All finished Complete series are already in {target_name}.")
+            return f"Move finished: all already in {target_name}."
+        return self.move_to_library([c.folder for c in to_move], chosen_target)
+
     # --- Automatic downloads: the per-series mode, the mode chip, the bulk find ---------------------------
 
     def _make_auto_modes(self) -> None:
         """The per-series modes, when the downloads backend offers automatic downloads (auto_modes.py)."""
+        self._setup_concluded_move_action()
         from .auto_modes import AutoModes
 
         if self._volumes_backend is None or not AutoModes.available(self._volumes_backend):
