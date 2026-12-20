@@ -760,9 +760,6 @@ class DownloadTab(QWidget):
             out.append(row)
         return out
 
-    def _add_found_rows(self, found: Dict[int, list]) -> None:
-        self.tree.addTopLevelItems(self._build_found_rows(found, self.found_names()))
-
     def _select_found_row(self) -> None:
         """Keep the series the Found view shows selected in the list (none: every series)."""
         sid = self.found.series_filter()

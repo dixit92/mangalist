@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import datetime
 import logging
-import os
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from PySide6.QtCore import QByteArray, QModelIndex, QPoint, Qt, QThread, QTimer
@@ -26,7 +25,6 @@ from PySide6.QtWidgets import (
 
 from .. import config, creator_names, process_pool, store, wanted
 from .._version import __version__
-from ..alias_search import hint_text
 from ..models import MangaEntry
 from ..scanner import LibraryScan, RootScan, journal_mark, scan_and_record_library  # noqa: F401 - re-exported for tests
 from ..store import Root
@@ -79,7 +77,6 @@ from .table_model import (
     COL_VERDICT,
     COL_VOL,
     COLUMNS,
-    SUBTITLE_ROLE,
     MangaTableModel,
     column_label,
 )
