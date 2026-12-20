@@ -75,7 +75,7 @@ QUEUE = {"state": "STARTED", "queue": [{"chapterId": 11, "state": "DOWNLOADING",
 ROUTES = {
     ("GET", "/about"): {"name": "MangaList extension host", "version": "0.2.0"},
     ("GET", "/settings"): {"version": "0.2.0", "downloadAsCbz": True, "downloadsPath": "/config/extension-host/downloads",
-                           "flareSolverr": True, "flareSolverrUrl": "http://192.168.2.50:8191"},
+                           "flareSolverr": True, "flareSolverrUrl": "http://192.168.2.50:8191", "webView": "ready"},
     ("GET", "/sources"): [{"id": MANGADEX_EN, "name": "MangaDex", "displayName": "MangaDex (EN)", "lang": "en",
                            "extension": MANGADEX_PKG},
                           {"id": "0", "name": "Local source", "displayName": "Local source", "lang": "localsourcelang",
@@ -107,7 +107,8 @@ def test_implements_the_contract_and_the_settings(session):
     assert c.version() == "0.2.0"
     assert make(session).server_settings() == {
         "version": "0.2.0", "download_as_cbz": True, "downloads_path": "/config/extension-host/downloads",
-        "auth_mode": "NONE", "flaresolverr": True, "flaresolverr_url": "http://192.168.2.50:8191"}
+        "auth_mode": "NONE", "flaresolverr": True, "flaresolverr_url": "http://192.168.2.50:8191",
+        "webview": "ready"}
     req = session.requests[0]
     assert req["headers"]["User-Agent"].startswith("MangaList/") and req["body"] is None
 

@@ -297,6 +297,37 @@ def host_env(env: Optional[Mapping[str, str]] = None) -> dict:
     return out
 
 
+def clear_stale_webview_locks(data_dir: Path) -> List[str]:
+    """Remove Chromium's stale ``Singleton*`` profile locks from ``<data>/extension-host/cache/kcef`` before starting
+    the host (a recreated container gets a new hostname, which otherwise makes Chromium exit with code 21). Returns
+    the names removed."""
+    profile = Path(data_dir) / DATA_NAME / "cache" / "kcef"
+    removed: List[str] = []
+    for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+        target = profile / name
+        try:
+            if target.exists() or target.is_symlink():
+                target.unlink()
+                removed.append(name)
+                _log.info("Extension host: removed stale Chromium %s", name)
+        except OSError as exc:
+            _log.warning("Extension host: could not remove Chromium %s (%s)", name, exc)
+    return removed
+
+
+def _kill_process_group(process) -> None:
+    """Best-effort cleanup of any lingering Chromium helper processes in the host's process group (POSIX only)."""
+    if os.name != "posix":
+        return
+    pid = getattr(process, "pid", None)
+    if not isinstance(pid, int) or pid <= 0:
+        return
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
 class Supervisor:
     """One host process, kept as :func:`wanted` says. *spawn* / *clock* / *settings* are for tests."""
 
@@ -350,10 +381,13 @@ class Supervisor:
 
     def _start(self, want: Wanted) -> None:
         Path(want.downloads).mkdir(parents=True, exist_ok=True)
+        clear_stale_webview_locks(self.data_dir)
         _log.info("Extension host: starting %s", " ".join(want.command))
+        popen_kwargs: dict = {"env": host_env(self._env), "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT}
+        if os.name == "posix":
+            popen_kwargs["start_new_session"] = True
         try:
-            self.process = self._spawn(list(want.command), env=host_env(self._env), stdout=subprocess.PIPE,
-                                       stderr=subprocess.STDOUT)
+            self.process = self._spawn(list(want.command), **popen_kwargs)
         except OSError as exc:
             _log.error("Extension host: could not start %s (%s)", want.command[0], exc)
             self.failures += 1
@@ -392,6 +426,8 @@ class Supervisor:
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait(5)
+        finally:
+            _kill_process_group(process)
 
 
 #: The host's own lines (already formatted by its logback: ``2026-10-24 11:20:00  INFO  mangalist.extensionhost...``),
