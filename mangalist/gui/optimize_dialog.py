@@ -169,6 +169,7 @@ class OptimizeDialog(QDialog):
         self._affected_root_ids: Set[int] = set()
 
         self._build_ui(current_root_id)
+        self._on_source_changed()
         self._update_resize_controls()
         self._update_extension_note()
         self._update_action_buttons()
@@ -215,7 +216,6 @@ class OptimizeDialog(QDialog):
         lay.addWidget(src_box)
 
         self.source_combo.currentIndexChanged.connect(self._on_source_changed)
-        self._on_source_changed()
 
         # --- Options ---
         opts_box = QGroupBox("Optimization settings")
