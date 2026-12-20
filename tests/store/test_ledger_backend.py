@@ -98,7 +98,7 @@ def test_a_database_without_the_built_in_extensions_keeps_every_record_suwayomis
 @pytest.fixture
 def lib(db, tmp_path):
     root = db.add_root(str(tmp_path / "lib"), "Lib")
-    db.record_scan(root.id, tmp_path / "lib", [store.SeriesSeen(name, None, 0) for name in ("A", "B")])
+    db.record_scan(root.id, tmp_path / "lib", [store.SeriesSeen(name, 0) for name in ("A", "B")])
     return {s.rel_path: s.id for s in db.list_series()}
 
 
@@ -186,7 +186,7 @@ def test_in_place_usual_group_replacement_same_chapter_id(db, chapters, tmp_path
     (series_a / "Ch. 0004 [Unknown].cbz").write_bytes(b"provisional")
     (series_b / "Ch. 0005 [Unknown].cbz").write_bytes(b"provisional")
     root = db.add_root(str(root_dir), "Lib")
-    db.record_scan(root.id, root_dir, [store.SeriesSeen("A", None, 1), store.SeriesSeen("B", None, 1)])
+    db.record_scan(root.id, root_dir, [store.SeriesSeen("A", 1), store.SeriesSeen("B", 1)])
     sids = {s.rel_path: s.id for s in db.list_series()}
     manga = SuwayomiManga(id=1, title="T", url="/m/1", source_id=SOURCE.id)
 

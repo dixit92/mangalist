@@ -36,11 +36,13 @@ from PySide6.QtWidgets import (
 )
 
 from ..services.extensions.client import (
+    ExtensionHostClient,
     PREF_CHECKBOX,
     PREF_LIST,
     PREF_MULTISELECT,
     PREF_SWITCH,
     SourcePreference,
+    format_webview_state,
 )
 from ..store.downloads import DEFAULT_EXTENSION_REPO, ExtensionHostConfig
 from .background import BackgroundCall, start_call
@@ -59,8 +61,8 @@ HOST_DOWNLOADS_HELP = ("Where the host downloads chapters (the container starts 
                        "parent, must exist.")
 HOST_FLARESOLVERR_HELP = ("Sources behind Cloudflare need FlareSolverr: its address, e.g. http://<unraid-ip>:8191 (the "
                           "box's address, not localhost). Empty: MANGALIST_FLARESOLVERR_URL, else none.")
-HOST_WEBVIEW_HELP = ("Some sources (Comix, ...) need a browser engine: the host downloads a Chromium bundle into its data "
-                     "folder the first time one is used.")
+HOST_WEBVIEW_HELP = ("Some sources (MangaFire captcha solving, Comix, ...) need a browser engine: the host downloads a "
+                     "Chromium bundle into its data folder the first time one is used. On by default.")
 HOST_BROWSER_HELP = ("Delete the Chromium bundle and its cache from the host's data folder (they are not used while the "
                      "WebView is off). Turning the WebView on again downloads them when a source needs them.")
 HOST_AUTO_UPDATE_HELP = ("When on, the scheduled update check (Settings > Scheduled tasks, daily by default) installs the "
@@ -150,6 +152,7 @@ class ExtensionHostPanel(QWidget):
         self.setObjectName("extensionHostPanel")
         self._backend = backend
         self._calls = _Calls()
+        self._status_calls = _Calls()
         self.saved = False
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -186,7 +189,14 @@ class ExtensionHostPanel(QWidget):
         frl.addWidget(label(HOST_FLARESOLVERR_HELP, "muted", wrap=True))
         form.addRow("FlareSolverr:", flare)
         self.webview_check = checkbox("WebView sources (Chromium)", True, tip=HOST_WEBVIEW_HELP)
-        form.addRow("", self.webview_check)
+        self.webview_status_label = label("", "muted", wrap=True)
+        wv = QWidget()
+        wvl = QVBoxLayout(wv)
+        wvl.setContentsMargins(0, 0, 0, 0)
+        wvl.setSpacing(2)
+        wvl.addWidget(self.webview_check)
+        wvl.addWidget(self.webview_status_label)
+        form.addRow("", wv)
         # the browser files stay on disk with the WebView off (transition audit D3): a button frees them
         self.btn_browser = button("Remove the browser files", tip=HOST_BROWSER_HELP)
         self.btn_browser.clicked.connect(lambda: self.remove_browser_files())
@@ -231,6 +241,34 @@ class ExtensionHostPanel(QWidget):
         self._auto_update = bool(getter()) if callable(getter) else False
         self.auto_update_check.setChecked(self._auto_update)
         self._measure_browser_files(c.webview)
+        self._refresh_webview_status(c.url)
+
+    def _refresh_webview_status(self, url: str) -> None:
+        """Read the host's live WebView status off the UI thread (silent when the host is unreachable)."""
+        url = (url or "").strip()
+        if not url:
+            self.webview_status_label.setText("")
+            return
+        factory = getattr(self._backend, "_host_client_factory", None)
+
+        def fetch() -> str:
+            client = factory(url) if callable(factory) else ExtensionHostClient(url, timeout=5.0)
+            try:
+                return client.webview_state()
+            finally:
+                close = getattr(client, "close", None)
+                if callable(close):
+                    close()
+
+        self._status_calls.start(fetch, self._webview_status_loaded, lambda _m: self.webview_status_label.setText(""))
+
+    def _webview_status_loaded(self, raw: str) -> None:
+        formatted = format_webview_state(raw)
+        if not formatted:
+            self.webview_status_label.setText("")
+            return
+        tone = "bad" if formatted.lower().startswith("failed:") else "muted"
+        _say(self.webview_status_label, f"WebView status: {formatted}", tone)
 
     def _measure_browser_files(self, webview_on: bool) -> None:
         """With the WebView off (as saved), offer to remove its Chromium files when there are any (measured off the UI
@@ -314,9 +352,11 @@ class ExtensionHostPanel(QWidget):
              + (" " + " ".join(notes) if notes else ""), "warn" if notes else "ok")
         if check.downloads_path:
             self.folder_edit.setPlaceholderText(check.downloads_path)
+        self._refresh_webview_status(self.url_edit.text().strip())
 
     def stop(self) -> None:
         self.repos_editor.stop()
+        self._status_calls.stop()
         self._calls.stop()
 
 

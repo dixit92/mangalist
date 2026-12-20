@@ -1,6 +1,6 @@
 """The library database: ONE SQLite file (``mangalist.db``) in the data folder.
 
-Tables: roots + exclusions, series (root-relative path + folder fingerprint + MangaUpdates identity),
+Tables: roots + exclusions, series (root-relative path + MangaUpdates identity),
 units (the parser's output), archives (one row per archive: path, size, mtime, content signature - the series
 identity of :mod:`mangalist.identity`), links_cache (the old ``mu_cache.db`` rows), ledger (dispatch requests),
 journal (filesystem plans: moves, and the arrivals' links), settings (the old ``config.json``), meta. Schema and migration rules:
@@ -31,7 +31,7 @@ from .lock import LOCK_NAME, LockBusy, LockError, LockLost, RootLock
 from .names import windows_name_problem, windows_safe_name
 from .roots import Root, RootError, RootsMixin
 from .schema import SCHEMA_VERSION
-from .series import ScanRecord, Series, SeriesMixin, SeriesSeen, folder_fingerprint, seen_from_entries
+from .series import ScanRecord, Series, SeriesMixin, SeriesSeen, seen_from_entries
 from .settings import SettingsMixin
 from .units import Unit, UnitError, UnitsMixin
 
@@ -39,7 +39,7 @@ _log = logging.getLogger(__name__)
 
 __all__ = [
     "Store", "get_store", "reset_stores", "Root", "RootError", "Series", "SeriesSeen", "ScanRecord",
-    "Unit", "UnitError", "ExclusionSet", "InvalidPattern", "normalize_pattern", "folder_fingerprint",
+    "Unit", "UnitError", "ExclusionSet", "InvalidPattern", "normalize_pattern",
     "seen_from_entries", "SCHEMA_VERSION", "utcnow", "Journal", "JournalError", "Link", "Move", "Plan", "PlanStateError",
     "StepRefused", "ContentAndPathChange", "RootLock", "LockBusy", "LockError", "LockLost", "LOCK_NAME",
     "windows_name_problem", "windows_safe_name", "Archive",

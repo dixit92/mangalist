@@ -1,9 +1,9 @@
-"""Schema of the library database, as an ordered list of additive migrations.
+"""Schema of the library database, as an ordered list of numbered migrations.
 
-Rules (so an older build can still open a database a newer build has upgraded):
+Rules:
 
-- A migration only ADDS: new tables, new columns (``ALTER TABLE ... ADD COLUMN`` with a default), new
-  indexes. Never drop, rename or narrow anything; never rewrite rows a previous build relies on.
+- Migrations 1..11 are strictly additive (new tables, new columns with defaults, new indexes). Migration 12 is the
+  intentional dead-column and retired-key cleanup (dropping write-only columns and leftover Suwayomi metadata).
 - No ``CHECK`` constraints: SQLite cannot relax one without rebuilding the table, so allowed values are
   validated in Python (the sets below), where they can grow.
 - ``PRAGMA user_version`` holds the number of the last migration applied. A database with a HIGHER
@@ -18,7 +18,6 @@ from typing import List, Tuple
 
 # --- Allowed values (validated in Python) --------------------------------------------------------------
 
-ORIGIN_HINTS = ("manga", "manhwa", "webcomic")  # or None: no hint
 ENFORCE_NAMING = ("off", "ask", "automatic")
 ENFORCE_NAMING_DEFAULT = "ask"  # Design Decisions C2 (owner: ask by default)
 UNIT_KINDS = ("volume", "chapter", "extra", "oneshot", "unknown")
@@ -514,6 +513,53 @@ CREATE TABLE IF NOT EXISTS overlap_dismissals (
 );
 """
 
+# Database cleanup (Cycle 2026-12-19, Lane L1): drop confirmed write-only / dead columns and their indexes
+# (ledger.batch, ledger.scheduled_for, series.fingerprint + series_by_fingerprint, roots.staging_folder,
+# roots.origin_hint), migrate any legacy Suwayomi scanlation-group choice into extensions.series.<id> if unset,
+# and remove retired suwayomi.* metadata and dead settings (preserving live downloads.suwayomi_sources).
+_V12_CLEANUP = """
+DROP INDEX IF EXISTS series_by_fingerprint;
+ALTER TABLE series DROP COLUMN fingerprint;
+ALTER TABLE ledger DROP COLUMN batch;
+ALTER TABLE ledger DROP COLUMN scheduled_for;
+ALTER TABLE roots DROP COLUMN staging_folder;
+ALTER TABLE roots DROP COLUMN origin_hint;
+
+INSERT INTO meta (key, value)
+SELECT 'extensions.series.' || substr(s.key, 17),
+       json_object('group', json_extract(s.value, '$.group'))
+FROM meta s
+WHERE s.key LIKE 'suwayomi.series.%'
+  AND json_valid(s.value)
+  AND json_extract(s.value, '$.group') IS NOT NULL
+  AND json_extract(s.value, '$.group') != ''
+  AND NOT EXISTS (
+      SELECT 1 FROM meta e WHERE e.key = 'extensions.series.' || substr(s.key, 17)
+  );
+
+UPDATE meta
+SET value = json_set(value, '$.group', (
+    SELECT json_extract(s.value, '$.group')
+    FROM meta s
+    WHERE s.key = 'suwayomi.series.' || substr(meta.key, 19)
+      AND json_valid(s.value)
+))
+WHERE key LIKE 'extensions.series.%'
+  AND json_valid(value)
+  AND json_extract(value, '$.group') IS NULL
+  AND json_extract(value, '$.group_cleared') IS NULL
+  AND EXISTS (
+      SELECT 1 FROM meta s
+      WHERE s.key = 'suwayomi.series.' || substr(meta.key, 19)
+        AND json_valid(s.value)
+        AND json_extract(s.value, '$.group') IS NOT NULL
+        AND json_extract(s.value, '$.group') != ''
+  );
+
+DELETE FROM meta WHERE key LIKE 'suwayomi.%';
+DELETE FROM settings WHERE key IN ('downloads.chapter_backend', 'splitter_sizes') OR key LIKE 'suwayomi.%';
+"""
+
 # (version, script). Append only; never edit a shipped entry.
 MIGRATIONS: List[Tuple[int, str]] = [
     (1, _V1),
@@ -527,6 +573,7 @@ MIGRATIONS: List[Tuple[int, str]] = [
     (9, _V9_ENGLISH_TITLES),
     (10, _V10_LEDGER_BACKEND),
     (11, _V11_PAGE_HASHES),
+    (12, _V12_CLEANUP),
 ]
 
 SCHEMA_VERSION = MIGRATIONS[-1][0]

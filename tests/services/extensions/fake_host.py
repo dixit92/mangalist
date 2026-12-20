@@ -88,6 +88,7 @@ class FakeHost:
         self.downloads_path = self.data_dir / "downloads"
         self.version = version
         self.instance = "fake-host-db-1"                   # the database's id (/compat/about; MangaList's audit B4)
+        self.webview_state = "not started"
         self.auto_download = auto_download
         self.lock = threading.RLock()
         self._run_lock = threading.Lock()         # one run_downloads at a time (the worker thread and a test)
@@ -313,7 +314,10 @@ class FakeHost:
     def _route(self, method, path, query, body):  # noqa: C901 - one table, as the host's ApiServer
         parts = [p for p in path.split("/") if p]
         if method == "GET" and path == "/health":
-            return 200, {"ok": True, "version": self.version, "sources": len(self._sources()), "flareSolverr": "off"}
+            return 200, {"ok": True, "version": self.version, "sources": len(self._sources()), "flareSolverr": "off",
+                         "webView": self.webview_state}
+        if method == "GET" and path == "/webview":
+            return 200, {"state": self.webview_state}
         if method == "GET" and path == "/repo":
             only = (query.get("url") or [None])[0]
             return 200, [{"name": e.name, "pkg": e.pkg, "version": e.version, "libVersion": "1.4", "lang": e.lang,
@@ -398,7 +402,7 @@ class FakeHost:
             return 200, {"name": "MangaList extension host", "version": self.version, "instance": self.instance}
         if method == "GET" and path == "/settings":
             return 200, {"version": self.version, "downloadAsCbz": True, "downloadsPath": str(self.downloads_path),
-                         "flareSolverr": False, "flareSolverrUrl": ""}
+                         "flareSolverr": False, "flareSolverrUrl": "", "webView": self.webview_state}
         if method == "GET" and path == "/sources":
             return 200, [{k: s[k] for k in ("id", "name", "displayName", "lang", "extension")} for s in self._sources()]
         if method == "POST" and path == "/search":

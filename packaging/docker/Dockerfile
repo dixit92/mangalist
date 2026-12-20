@@ -58,7 +58,7 @@ RUN add-pkg pcmanfm \
 # The extension host's WebView (KCEF: a Chromium bundle the host downloads into /config/extension-host on first use)
 # needs Chromium's shared libraries; the X / font libraries above serve it too.
 RUN add-pkg libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libgbm1 libxcomposite1 libxdamage1 \
-        libxrandr2 libxtst6 libasound2 libpango-1.0-0 libcairo2 libxshmfence1
+        libxfixes3 libxrandr2 libxss1 libxtst6 libasound2 libpango-1.0-0 libcairo2 libxshmfence1
 
 # Dependencies first (cached while only the code changes). The GUI uses QtCore / QtGui / QtWidgets
 # only, so the image installs PySide6-Essentials instead of the full PySide6 (saves ~250 MB).

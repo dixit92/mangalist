@@ -17,7 +17,7 @@ from mangalist.gui.shell import GROUP_VOLUMES, WantedSeries  # noqa: E402
 from mangalist.store.findings import (MODE_NOTIFY, MODE_OFF, STALE_COMPLETE, STALE_MISSING, STALE_OPTIONAL,  # noqa: E402
                                       STALE_UPGRADE, SeriesScope)
 
-from .conftest import qapp  # noqa: E402,F401
+from .conftest import qapp, wait_until  # noqa: E402,F401
 from .finding_fakes import FakeFindingBackend, find_run, finding  # noqa: E402
 
 ONE, TWO = 10, 20                                   # the libraries' root ids
@@ -257,3 +257,48 @@ def test_the_bar_wording():
     assert tone == "info" and text == ("1 finding of complete Off series (MangaPixer: you have it all) needs no re-check "
                                        "and can be skipped. 2 upgrades of complete Off series: send them only if you "
                                        "want the volumes.")
+
+
+def test_async_scopes_offloads_finding_scopes_off_ui_thread(qapp):
+    """When async_scopes is enabled (the production default), finding_scopes runs on a worker thread so SQLite
+    contention never blocks Qt, and applies the library filter and Off bar once the worker completes."""
+    import threading
+
+    ui_thread = threading.get_ident()
+    entered = threading.Event()
+    release = threading.Event()
+    threads = []
+
+    class GatedScopedBackend(ScopedBackend):
+        def finding_scopes(self, series_ids):
+            threads.append(threading.get_ident())
+            entered.set()
+            release.wait(10)
+            return super().finding_scopes(series_ids)
+
+    backend = GatedScopedBackend(found=FOUND, last_run=find_run(), modes={2: MODE_OFF})
+    tab = DownloadTab(backend, confirm=lambda p, t: True, refresh_ms=0, search_delay_ms=0,
+                      autostart=False, async_scopes=True)
+    tab.set_series_host(Host())
+    tab.set_wanted(WANTED)
+    tab.set_library(ONE, "Shelf One")
+    tab.show_group(GROUP_FOUND)
+
+    # reload_found returns immediately without waiting for finding_scopes (which is blocked on `release`)
+    tab.reload_found()
+    assert entered.wait(5), "finding_scopes did not start on worker thread"
+    assert threads and threads[-1] != ui_thread
+    assert tab._scopes == {}
+
+    release.set()
+    wait_until(qapp, lambda: tab._scopes_call is None and bool(tab._scopes))
+    assert [f.series_id for f in tab.found.shown()] == [1, 2, 2]
+    assert tab.group_chips[GROUP_FOUND].count == 3
+    assert tab.found.stale() == {2: STALE_MISSING, 3: STALE_UPGRADE}
+
+    # Mode change via refresh_modes also offloads finding_scopes
+    entered.clear()
+    backend.set_series_mode([2], MODE_NOTIFY)
+    tab.refresh_modes()
+    wait_until(qapp, lambda: tab._scopes_call is None and tab.found.stale() == {})
+    assert len(threads) >= 2 and all(t != ui_thread for t in threads)

@@ -44,7 +44,6 @@ from .palette import current
 
 BrowseFn = Callable[[QWidget, str, str], str]
 
-ORIGIN_CHOICES = [("No hint", None), ("Manga", "manga"), ("Manhwa", "manhwa"), ("Webcomic", "webcomic")]
 ENFORCE_CHOICES = [(ENFORCE_LABELS["off"], "off"), (ENFORCE_LABELS["ask"], "ask"),
                    (ENFORCE_LABELS["automatic"], "automatic")]
 ENFORCE_TIP = ("What happens to files whose names do not follow the naming scheme:\n"
@@ -160,25 +159,12 @@ class RootsEditor(QWidget):
         btn_path = self._button("Browse")
         btn_path.clicked.connect(self._on_browse_path)
         form.addRow("Folder:", self._with_button(self.path_edit, btn_path))
-        self.origin_combo = QComboBox()
-        for label, value in ORIGIN_CHOICES:
-            self.origin_combo.addItem(label, value)
-        self.origin_combo.setToolTip("Used only as evidence by the matcher")
-        self.origin_combo.currentIndexChanged.connect(self._on_form_edited)
-        form.addRow("Origin hint:", self.origin_combo)
         self.enforce_combo = QComboBox()
         for label, value in ENFORCE_CHOICES:
             self.enforce_combo.addItem(label, value)
         self.enforce_combo.setToolTip(ENFORCE_TIP)
         self.enforce_combo.currentIndexChanged.connect(self._on_form_edited)
         form.addRow("Files not named by the scheme:", self.enforce_combo)
-        self.staging_edit = QLineEdit()
-        self.staging_edit.setPlaceholderText("None")
-        self.staging_edit.setToolTip("Where arrivals wait before filing (on the same share as the root)")
-        self.staging_edit.textEdited.connect(self._on_form_edited)
-        btn_staging = self._button("Browse")
-        btn_staging.clicked.connect(self._on_browse_staging)
-        form.addRow("Staging folder:", self._with_button(self.staging_edit, btn_staging))
         self.auto_combo = QComboBox()
         self.auto_combo.setObjectName("rootAutoMode")
         self.auto_combo.setAccessibleName("Automatic downloads")
@@ -187,13 +173,8 @@ class RootsEditor(QWidget):
             self.auto_combo.addItem(MODE_LABELS[mode], mode)
         self.auto_combo.setToolTip(AUTO_TIP)
         self.auto_combo.currentIndexChanged.connect(self._on_form_edited)
-        form.addRow("Automatic downloads:", self.auto_combo)       # row 5: right under the naming row (4 is hidden)
-        form.setRowVisible(5, self._auto_modes)
-        # Origin hint and Staging folder are kept and saved, but nothing uses them yet (the origin evidence is a later
-        # phase; finished downloads wait in qBittorrent's download folder): hidden until then, so no field here does
-        # nothing (owner, 2026-10-09). The naming row is the renamer's (renamer cycle, 2026-10-10).
-        for row in (2, 4):
-            form.setRowVisible(row, False)
+        form.addRow("Automatic downloads:", self.auto_combo)       # row 3: right under the naming row
+        form.setRowVisible(3, self._auto_modes)
         rv.addWidget(settings)
 
         excl = QGroupBox("Exclusions")
@@ -280,15 +261,13 @@ class RootsEditor(QWidget):
         r = self.current()
         self._loading = True
         enabled = r is not None
-        for w in (self.name_edit, self.path_edit, self.origin_combo, self.enforce_combo, self.staging_edit,
+        for w in (self.name_edit, self.path_edit, self.enforce_combo,
                   self.auto_combo, self.excl_list, self.pattern_edit):
             w.setEnabled(enabled)
         self.name_edit.setText(r.name if r else "")
         self.path_edit.setText(r.path if r else "")
-        self.origin_combo.setCurrentIndex(max(0, self.origin_combo.findData(r.origin_hint if r else None)))
         self.enforce_combo.setCurrentIndex(
             max(0, self.enforce_combo.findData(r.enforce_naming if r else ENFORCE_NAMING_DEFAULT)))
-        self.staging_edit.setText((r.staging_folder or "") if r else "")
         self.auto_combo.setCurrentIndex(max(0, self.auto_combo.findData(r.auto_mode if r else None)))
         self.excl_list.clear()
         for pat in (r.exclusions if r else []):
@@ -305,9 +284,7 @@ class RootsEditor(QWidget):
             return
         r.name = self.name_edit.text()
         r.path = self.path_edit.text().strip()
-        r.origin_hint = self.origin_combo.currentData()
         r.enforce_naming = self.enforce_combo.currentData()
-        r.staging_folder = self.staging_edit.text().strip() or None
         r.auto_mode = self.auto_combo.currentData()
         item = self.root_list.currentItem()
         if item is not None:
@@ -360,15 +337,6 @@ class RootsEditor(QWidget):
             self.path_edit.setText(path)
             self._on_form_edited()
             self.update_preview()
-
-    def _on_browse_staging(self) -> None:
-        r = self.current()
-        if r is None:
-            return
-        path = self._browse(self, "Staging folder", r.staging_folder or r.path)
-        if path:
-            self.staging_edit.setText(path)
-            self._on_form_edited()
 
     # --- exclusions ----------------------------------------------------------------------------------
 
@@ -539,8 +507,8 @@ class RootsEditor(QWidget):
                 self._db.remove_root(root_id)
             for r in self._drafts:
                 if r.id is None:
-                    saved = self._db.add_root(r.path, r.name, origin_hint=r.origin_hint,
-                                              enforce_naming=r.enforce_naming, staging_folder=r.staging_folder,
+                    saved = self._db.add_root(r.path, r.name,
+                                              enforce_naming=r.enforce_naming,
                                               exclusions=list(r.exclusions), auto_mode=r.auto_mode)
                     r.id = saved.id
                 else:

@@ -335,3 +335,29 @@ def test_an_unusable_settings_folder_is_said_and_the_env_var_is_used(tmp_path, s
     settings.save_extension_host(ExtensionHostConfig(host_downloads=str(tmp_path / "nowhere" / "x" / "dl")))
     want = sv.wanted(tmp_path / "config", env={sv.ENV_DOWNLOADS: str(share / "dl")}, open_settings=lambda: settings)
     assert want.downloads == str(share / "dl") and "do not exist" in want.why
+
+
+def test_stale_chromium_singleton_locks_are_removed_before_host_starts(tmp_path, settings):
+    profile = tmp_path / "config" / "extension-host" / "cache" / "kcef"
+    profile.mkdir(parents=True)
+    for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+        (profile / name).write_text("stale", encoding="utf-8")
+    keep = profile / "Cookies"
+    keep.write_text("keep", encoding="utf-8")
+    sup, spawned, _clock = make(tmp_path, settings)
+    sup.tick()
+    assert len(spawned) == 1
+    for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+        assert not (profile / name).exists()
+    assert keep.exists()
+
+
+def test_format_webview_state_labels():
+    from mangalist.services.extensions.client import format_webview_state
+
+    assert format_webview_state("ready") == "on (ready)"
+    assert format_webview_state("not started") == "on (not started)"
+    assert format_webview_state("starting") == "on (starting)"
+    assert format_webview_state("off") == "off"
+    assert format_webview_state("failed: Missing X server") == "failed: Missing X server"
+    assert format_webview_state("") == ""

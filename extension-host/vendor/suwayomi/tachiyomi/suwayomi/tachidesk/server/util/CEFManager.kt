@@ -75,6 +75,8 @@ object CEFManager {
     @Volatile var started = false
         private set
 
+    private val disposed = java.util.concurrent.atomic.AtomicBoolean(false)
+
     @Synchronized
     fun init() {
         if (started) return
@@ -84,13 +86,19 @@ object CEFManager {
 
             Runtime.getRuntime().addShutdownHook(
                 thread(start = false) {
-                    CefHelper.cefApp.value.getOrNull()?.let {
-                        logger.debug { "Shutting down CEF" }
-                        it.dispose()
-                        logger.debug { "CEF shutdown complete" }
-                    }
+                    shutdown()
                 },
             )
+        }
+    }
+
+    /** Idempotent CEF disposal so Chromium helper processes exit cleanly on host shutdown. */
+    fun shutdown() {
+        if (!disposed.compareAndSet(false, true)) return
+        CefHelper.cefApp.value.getOrNull()?.let {
+            logger.debug { "Shutting down CEF" }
+            runCatching { it.dispose() }.onFailure { e -> logger.warn(e) { "CEF dispose failed" } }
+            logger.debug { "CEF shutdown complete" }
         }
     }
 

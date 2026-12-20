@@ -32,7 +32,7 @@ from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 from . import page_hash
 from .identity.signature import is_usable, signature_if_unchanged
 from .knowledge import fmt_num, to_decimal
-from .page_hash import MAX_VOLUME_PAGES, STATUS_OK, ArchivePages, distance
+from .page_hash import MAX_VOLUME_PAGES, ArchivePages, distance
 from .store import page_hashes
 
 _log = logging.getLogger(__name__)

@@ -31,7 +31,7 @@ def candidate(info_hash: str = HASH, **kw) -> NyaaCandidate:
 @pytest.fixture
 def ledger(db, tmp_path):
     root = db.add_root(str(tmp_path / "lib"), "Lib")
-    db.record_scan(root.id, tmp_path / "lib", [store.SeriesSeen(f"S{i}", None, 0) for i in (5, 6)])
+    db.record_scan(root.id, tmp_path / "lib", [store.SeriesSeen(f"S{i}", 0) for i in (5, 6)])
     return DownloadLedger(db)
 
 

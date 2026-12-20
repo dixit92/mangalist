@@ -274,3 +274,23 @@ def test_the_browser_files_can_be_removed_while_the_webview_is_off(qapp, db, bac
     assert not bundle.exists() and not cache.exists() and keep.exists()
     assert "removed" in panel.status_label.text()
     panel.stop()
+
+
+def test_extension_host_panel_displays_live_webview_status(qapp, db, backend, host):
+    from mangalist.gui.extensions_page import ExtensionHostPanel
+
+    host.webview_state = "ready"
+    panel = ExtensionHostPanel(backend)
+    wait_until(qapp, lambda: not panel._status_calls.busy())
+    assert panel.webview_status_label.text() == "WebView status: on (ready)"
+
+    host.webview_state = "off"
+    panel._refresh_webview_status(host.url)
+    wait_until(qapp, lambda: not panel._status_calls.busy())
+    assert panel.webview_status_label.text() == "WebView status: off"
+
+    host.webview_state = "failed: Missing X server"
+    panel._refresh_webview_status(host.url)
+    wait_until(qapp, lambda: not panel._status_calls.busy())
+    assert panel.webview_status_label.text() == "WebView status: failed: Missing X server"
+    panel.stop()
