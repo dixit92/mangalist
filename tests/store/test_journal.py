@@ -306,7 +306,7 @@ def test_case_only_rename(journal, lib):
 
 def test_a_series_folder_move_keeps_its_link(db, journal, lib):
     root = db.add_root(str(lib))
-    db.record_scan(root.id, lib, [SeriesSeen("Series A", "fp", 2)])
+    db.record_scan(root.id, lib, [SeriesSeen("Series A", 2)])
     mu_cache.save_entry(lib / "Series A", 5, "Linked", "", None, mu_confirmed=True)
     plan = journal.apply(journal.plan("x", [(lib / "Series A", lib / "Series A (Renamed)")], root_path=lib).id)
     assert plan.status == "applied"

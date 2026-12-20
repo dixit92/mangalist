@@ -232,7 +232,7 @@ def add_record(db, status, age_days, n, series_id):
 @pytest.fixture
 def records(db, tmp_path):
     root = db.add_root(str(tmp_path / "lib"), "Lib")
-    db.record_scan(root.id, tmp_path / "lib", [store.SeriesSeen("S1", None, 0)])
+    db.record_scan(root.id, tmp_path / "lib", [store.SeriesSeen("S1", 0)])
     sid = db.list_series()[0].id
     return {"old": add_record(db, S.REMOVED, 40, 1, sid), "week": add_record(db, S.CANCELLED, 10, 2, sid),
             "new": add_record(db, S.REMOVED, 1, 3, sid), "filed": add_record(db, S.FILED, 90, 4, sid),

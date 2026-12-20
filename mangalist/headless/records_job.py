@@ -69,10 +69,16 @@ def make_clean_records(open_db: Optional[Callable[[], Any]] = None) -> JobFunc:
         if days is None:
             return JobResult("skipped", "choose Daily, Weekly or Monthly in Settings > Scheduled tasks first")
         from ..store.downloads import DownloadLedger
+        from ..store.maintenance import prune_database
 
         report = DownloadLedger(db, tool=None).clear_finished(days)
         _log.info("Clear finished download records (older than %g days): %s", days, report.summary())
-        return JobResult("ok", report.summary(), {"older_than_days": days, "cleared": report.cleared,
-                                                  "finished": report.finished, "kept": report.kept})
+        maintenance = prune_database(db)
+        message = report.summary()
+        if maintenance.total_pruned > 0:
+            message = f"{message}; {maintenance.summary()}"
+        return JobResult("ok", message, {"older_than_days": days, "cleared": report.cleared,
+                                         "finished": report.finished, "kept": report.kept,
+                                         "maintenance": maintenance.to_dict()})
 
     return clean_records

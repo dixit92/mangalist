@@ -56,10 +56,9 @@ def test_add_root_with_exclusions_and_live_preview(qapp, db, lib):
 
     dlg.name_edit.setText("My Manga")
     dlg.name_edit.textEdited.emit("My Manga")
-    dlg.origin_combo.setCurrentIndex(dlg.origin_combo.findData("manga"))
     assert dlg.commit()
     roots = db.list_roots()
-    assert [(r.name, r.origin_hint, r.exclusions) for r in roots] == [("My Manga", "manga", ["@Oneshots/**"])]
+    assert [(r.name, r.exclusions) for r in roots] == [("My Manga", ["@Oneshots/**"])]
 
 
 def test_edits_without_commit_change_nothing(qapp, db, lib):
@@ -169,13 +168,12 @@ def test_legacy_config_root_becomes_root_1_in_the_window(qapp, lib):
         win.deleteLater()
 
 
-def test_fields_nothing_uses_yet_are_hidden(qapp, db, lib):
+def test_dead_root_fields_are_removed_and_live_fields_visible(qapp, db, lib):
     ed = dlg = RootsEditor(db)
     try:
         dlg.show()
         assert ed.name_edit.isVisibleTo(dlg) and ed.path_edit.isVisibleTo(dlg)
-        for w in (ed.origin_combo, ed.staging_edit):                          # origin evidence / staging: later phases
-            assert not w.isVisibleTo(dlg)
+        assert not hasattr(ed, "origin_combo") and not hasattr(ed, "staging_edit")
         assert ed.enforce_combo.isVisibleTo(dlg)                               # the renamer's: per root
         assert [ed.enforce_combo.itemText(i) for i in range(ed.enforce_combo.count())] == [
             "Off", "Ask before renaming", "Rename automatically"]

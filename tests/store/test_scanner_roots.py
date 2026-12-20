@@ -71,7 +71,7 @@ def test_scan_library_over_several_roots(db, tmp_path):
     make_archive(manhwa / "Series K" / "k c001.cbz")
     make_archive(manhwa / "Stray c001.cbz")
     r1 = db.add_root(str(manga), exclusions=["@Oneshots"])
-    r2 = db.add_root(str(manhwa), origin_hint="manhwa")
+    r2 = db.add_root(str(manhwa))
     r3 = db.add_root(str(tmp_path / "lib" / "Offline"), "Offline share")
     seen = []
     result = scan_library(db.list_roots(), progress=lambda d, t, n: seen.append(n))

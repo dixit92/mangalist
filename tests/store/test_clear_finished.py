@@ -24,7 +24,7 @@ def hash_of(n: int) -> str:
 @pytest.fixture
 def lib(db, tmp_path):
     root = db.add_root(str(tmp_path / "lib"), "Lib")
-    db.record_scan(root.id, tmp_path / "lib", [store.SeriesSeen(f"S{i}", None, 0) for i in (1, 2)])
+    db.record_scan(root.id, tmp_path / "lib", [store.SeriesSeen(f"S{i}", 0) for i in (1, 2)])
     return DownloadLedger(db, tool=None), db, {s.rel_path: s.id for s in db.list_series()}
 
 

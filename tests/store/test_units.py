@@ -23,7 +23,7 @@ def test_inexact_or_invalid_numbers_are_refused(bad):
 @pytest.fixture
 def series_id(db, library):
     root = db.add_root(str(library))
-    db.record_scan(root.id, library, [SeriesSeen("Series A", "fp", 2)])
+    db.record_scan(root.id, library, [SeriesSeen("Series A", 2)])
     return db.get_series(root.id, "Series A").id
 
 

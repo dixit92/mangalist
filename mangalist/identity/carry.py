@@ -276,9 +276,9 @@ def carry(con: sqlite3.Connection, ctx: _Ctx, old_id: int, new_id: int, how: str
         con.execute("DELETE FROM units WHERE series_id = ?", (old_id,))
         con.execute("UPDATE units SET series_id = ? WHERE series_id = ?", (old_id, new_id))
         con.execute("DELETE FROM series WHERE id = ?", (new_id,))
-        con.execute("UPDATE series SET root_id = ?, rel_path = ?, fingerprint = ?, n_archives = ?, status = 'present',"
+        con.execute("UPDATE series SET root_id = ?, rel_path = ?, n_archives = ?, status = 'present',"
                     " last_seen_at = ?, missing_since = NULL, auto_mode = COALESCE(auto_mode, ?) WHERE id = ?",
-                    (t["root_id"], t["rel_path"], t["fingerprint"], t["n_archives"], t["last_seen_at"], t["auto_mode"],
+                    (t["root_id"], t["rel_path"], t["n_archives"], t["last_seen_at"], t["auto_mode"],
                      old_id))
         res.moved.append("row")
         res.to_series_id = old_id
