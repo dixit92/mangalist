@@ -20,6 +20,9 @@ from PySide6.QtCore import Qt  # noqa: E402
 
 from mangalist.gui.optimize_dialog import OptimizeDialog  # noqa: E402
 from mangalist.optimizer import (  # noqa: E402
+    FILTER_SIZE,
+    FILTER_SIZE_AND_DIM,
+    FILTER_SIZE_OR_DIM,
     OUTPUT_ARCHIVE_CBZ,
     OUTPUT_ARCHIVE_SAME,
     OUTPUT_IMAGE_JPEG,
@@ -27,6 +30,8 @@ from mangalist.optimizer import (  # noqa: E402
     RESIZE_NONE,
     RESIZE_PERCENT,
     RESIZE_TARGET_HEIGHT,
+    RESIZE_TARGET_LONGEST,
+    RESIZE_TARGET_WIDTH,
 )
 from mangalist.store import Store  # noqa: E402
 from tests.gui.conftest import wait_until  # noqa: E402
@@ -55,10 +60,12 @@ def test_dialog_controls_and_extension_note(qapp, tmp_path: Path):
         opts = dlg.current_options()
         assert opts.avg_mb_threshold == 3.0
         assert opts.include_lossless is True
+        assert opts.candidate_filter == FILTER_SIZE
         assert opts.image_format == OUTPUT_IMAGE_WEBP
         assert opts.quality == 82
         assert opts.resize_mode == RESIZE_NONE
         assert opts.output_archive_format == OUTPUT_ARCHIVE_SAME
+        assert not dlg.filter_combo.isEnabled()
         assert not dlg.extension_note_label.isVisibleTo(dlg)
 
         # Changing output archive format inside a root reveals MangaPixer progress note
@@ -71,14 +78,49 @@ def test_dialog_controls_and_extension_note(qapp, tmp_path: Path):
         dlg.resize_mode_combo.setCurrentIndex(pct_idx)
         assert dlg.percent_combo.isVisibleTo(dlg)
         assert not dlg.height_combo.isVisibleTo(dlg)
+        assert not dlg.width_combo.isVisibleTo(dlg)
+        assert not dlg.filter_combo.isEnabled()
         assert dlg.current_options().resize_mode == RESIZE_PERCENT
 
         h_idx = dlg.resize_mode_combo.findData(RESIZE_TARGET_HEIGHT)
         dlg.resize_mode_combo.setCurrentIndex(h_idx)
         assert dlg.height_combo.isVisibleTo(dlg)
+        assert not dlg.width_combo.isVisibleTo(dlg)
         assert not dlg.percent_combo.isVisibleTo(dlg)
+        assert dlg.filter_combo.isEnabled()
         assert dlg.current_options().resize_mode == RESIZE_TARGET_HEIGHT
         assert dlg.current_options().target_height == 2400
+
+        # Candidate filter combo works when a target-dimension mode is active
+        and_idx = dlg.filter_combo.findData(FILTER_SIZE_AND_DIM)
+        dlg.filter_combo.setCurrentIndex(and_idx)
+        assert dlg.current_options().candidate_filter == FILTER_SIZE_AND_DIM
+
+        # Target width mode shows width presets (default 1600 px)
+        w_idx = dlg.resize_mode_combo.findData(RESIZE_TARGET_WIDTH)
+        dlg.resize_mode_combo.setCurrentIndex(w_idx)
+        assert dlg.width_combo.isVisibleTo(dlg)
+        assert not dlg.height_combo.isVisibleTo(dlg)
+        assert dlg.filter_combo.isEnabled()
+        assert dlg.current_options().resize_mode == RESIZE_TARGET_WIDTH
+        assert dlg.current_options().target_height == 1600
+
+        # Target longest side mode shows height presets and preserves filter selection
+        or_idx = dlg.filter_combo.findData(FILTER_SIZE_OR_DIM)
+        dlg.filter_combo.setCurrentIndex(or_idx)
+        long_idx = dlg.resize_mode_combo.findData(RESIZE_TARGET_LONGEST)
+        dlg.resize_mode_combo.setCurrentIndex(long_idx)
+        assert dlg.height_combo.isVisibleTo(dlg)
+        assert not dlg.width_combo.isVisibleTo(dlg)
+        assert dlg.resize_value_label.text() == "Max longest side:"
+        assert dlg.current_options().resize_mode == RESIZE_TARGET_LONGEST
+        assert dlg.current_options().candidate_filter == FILTER_SIZE_OR_DIM
+
+        # Switching back to None disables filter_combo and falls back to FILTER_SIZE
+        none_idx = dlg.resize_mode_combo.findData(RESIZE_NONE)
+        dlg.resize_mode_combo.setCurrentIndex(none_idx)
+        assert not dlg.filter_combo.isEnabled()
+        assert dlg.current_options().candidate_filter == FILTER_SIZE
 
         # Switch to JPEG
         jpg_idx = dlg.image_format_combo.findData(OUTPUT_IMAGE_JPEG)

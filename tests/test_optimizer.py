@@ -19,6 +19,10 @@ from PIL import Image  # noqa: E402
 
 from mangalist import optimizer  # noqa: E402
 from mangalist.optimizer import (  # noqa: E402
+    FILTER_DIM,
+    FILTER_SIZE,
+    FILTER_SIZE_AND_DIM,
+    FILTER_SIZE_OR_DIM,
     OUTPUT_ARCHIVE_CBZ,
     OUTPUT_ARCHIVE_SAME,
     OUTPUT_ARCHIVE_ZIP,
@@ -27,10 +31,14 @@ from mangalist.optimizer import (  # noqa: E402
     RESIZE_NONE,
     RESIZE_PERCENT,
     RESIZE_TARGET_HEIGHT,
+    RESIZE_TARGET_LONGEST,
+    RESIZE_TARGET_WIDTH,
     STATUS_KEPT_ORIGINAL,
     STATUS_OPTIMIZED,
+    STATUS_SKIPPED,
     OptimizeOptions,
     compute_target_size,
+    is_long_strip,
     optimize_archive,
     optimize_archives,
     scan_candidates,
@@ -96,13 +104,30 @@ def test_compute_target_size_preserves_aspect_and_never_upscales():
     # Target height presets (1800, 2400, 3200)
     for preset in (1800, 2400, 3200):
         opts_h = OptimizeOptions(resize_mode=RESIZE_TARGET_HEIGHT, target_height=preset)
-        # Taller image scales down preserving aspect ratio
+        # Taller normal manga page scales down preserving aspect ratio
         w, h = compute_target_size(2000, 4000, opts_h)
         assert h == preset
         assert w == preset // 2
         # Shorter or equal image is never upscaled
         assert compute_target_size(800, preset - 200, opts_h) == (800, preset - 200)
         assert compute_target_size(800, preset, opts_h) == (800, preset)
+
+    # Webcomic long strip (aspect ratio > 2.5) is skipped by target_height so width isn't crushed
+    assert is_long_strip(800, 15000) is True
+    assert is_long_strip(1600, 2400) is False
+    opts_h2400 = OptimizeOptions(resize_mode=RESIZE_TARGET_HEIGHT, target_height=2400)
+    assert compute_target_size(800, 15000, opts_h2400) == (800, 15000)
+
+    # Target width handles webcomics cleanly and never upscales
+    opts_w = OptimizeOptions(resize_mode=RESIZE_TARGET_WIDTH, target_height=1200)
+    assert compute_target_size(2400, 10000, opts_w) == (1200, 5000)
+    assert compute_target_size(800, 10000, opts_w) == (800, 10000)
+
+    # Target longest side scales both portrait and landscape spreads preserving aspect ratio
+    opts_long = OptimizeOptions(resize_mode=RESIZE_TARGET_LONGEST, target_height=2400)
+    assert compute_target_size(1600, 3200, opts_long) == (1200, 2400)
+    assert compute_target_size(3600, 2400, opts_long) == (2400, 1600)
+    assert compute_target_size(1600, 2000, opts_long) == (1600, 2000)
 
     # None mode
     opts_none = OptimizeOptions(resize_mode=RESIZE_NONE)
@@ -151,17 +176,48 @@ def test_lossless_png_to_webp_and_jpeg_preserves_comicinfo_and_order(
                     assert im.mode == "RGB"
 
 
-def test_animated_gif_preserved_verbatim(tmp_path: Path):
+def test_animated_gif_preserved_verbatim_and_not_resized(tmp_path: Path):
     gif_bytes = _make_animated_gif()
     png_bytes = _image_bytes(_noisy_image(300, 400, seed=10), "PNG")
+    # 1 animated out of 2 (50%, not a strict majority) -> archive still optimizes, animated page preserved untouched
     archive = _make_archive(tmp_path / "Anim.cbz", {"001.png": png_bytes, "002.gif": gif_bytes})
 
-    res = optimize_archive(archive, OptimizeOptions(image_format=OUTPUT_IMAGE_WEBP, quality=80))
+    res = optimize_archive(
+        archive,
+        OptimizeOptions(image_format=OUTPUT_IMAGE_WEBP, quality=80, resize_mode=RESIZE_PERCENT, resize_percent=50),
+    )
     assert res.status == STATUS_OPTIMIZED
     with zipfile.ZipFile(archive, "r") as zf:
         assert zf.read("002.gif") == gif_bytes
         pages = page_entries(zf)
         assert len(pages) == 2
+        with zf.open(pages[0]) as fh, Image.open(fh) as im:
+            assert im.size == (150, 200)
+
+
+def test_majority_animated_archive_excluded_from_scan_and_skipped_in_optimize(tmp_path: Path):
+    gif_bytes = _make_animated_gif()
+    png_bytes = _image_bytes(_noisy_image(300, 400, seed=14), "PNG")
+    # 2 animated out of 3 pages -> strict majority
+    maj_anim = _make_archive(
+        tmp_path / "MajorityAnim.cbz",
+        {"001.gif": gif_bytes, "002.gif": gif_bytes, "003.png": png_bytes},
+    )
+    original_bytes = maj_anim.read_bytes()
+
+    scan = scan_candidates([tmp_path], OptimizeOptions(include_lossless=True, avg_mb_threshold=0.001))
+    assert scan.candidates == []
+    assert len(scan.skipped) == 1
+    assert scan.skipped[0].path == maj_anim
+    assert "animated" in scan.skipped[0].reason.lower()
+
+    res = optimize_archive(
+        maj_anim,
+        OptimizeOptions(image_format=OUTPUT_IMAGE_WEBP, quality=80, resize_mode=RESIZE_PERCENT, resize_percent=50),
+    )
+    assert res.status == STATUS_SKIPPED
+    assert "animated" in res.reason.lower()
+    assert maj_anim.read_bytes() == original_bytes
 
 
 def test_filename_collision_deduplication_keeps_exact_page_count(tmp_path: Path):
@@ -182,41 +238,93 @@ def test_filename_collision_deduplication_keeps_exact_page_count(tmp_path: Path)
 # ---------------------------------------------------------------------------
 
 
-def test_scan_candidates_detects_lossless_oversized_and_height_and_skips_cbr(tmp_path: Path):
+def test_scan_candidates_filters_size_and_or_dimension_and_skips_webstrips_and_cbr(tmp_path: Path):
     # 1. Small lossless PNG archive
     png_cbz = _make_archive(
         tmp_path / "Lossless.cbz",
         {"001.png": _image_bytes(_noisy_image(200, 300, seed=20), "PNG")},
     )
-    # 2. Tall JPEG archive (height 2600 > 2400 preset)
+    # 2. Tall normal-aspect JPEG archive (1600x2600 -> height 2600 > 2400 preset, small MB/page < 3 MB)
     tall_jpg = _make_archive(
         tmp_path / "Tall.zip",
-        {"001.jpg": _image_bytes(_noisy_image(400, 2600, seed=21), "JPEG", quality=92)},
+        {"001.jpg": _image_bytes(Image.new("RGB", (1600, 2600), (100, 120, 140)), "JPEG", quality=85)},
     )
-    # 3. Small JPEG archive (below threshold, not lossless, below target height)
+    # 3. Continuous webcomic long strip (800x4000, aspect ratio 5.0 > 2.5 -> skipped by Max height, caught by Max width if width > limit)
+    strip_jpg = _make_archive(
+        tmp_path / "Webstrip.cbz",
+        {"001.jpg": _image_bytes(Image.new("RGB", (800, 4000), (90, 110, 130)), "JPEG", quality=85)},
+    )
+    # 4. Small JPEG archive (below threshold, not lossless, below target height)
     small_jpg = _make_archive(
         tmp_path / "Small.cbz",
         {"001.jpg": _image_bytes(Image.new("RGB", (200, 300), (120, 140, 160)), "JPEG", quality=75)},
     )
-    # 4. Unsupported .cbr archive (must be skipped cleanly)
+    # 5. Unsupported .cbr archive (must be skipped cleanly)
     cbr = tmp_path / "Legacy.cbr"
     cbr.write_bytes(b"Rar!fake-rar-content")
 
-    # With target_height=2400 and include_lossless=True: Lossless.cbz and Tall.zip qualify; Small.cbz does not.
-    opts = OptimizeOptions(
+    # Default candidate_filter=FILTER_SIZE: size/image is the criterion, NOT resolution -> Tall.zip is NOT flagged
+    opts_default = OptimizeOptions(
         avg_mb_threshold=3.0,
         include_lossless=True,
         resize_mode=RESIZE_TARGET_HEIGHT,
         target_height=2400,
     )
-    scan = scan_candidates([tmp_path], opts)
-    cand_paths = {c.path for c in scan.candidates}
-    assert png_cbz in cand_paths
-    assert tall_jpg in cand_paths
-    assert small_jpg not in cand_paths
-    assert len(scan.skipped) == 1
-    assert scan.skipped[0].path == cbr
-    assert ".cbr" in scan.skipped[0].reason
+    scan_default = scan_candidates([tmp_path], opts_default)
+    default_paths = {c.path for c in scan_default.candidates}
+    assert png_cbz in default_paths
+    assert tall_jpg not in default_paths
+    assert strip_jpg not in default_paths
+    assert small_jpg not in default_paths
+    assert len(scan_default.skipped) == 1
+    assert scan_default.skipped[0].path == cbr
+    assert ".cbr" in scan_default.skipped[0].reason
+
+    # FILTER_SIZE_OR_DIM: Tall.zip qualifies by Max height, but Webstrip.cbz does NOT (long strip skipped)
+    opts_or = OptimizeOptions(
+        avg_mb_threshold=3.0,
+        include_lossless=True,
+        candidate_filter=FILTER_SIZE_OR_DIM,
+        resize_mode=RESIZE_TARGET_HEIGHT,
+        target_height=2400,
+    )
+    scan_or = scan_candidates([tmp_path], opts_or)
+    or_paths = {c.path for c in scan_or.candidates}
+    assert png_cbz in or_paths
+    assert tall_jpg in or_paths
+    assert strip_jpg not in or_paths
+    assert small_jpg not in or_paths
+
+    # FILTER_SIZE_AND_DIM: requires BOTH avg_mb >= threshold AND dimension > limit
+    opts_and_high = OptimizeOptions(
+        avg_mb_threshold=3.0,
+        include_lossless=False,
+        candidate_filter=FILTER_SIZE_AND_DIM,
+        resize_mode=RESIZE_TARGET_HEIGHT,
+        target_height=2400,
+    )
+    assert scan_candidates([tmp_path], opts_and_high).candidates == []
+
+    opts_and_low = OptimizeOptions(
+        avg_mb_threshold=0.01,
+        include_lossless=False,
+        candidate_filter=FILTER_SIZE_AND_DIM,
+        resize_mode=RESIZE_TARGET_HEIGHT,
+        target_height=2400,
+    )
+    and_low_paths = {c.path for c in scan_candidates([tmp_path], opts_and_low).candidates}
+    assert and_low_paths == {tall_jpg}
+
+    # FILTER_DIM with RESIZE_TARGET_WIDTH: Webstrip (width 800) <= 1000 not matched; Tall (width 1600) > 1000 matched
+    opts_width = OptimizeOptions(
+        avg_mb_threshold=3.0,
+        include_lossless=False,
+        candidate_filter=FILTER_DIM,
+        resize_mode=RESIZE_TARGET_WIDTH,
+        target_height=1000,
+    )
+    width_paths = {c.path for c in scan_candidates([tmp_path], opts_width).candidates}
+    assert width_paths == {tall_jpg}
 
     # With include_lossless=False and resize=none, small lossless PNG is excluded by threshold
     opts_no_lossless = OptimizeOptions(avg_mb_threshold=3.0, include_lossless=False, resize_mode=RESIZE_NONE)
