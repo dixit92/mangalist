@@ -331,7 +331,7 @@ class OptimizeDialog(QDialog):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
         self.table.itemChanged.connect(self._on_table_item_changed)
-        resizable_columns(self.table, stretch=0)
+        resizable_columns(self.table, {0: 300, 1: 60, 2: 95, 3: 95, 4: 70})
         lay.addWidget(self.table, 1)
 
         # --- Progress & status ---
