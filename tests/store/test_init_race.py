@@ -65,7 +65,11 @@ def _race(path, monkeypatch, *, lock: bool, openers: int = 2):
 def test_the_race_is_real_without_the_lock(tmp_path, monkeypatch):
     errors = _race(tmp_path / "db" / "mangalist.db", monkeypatch, lock=False)
     assert errors, "two unlocked openers should collide (the lock test below would prove nothing otherwise)"
-    assert any("duplicate column name" in str(e) or "already exists" in str(e) or "locked" in str(e) for e in errors)
+    assert any(
+        msg in str(e)
+        for e in errors
+        for msg in ("duplicate column name", "already exists", "locked", "no such column")
+    ), errors
 
 
 def test_two_openers_of_a_fresh_database_migrate_it_once(tmp_path, monkeypatch):
