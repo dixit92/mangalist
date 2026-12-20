@@ -3,6 +3,9 @@ package xyz.nulldev.androidcompat.webkit
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
 import org.cef.CefClient
 import org.cef.browser.CefBrowser
 import org.cef.browser.CefFrame
@@ -35,6 +38,7 @@ fun CefClient.disposeWithJsHandler() {
 
 class JsHandler : CefMessageRouterHandlerAdapter {
     private val handler = ConcurrentHashMap<String, (String?) -> Unit>()
+    private val json = Json { ignoreUnknownKeys = true }
 
     constructor(client: CefClient) {
         val config = CefMessageRouter.CefMessageRouterConfig()
@@ -77,13 +81,19 @@ class JsHandler : CefMessageRouterHandlerAdapter {
         if (request != null) {
             val invoke =
                 try {
-                    Json.decodeFromString<FunctionCall>(request)
+                    json.decodeFromString<FunctionCall>(request)
                 } catch (e: Exception) {
                     logger.warn(e) { "Invalid request received" }
                     return false
                 }
-            val handler = handler.remove(invoke.id) ?: return false
-            handler(invoke.result)
+            val cb = handler.remove(invoke.id) ?: return false
+            val value =
+                when (val r = invoke.result) {
+                    null, is JsonNull -> "null"
+                    is JsonPrimitive -> if (r.isString) r.content else r.toString()
+                    else -> r.toString()
+                }
+            cb(value)
             callback?.success("")
             return true
         }
@@ -94,7 +104,7 @@ class JsHandler : CefMessageRouterHandlerAdapter {
     @Serializable
     private data class FunctionCall(
         val id: String,
-        val result: String? = null,
+        val result: JsonElement? = null,
     )
 
     companion object {
@@ -119,26 +129,28 @@ class JsHandler : CefMessageRouterHandlerAdapter {
 
         private fun String.toCode(id: String): String =
             """
-            function payload() {
-              ${this.asFunctionBody()}
-            }
+            (function() {
+              function payload() {
+                ${this.asFunctionBody()}
+              }
 
-            try {
-              var result = payload();
+              try {
+                var result = payload();
 
-              window.${QUERY_FN}({
-                  request: JSON.stringify({ id: "$id", result }),
-                  onSuccess: function (response) {},
-                  onFailure: function (error_code, error_message) {}
-              });
-            } catch (e) {
-              console.error("Failed to eval $id", e)
-              window.${QUERY_CANCEL_FN}({
-                  request: JSON.stringify({ id: "$id", error: ""+e }),
-                  onSuccess: function (response) {},
-                  onFailure: function (error_code, error_message) {}
-              });
-            }
+                window.${QUERY_FN}({
+                    request: JSON.stringify({ id: "$id", result: result === undefined ? null : result }),
+                    onSuccess: function (response) {},
+                    onFailure: function (error_code, error_message) {}
+                });
+              } catch (e) {
+                console.error("Failed to eval $id", e);
+                window.${QUERY_FN}({
+                    request: JSON.stringify({ id: "$id", result: null }),
+                    onSuccess: function (response) {},
+                    onFailure: function (error_code, error_message) {}
+                });
+              }
+            })();
             """.trimIndent()
     }
 }

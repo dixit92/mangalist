@@ -31,6 +31,7 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.textclassifier.TextClassifier
 import android.webkit.DownloadListener
+import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
@@ -54,6 +55,14 @@ import android.webkit.WebViewRenderProcessClient
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.floatOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
 import org.cef.CefClient
 import org.cef.CefSettings
 import org.cef.browser.CefBrowser
@@ -88,11 +97,16 @@ import java.io.BufferedWriter
 import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.swing.JPanel
 import kotlin.math.min
 import kotlin.reflect.KFunction
+import kotlin.reflect.KParameter
 import kotlin.reflect.full.declaredMemberFunctions
+import kotlin.reflect.full.memberFunctions
 import kotlin.reflect.jvm.javaMethod
 
 class KcefWebViewProvider(
@@ -102,21 +116,84 @@ class KcefWebViewProvider(
     private var viewClient = WebViewClient()
     private var chromeClient = WebChromeClient()
     private val renderHandler = RenderHandler()
-    private val mappings: MutableList<FunctionMapping> = mutableListOf()
-    private val urlHttpMapping: MutableMap<String, String> = mutableMapOf()
+    private val viewDelegate = KcefViewDelegate()
+    private val scrollDelegate = KcefScrollDelegate()
+    private val mappings = CopyOnWriteArrayList<FunctionMapping>()
+    private val urlHttpMapping = ConcurrentHashMap<String, HtmlEntry>()
+    private val pendingVisualStateCallbacks = CopyOnWriteArrayList<PendingVisualStateCallback>()
+    private val json = Json { ignoreUnknownKeys = true }
     private var initialRequestData: InitialRequestData? = null
+    @Volatile private var currentTitle: String = ""
+    @Volatile private var currentProgress: Int = 0
 
     private var kcefClient: CefClient? = null
     private var browser: CefBrowser? = null
 
     private val handler = Handler(view.webViewLooper)
 
+    private data class HtmlEntry(
+        val html: String,
+        val mimeType: String,
+    )
+
+    private inner class PendingVisualStateCallback(
+        private val requestId: Long,
+        private val callback: VisualStateCallback,
+    ) {
+        private val completed = AtomicBoolean(false)
+
+        fun completeOnce() {
+            if (completed.compareAndSet(false, true)) {
+                pendingVisualStateCallbacks.remove(this)
+                handler.post { callback.onComplete(requestId) }
+            }
+        }
+    }
+
     companion object {
         const val TAG = "KcefWebViewProvider"
         const val QUERY_FN = "__\$_suwayomiQuery"
         const val QUERY_CANCEL_FN = "__\$_suwayomiQueryCancel"
+        const val VIEWPORT_WIDTH = 1280
+        const val VIEWPORT_HEIGHT = 2856
+        private const val VISUAL_STATE_FALLBACK_MS = 100L
+        private val OBJECT_METHODS = setOf("equals", "hashCode", "toString")
 
-        private val initHandler: InitBrowserHandler by KoinPlatformTools.defaultContext().get().inject()
+        private fun initHandlerOrNull(): InitBrowserHandler? =
+            runCatching { KoinPlatformTools.defaultContext().get().get<InitBrowserHandler>() }.getOrNull()
+
+        /** Coerce JSON arguments from JS into the Kotlin parameter types of a @JavascriptInterface function. */
+        fun coerceJsArgs(
+            fn: KFunction<*>,
+            rawArgs: List<JsonElement>,
+        ): Array<Any?> {
+            val valueParams = fn.parameters.filter { it.kind == KParameter.Kind.VALUE }
+            return Array(valueParams.size) { index ->
+                val param = valueParams[index]
+                val elem = rawArgs.getOrNull(index)
+                coerceJsArg(elem, param)
+            }
+        }
+
+        private fun coerceJsArg(
+            elem: JsonElement?,
+            param: KParameter,
+        ): Any? {
+            if (elem == null || elem is JsonNull) {
+                return if (param.type.isMarkedNullable) null else ""
+            }
+            val classifier = param.type.classifier
+            val prim = elem as? JsonPrimitive
+            return when (classifier) {
+                String::class -> if (prim != null && prim.isString) prim.content else elem.toString()
+                Int::class -> prim?.intOrNull ?: prim?.content?.toIntOrNull() ?: 0
+                Long::class -> prim?.longOrNull ?: prim?.content?.toLongOrNull() ?: 0L
+                Double::class -> prim?.doubleOrNull ?: prim?.content?.toDoubleOrNull() ?: 0.0
+                Float::class -> prim?.floatOrNull ?: prim?.content?.toFloatOrNull() ?: 0f
+                Boolean::class -> prim?.booleanOrNull ?: prim?.content?.toBooleanStrictOrNull() ?: false
+                else -> if (prim != null && prim.isString) prim.content else elem.toString()
+            }
+        }
     }
 
     interface InitBrowserHandler {
@@ -196,7 +273,7 @@ class KcefWebViewProvider(
         }
     }
 
-    private class DisplayHandler : CefDisplayHandlerAdapter() {
+    private inner class DisplayHandler : CefDisplayHandlerAdapter() {
         override fun onConsoleMessage(
             browser: CefBrowser,
             level: CefSettings.LogSeverity,
@@ -206,6 +283,13 @@ class KcefWebViewProvider(
         ): Boolean {
             Log.v(TAG, "$source:$line[$level]: $message")
             return true
+        }
+
+        override fun onTitleChange(
+            browser: CefBrowser,
+            title: String?,
+        ) {
+            currentTitle = title ?: ""
         }
 
         override fun onAddressChange(
@@ -224,6 +308,32 @@ class KcefWebViewProvider(
         }
     }
 
+    private fun buildMappingJs(mapping: FunctionMapping): String =
+        """
+        window.${mapping.interfaceName} = window.${mapping.interfaceName} || {};
+        window.${mapping.interfaceName}.${mapping.functionName} = async function() {
+            const args = await Promise.all(Array.from(arguments));
+            return new Promise((resolve, reject) => {
+                window.${QUERY_FN}({
+                    request: JSON.stringify({
+                        functionName: ${Json.encodeToString(mapping.functionName)},
+                        interfaceName: ${Json.encodeToString(mapping.interfaceName)},
+                        args,
+                    }),
+                    persistent: false,
+                    onSuccess: resolve,
+                    onFailure: (_, err) => reject(err),
+                });
+            });
+        };
+        """.trimIndent()
+
+    private fun injectMappings(frame: CefFrame) {
+        mappings.forEach {
+            frame.executeJavaScript(buildMappingJs(it), "SUWAYOMI ${it.toNice()}", 0)
+        }
+    }
+
     @Suppress("DEPRECATION")
     private inner class LoadHandler : CefLoadHandlerAdapter() {
         override fun onLoadEnd(
@@ -231,8 +341,10 @@ class KcefWebViewProvider(
             frame: CefFrame,
             httpStatusCode: Int,
         ) {
+            if (!frame.isMain) return
             val url = frame.url ?: ""
             Log.v(TAG, "Load end $url")
+            currentProgress = 100
             handler.post {
                 if (httpStatusCode == 404) {
                     viewClient.onReceivedError(
@@ -278,30 +390,9 @@ class KcefWebViewProvider(
             frame: CefFrame,
             transitionType: CefRequest.TransitionType,
         ) {
+            if (!frame.isMain) return
             Log.v(TAG, "Load start, pushing mappings")
-            mappings.forEach {
-                val js =
-                    """
-                        window.${it.interfaceName} = window.${it.interfaceName} || {}
-                        window.${it.interfaceName}.${it.functionName} = async function() {
-                            const args = await Promise.all(Array.from(arguments));
-                            return new Promise((resolve, reject) => {
-                                window.${QUERY_FN}({
-                                    request: JSON.stringify({
-                                        functionName: ${Json.encodeToString(it.functionName)},
-                                        interfaceName: ${Json.encodeToString(it.interfaceName)},
-                                        args,
-                                    }),
-                                    persistent: false,
-                                    onSuccess: resolve,
-                                    onFailure: (_, err) => reject(err),
-                                })
-                            });
-                        }
-                        """
-                browser.executeJavaScript(js, "SUWAYOMI ${it.toNice()}", 0)
-            }
-
+            injectMappings(frame)
             handler.post { viewClient.onPageStarted(view, frame.url, null) }
         }
     }
@@ -317,12 +408,11 @@ class KcefWebViewProvider(
         ): Boolean {
             val invoke =
                 try {
-                    Json.decodeFromString<FunctionCall>(request)
+                    json.decodeFromString<FunctionCall>(request)
                 } catch (e: Exception) {
                     Log.w(TAG, "Invalid request received $e")
                     return false
                 }
-            // TODO: Use a map
             mappings
                 .find {
                     it.functionName == invoke.functionName &&
@@ -334,13 +424,12 @@ class KcefWebViewProvider(
                                 TAG,
                                 "Received request to invoke ${it.toNice()} with ${invoke.args.size} args",
                             )
-                            // NOTE: first argument is
-                            // implicitly this
-                            val retval = it.fn.call(it.obj, *invoke.args)
-                            callback.success(retval.toString())
+                            val coerced = coerceJsArgs(it.fn, invoke.args)
+                            val retval = it.fn.call(it.obj, *coerced)
+                            callback.success(retval?.toString() ?: "")
                         } catch (e: Exception) {
                             Log.w(TAG, "JS-invoke on ${it.toNice()} failed:", e)
-                            callback.failure(0, e.message)
+                            callback.failure(0, e.message ?: e.toString())
                         }
                     }
                     return true
@@ -392,7 +481,7 @@ class KcefWebViewProvider(
         ): Boolean {
             Log.v(TAG, "Handling request from client's response for ${request.url}")
             try {
-                resolvedData = webResponse.data.readAllBytes()
+                resolvedData = webResponse.data?.readAllBytes() ?: ByteArray(0)
                 Log.v(TAG, "Resolved client response for ${resolvedData?.size} bytes")
             } catch (e: IOException) {
                 Log.w(TAG, "Failed to read client data", e)
@@ -409,12 +498,13 @@ class KcefWebViewProvider(
             super.getResponseHeaders(response, responseLength, redirectUrl)
             webResponse.responseHeaders?.forEach { response.setHeaderByName(it.key, it.value, true) }
             response.status = webResponse.statusCode
-            response.mimeType = webResponse.mimeType
+            webResponse.mimeType?.takeIf { it.isNotBlank() }?.let { response.mimeType = it }
         }
     }
 
     private class HtmlResponseResourceHandler(
         val html: String,
+        val mimeType: String = "text/html",
     ) : ArrayResponseResourceHandler() {
         override fun processRequest(
             request: CefRequest,
@@ -425,9 +515,20 @@ class KcefWebViewProvider(
             callback.Continue()
             return true
         }
+
+        override fun getResponseHeaders(
+            response: CefResponse,
+            responseLength: IntRef,
+            redirectUrl: StringRef,
+        ) {
+            super.getResponseHeaders(response, responseLength, redirectUrl)
+            response.mimeType = mimeType
+        }
     }
 
-    private inner class ResourceRequestHandler : CefResourceRequestHandlerAdapter() {
+    private inner class ResourceRequestHandler(
+        private val isNavigation: Boolean,
+    ) : CefResourceRequestHandlerAdapter() {
         override fun onBeforeResourceLoad(
             browser: CefBrowser?,
             frame: CefFrame?,
@@ -435,19 +536,31 @@ class KcefWebViewProvider(
         ): Boolean {
             initialRequestData?.apply(request)
             initialRequestData = null
-            request.setHeaderByName("user-agent", settings.userAgentString, true)
-            Log.v(TAG, "Using user-agent ${settings.userAgentString}")
+            val ua = settings.userAgentString
+            if (!ua.isNullOrBlank()) {
+                request.setHeaderByName("user-agent", ua, true)
+                Log.v(TAG, "Using user-agent $ua")
+            }
 
-            // TODO: we should be calling this on the handler, since CEF calls us on its IO thread
-            // thus if a client tried to use WebView#loadUrl as the docs suggest, this fails
+            if (settings.blockNetworkImage && request.resourceType == CefRequest.ResourceType.RT_IMAGE) {
+                return true
+            }
+
+            // Android WebView only calls shouldOverrideUrlLoading for navigations, never for subresources
+            // (scripts, WASM, fetch/XHR, images). Passing subresources would let a client cancel OpenCV.js / fetch().
             val cancel =
-                viewClient.shouldOverrideUrlLoading(
-                    view,
-                    CefWebResourceRequest(request, frame, false),
-                )
-            Log.v(TAG, "Resource ${request.url}, result is cancel? $cancel")
+                if (isNavigation) {
+                    viewClient.shouldOverrideUrlLoading(
+                        view,
+                        CefWebResourceRequest(request, frame, false),
+                    )
+                } else {
+                    false
+                }
+            Log.v(TAG, "Resource ${request.url} (nav=$isNavigation), result is cancel? $cancel")
 
-            handler.post { viewClient.onLoadResource(view, frame?.url) }
+            val resUrl = request.url
+            handler.post { viewClient.onLoadResource(view, resUrl) }
 
             return cancel || settings.blockNetworkLoads
         }
@@ -473,7 +586,7 @@ class KcefWebViewProvider(
             if (response == null) {
                 // prefer user's response override
                 urlHttpMapping[request.url.trimEnd('/')]?.let {
-                    return HtmlResponseResourceHandler(it)
+                    return HtmlResponseResourceHandler(it.html, it.mimeType)
                 }
             }
             response ?: return null
@@ -491,7 +604,7 @@ class KcefWebViewProvider(
             isDownload: Boolean,
             requestInitiator: String,
             disableDefaultHandling: BoolRef,
-        ): CefResourceRequestHandler = ResourceRequestHandler()
+        ): CefResourceRequestHandler = ResourceRequestHandler(isNavigation)
 
         override fun onRenderProcessTerminated(
             browser: CefBrowser,
@@ -528,8 +641,8 @@ class KcefWebViewProvider(
         }
     }
 
-    private class RenderHandler : CefRenderHandlerAdapter() {
-        override fun getViewRect(browser: CefBrowser): Rectangle = Rectangle(0, 0, 1280, 2856)
+    private inner class RenderHandler : CefRenderHandlerAdapter() {
+        override fun getViewRect(browser: CefBrowser): Rectangle = Rectangle(0, 0, VIEWPORT_WIDTH, VIEWPORT_HEIGHT)
 
         override fun onPaint(
             browser: CefBrowser,
@@ -539,7 +652,11 @@ class KcefWebViewProvider(
             width: Int,
             height: Int,
         ) {
-            // do nothing
+            if (pendingVisualStateCallbacks.isNotEmpty()) {
+                for (pending in pendingVisualStateCallbacks.toList()) {
+                    pending.completeOnce()
+                }
+            }
         }
     }
 
@@ -563,7 +680,7 @@ class KcefWebViewProvider(
                     addMessageRouter(CefMessageRouter.create(config, MessageRouterHandler()))
                 }
             }
-        initHandler.init(this)
+        initHandlerOrNull()?.init(this)
     }
 
     // Deprecated - should never be called
@@ -603,6 +720,7 @@ class KcefWebViewProvider(
     ): Array<String> = throw RuntimeException("Stub!")
 
     override fun destroy() {
+        pendingVisualStateCallbacks.clear()
         browser?.close(true)
         browser?.dispose()
         browser = null
@@ -610,7 +728,9 @@ class KcefWebViewProvider(
         kcefClient = null
     }
 
-    override fun setNetworkAvailable(networkUp: Boolean): Unit = throw RuntimeException("Stub!")
+    override fun setNetworkAvailable(networkUp: Boolean) {
+        Log.v(TAG, "setNetworkAvailable($networkUp): ignored")
+    }
 
     override fun saveState(outState: Bundle): WebBackForwardList = throw RuntimeException("Stub!")
 
@@ -689,9 +809,10 @@ class KcefWebViewProvider(
     ) {
         browser?.close(true)
         browser?.dispose()
+        currentProgress = 0
         chromeClient.onProgressChanged(view, 0)
         val url = baseUrl ?: "about:blank"
-        urlHttpMapping[url.trimEnd('/')] = data
+        urlHttpMapping[url.trimEnd('/')] = HtmlEntry(data, mimeType?.takeIf { it.isNotBlank() } ?: "text/html")
 
         browser =
             kcefClient!!
@@ -710,13 +831,21 @@ class KcefWebViewProvider(
         script: String,
         resultCallback: ValueCallback<String>?,
     ) {
-        browser!!.evaluateJavaScript(
-            script.removePrefix("javascript:"),
-        )
-            {
-                Log.v(TAG, "JS returned: $it")
-                it?.let { handler.post { resultCallback?.onReceiveValue(it) } }
+        val b = browser
+        if (b == null) {
+            if (resultCallback != null) {
+                handler.post { resultCallback.onReceiveValue("null") }
             }
+            return
+        }
+        b.evaluateJavaScript(
+            script.removePrefix("javascript:"),
+        ) {
+            Log.v(TAG, "JS returned: $it")
+            if (resultCallback != null) {
+                handler.post { resultCallback.onReceiveValue(it ?: "null") }
+            }
+        }
     }
 
     override fun saveWebArchive(filename: String): Unit = throw RuntimeException("Stub!")
@@ -728,30 +857,30 @@ class KcefWebViewProvider(
     ): Unit = throw RuntimeException("Stub!")
 
     override fun stopLoading() {
-        browser!!.stopLoad()
+        browser?.stopLoad()
     }
 
     override fun reload() {
-        browser!!.reload()
+        browser?.reload()
     }
 
-    override fun canGoBack(): Boolean = browser!!.canGoBack()
+    override fun canGoBack(): Boolean = browser?.canGoBack() ?: false
 
     override fun goBack() {
-        browser!!.goBack()
+        browser?.goBack()
     }
 
-    override fun canGoForward(): Boolean = browser!!.canGoForward()
+    override fun canGoForward(): Boolean = browser?.canGoForward() ?: false
 
     override fun goForward() {
-        browser!!.goForward()
+        browser?.goForward()
     }
 
     override fun canGoBackOrForward(steps: Int): Boolean = throw RuntimeException("Stub!")
 
     override fun goBackOrForward(steps: Int): Unit = throw RuntimeException("Stub!")
 
-    override fun isPrivateBrowsingEnabled(): Boolean = throw RuntimeException("Stub!")
+    override fun isPrivateBrowsingEnabled(): Boolean = false
 
     override fun pageUp(top: Boolean): Boolean = throw RuntimeException("Stub!")
 
@@ -760,17 +889,30 @@ class KcefWebViewProvider(
     override fun insertVisualStateCallback(
         requestId: Long,
         callback: VisualStateCallback,
-    ): Unit = throw RuntimeException("Stub!")
+    ) {
+        val pending = PendingVisualStateCallback(requestId, callback)
+        if (browser == null) {
+            pending.completeOnce()
+            return
+        }
+        pendingVisualStateCallbacks.add(pending)
+        // Complete on the next CEF RenderHandler.onPaint, or after a short fallback if the frame is already idle.
+        handler.postDelayed({ pending.completeOnce() }, VISUAL_STATE_FALLBACK_MS)
+    }
 
-    override fun clearView(): Unit = throw RuntimeException("Stub!")
+    override fun clearView() {
+        Log.v(TAG, "clearView: doing nothing")
+    }
 
     override fun capturePicture(): Picture = throw RuntimeException("Stub!")
 
     override fun createPrintDocumentAdapter(documentName: String): PrintDocumentAdapter = throw RuntimeException("Stub!")
 
-    override fun getScale(): Float = throw RuntimeException("Stub!")
+    override fun getScale(): Float = 1.0f
 
-    override fun setInitialScale(scaleInPercent: Int): Unit = throw RuntimeException("Stub!")
+    override fun setInitialScale(scaleInPercent: Int) {
+        Log.v(TAG, "setInitialScale($scaleInPercent): doing nothing")
+    }
 
     override fun invokeZoomPicker(): Unit = throw RuntimeException("Stub!")
 
@@ -780,21 +922,21 @@ class KcefWebViewProvider(
 
     override fun requestImageRef(msg: Message): Unit = throw RuntimeException("Stub!")
 
-    override fun getUrl(): String = browser!!.url
+    override fun getUrl(): String = browser?.url ?: ""
 
-    override fun getOriginalUrl(): String = browser!!.url
+    override fun getOriginalUrl(): String = browser?.url ?: ""
 
-    override fun getTitle(): String = throw RuntimeException("Stub!")
+    override fun getTitle(): String = currentTitle
 
     override fun getFavicon(): Bitmap = throw RuntimeException("Stub!")
 
     override fun getTouchIconUrl(): String = throw RuntimeException("Stub!")
 
-    override fun getProgress(): Int = throw RuntimeException("Stub!")
+    override fun getProgress(): Int = currentProgress
 
-    override fun getContentHeight(): Int = throw RuntimeException("Stub!")
+    override fun getContentHeight(): Int = VIEWPORT_HEIGHT
 
-    override fun getContentWidth(): Int = throw RuntimeException("Stub!")
+    override fun getContentWidth(): Int = VIEWPORT_WIDTH
 
     override fun pauseTimers() {
         Log.v(TAG, "pauseTimers: doing nothing")
@@ -814,15 +956,25 @@ class KcefWebViewProvider(
 
     override fun isPaused(): Boolean = false
 
-    override fun freeMemory(): Unit = throw RuntimeException("Stub!")
+    override fun freeMemory() {
+        Log.v(TAG, "freeMemory: doing nothing")
+    }
 
-    override fun clearCache(includeDiskFiles: Boolean): Unit = throw RuntimeException("Stub!")
+    override fun clearCache(includeDiskFiles: Boolean) {
+        Log.v(TAG, "clearCache($includeDiskFiles): doing nothing")
+    }
 
-    override fun clearFormData(): Unit = throw RuntimeException("Stub!")
+    override fun clearFormData() {
+        Log.v(TAG, "clearFormData: doing nothing")
+    }
 
-    override fun clearHistory(): Unit = throw RuntimeException("Stub!")
+    override fun clearHistory() {
+        Log.v(TAG, "clearHistory: doing nothing")
+    }
 
-    override fun clearSslPreferences(): Unit = throw RuntimeException("Stub!")
+    override fun clearSslPreferences() {
+        Log.v(TAG, "clearSslPreferences: doing nothing")
+    }
 
     override fun copyBackForwardList(): WebBackForwardList = throw RuntimeException("Stub!")
 
@@ -873,7 +1025,7 @@ class KcefWebViewProvider(
     private data class FunctionCall(
         val interfaceName: String,
         val functionName: String,
-        val args: Array<String>,
+        val args: List<JsonElement> = emptyList(),
     )
 
     private data class FunctionMapping(
@@ -890,15 +1042,25 @@ class KcefWebViewProvider(
         interfaceName: String,
     ) {
         val cls = obj::class
-        mappings.addAll(
-            cls.declaredMemberFunctions.map {
+        val declared = cls.declaredMemberFunctions.filter { it.name !in OBJECT_METHODS }
+        val inheritedAnnotated =
+            cls.memberFunctions.filter { fn ->
+                fn.name !in OBJECT_METHODS &&
+                    fn.javaMethod?.isAnnotationPresent(JavascriptInterface::class.java) == true
+            }
+        val combined = (declared + inheritedAnnotated).distinctBy { it.name }
+        val added =
+            combined.map {
                 // This is ridiculous, but necessary, otherwise "public final" throws
                 it.javaMethod?.isAccessible = true
                 val map = FunctionMapping(interfaceName, it.name, obj, it)
                 Log.v(TAG, "Exposing: ${map.toNice()}")
                 map
-            },
-        )
+            }
+        mappings.addAll(added)
+        browser?.mainFrame?.let { frame ->
+            added.forEach { frame.executeJavaScript(buildMappingJs(it), "SUWAYOMI ${it.toNice()}", 0) }
+        }
     }
 
     override fun removeJavascriptInterface(interfaceName: String) {
@@ -963,20 +1125,22 @@ class KcefWebViewProvider(
     // Provider internal methods
     // -------------------------------------------------------------------------
 
-    override fun getViewDelegate(): ViewDelegate = throw RuntimeException("Stub!")
+    override fun getViewDelegate(): ViewDelegate = viewDelegate
 
-    override fun getScrollDelegate(): ScrollDelegate = throw RuntimeException("Stub!")
+    override fun getScrollDelegate(): ScrollDelegate = scrollDelegate
 
-    override fun notifyFindDialogDismissed(): Unit = throw RuntimeException("Stub!")
+    override fun notifyFindDialogDismissed() {
+    }
 
     // -------------------------------------------------------------------------
     // View / ViewGroup delegation methods
     // -------------------------------------------------------------------------
 
-    class KcefViewDelegate : ViewDelegate {
-        override fun shouldDelayChildPressedState(): Boolean = throw RuntimeException("Stub!")
+    inner class KcefViewDelegate : ViewDelegate {
+        override fun shouldDelayChildPressedState(): Boolean = false
 
-        override fun onProvideVirtualStructure(structure: android.view.ViewStructure): Unit = throw RuntimeException("Stub!")
+        override fun onProvideVirtualStructure(structure: android.view.ViewStructure) {
+        }
 
         override fun onProvideAutofillVirtualStructure(
             @SuppressWarnings("unused") structure: android.view.ViewStructure,
@@ -1003,18 +1167,22 @@ class KcefWebViewProvider(
 
         override fun getAccessibilityNodeProvider(): AccessibilityNodeProvider = throw RuntimeException("Stub!")
 
-        override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo): Unit = throw RuntimeException("Stub!")
+        override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+        }
 
-        override fun onInitializeAccessibilityEvent(event: AccessibilityEvent): Unit = throw RuntimeException("Stub!")
+        override fun onInitializeAccessibilityEvent(event: AccessibilityEvent) {
+        }
 
         override fun performAccessibilityAction(
             action: Int,
             arguments: Bundle,
-        ): Boolean = throw RuntimeException("Stub!")
+        ): Boolean = false
 
-        override fun setOverScrollMode(mode: Int): Unit = throw RuntimeException("Stub!")
+        override fun setOverScrollMode(mode: Int) {
+        }
 
-        override fun setScrollBarStyle(style: Int): Unit = throw RuntimeException("Stub!")
+        override fun setScrollBarStyle(style: Int) {
+        }
 
         override fun onDrawVerticalScrollBar(
             canvas: Canvas,
@@ -1023,48 +1191,56 @@ class KcefWebViewProvider(
             t: Int,
             r: Int,
             b: Int,
-        ): Unit = throw RuntimeException("Stub!")
+        ) {
+        }
 
         override fun onOverScrolled(
             scrollX: Int,
             scrollY: Int,
             clampedX: Boolean,
             clampedY: Boolean,
-        ): Unit = throw RuntimeException("Stub!")
+        ) {
+        }
 
-        override fun onWindowVisibilityChanged(visibility: Int): Unit = throw RuntimeException("Stub!")
+        override fun onWindowVisibilityChanged(visibility: Int) {
+        }
 
-        override fun onDraw(canvas: Canvas): Unit = throw RuntimeException("Stub!")
+        override fun onDraw(canvas: Canvas) {
+        }
 
-        override fun setLayoutParams(layoutParams: LayoutParams): Unit = throw RuntimeException("Stub!")
+        override fun setLayoutParams(layoutParams: LayoutParams) {
+        }
 
-        override fun performLongClick(): Boolean = throw RuntimeException("Stub!")
+        override fun performLongClick(): Boolean = false
 
-        override fun onConfigurationChanged(newConfig: Configuration): Unit = throw RuntimeException("Stub!")
+        override fun onConfigurationChanged(newConfig: Configuration) {
+        }
 
         override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection = throw RuntimeException("Stub!")
 
-        override fun onDragEvent(event: DragEvent): Boolean = throw RuntimeException("Stub!")
+        override fun onDragEvent(event: DragEvent): Boolean = false
 
         override fun onKeyMultiple(
             keyCode: Int,
             repeatCount: Int,
             event: KeyEvent,
-        ): Boolean = throw RuntimeException("Stub!")
+        ): Boolean = false
 
         override fun onKeyDown(
             keyCode: Int,
             event: KeyEvent,
-        ): Boolean = throw RuntimeException("Stub!")
+        ): Boolean = false
 
         override fun onKeyUp(
             keyCode: Int,
             event: KeyEvent,
-        ): Boolean = throw RuntimeException("Stub!")
+        ): Boolean = false
 
-        override fun onAttachedToWindow(): Unit = throw RuntimeException("Stub!")
+        override fun onAttachedToWindow() {
+        }
 
-        override fun onDetachedFromWindow(): Unit = throw RuntimeException("Stub!")
+        override fun onDetachedFromWindow() {
+        }
 
         override fun onMovedToDisplay(
             displayId: Int,
@@ -1075,64 +1251,77 @@ class KcefWebViewProvider(
         override fun onVisibilityChanged(
             changedView: View,
             visibility: Int,
-        ): Unit = throw RuntimeException("Stub!")
+        ) {
+        }
 
-        override fun onWindowFocusChanged(hasWindowFocus: Boolean): Unit = throw RuntimeException("Stub!")
+        override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        }
 
         override fun onFocusChanged(
             focused: Boolean,
             direction: Int,
             previouslyFocusedRect: Rect,
-        ): Unit = throw RuntimeException("Stub!")
+        ) {
+        }
 
         override fun setFrame(
             left: Int,
             top: Int,
             right: Int,
             bottom: Int,
-        ): Boolean = throw RuntimeException("Stub!")
+        ): Boolean {
+            view.setLeftTopRightBottom(left, top, right, bottom)
+            return true
+        }
 
         override fun onSizeChanged(
             w: Int,
             h: Int,
             ow: Int,
             oh: Int,
-        ): Unit = throw RuntimeException("Stub!")
+        ) {
+        }
 
         override fun onScrollChanged(
             l: Int,
             t: Int,
             oldl: Int,
             oldt: Int,
-        ): Unit = throw RuntimeException("Stub!")
+        ) {
+        }
 
-        override fun dispatchKeyEvent(event: KeyEvent): Boolean = throw RuntimeException("Stub!")
+        override fun dispatchKeyEvent(event: KeyEvent): Boolean = false
 
-        override fun onTouchEvent(ev: MotionEvent): Boolean = throw RuntimeException("Stub!")
+        override fun onTouchEvent(ev: MotionEvent?): Boolean {
+            Log.v(TAG, "onTouchEvent: safe compat handling")
+            return false
+        }
 
-        override fun onHoverEvent(event: MotionEvent): Boolean = throw RuntimeException("Stub!")
+        override fun onHoverEvent(event: MotionEvent): Boolean = false
 
-        override fun onGenericMotionEvent(event: MotionEvent): Boolean = throw RuntimeException("Stub!")
+        override fun onGenericMotionEvent(event: MotionEvent): Boolean = false
 
-        override fun onTrackballEvent(ev: MotionEvent): Boolean = throw RuntimeException("Stub!")
+        override fun onTrackballEvent(ev: MotionEvent): Boolean = false
 
         override fun requestFocus(
             direction: Int,
             previouslyFocusedRect: Rect,
-        ): Boolean = throw RuntimeException("Stub!")
+        ): Boolean = true
 
         override fun onMeasure(
             widthMeasureSpec: Int,
             heightMeasureSpec: Int,
-        ): Unit = throw RuntimeException("Stub!")
+        ) {
+        }
 
         override fun requestChildRectangleOnScreen(
             child: View,
             rect: Rect,
             immediate: Boolean,
-        ): Boolean = throw RuntimeException("Stub!")
+        ): Boolean = false
 
-        override fun setBackgroundColor(color: Int): Unit = throw RuntimeException("Stub!")
+        override fun setBackgroundColor(color: Int) {
+        }
 
         override fun setLayerType(
             layerType: Int,
@@ -1141,21 +1330,25 @@ class KcefWebViewProvider(
             // ignore
         }
 
-        override fun preDispatchDraw(canvas: Canvas): Unit = throw RuntimeException("Stub!")
+        override fun preDispatchDraw(canvas: Canvas) {
+        }
 
-        override fun onStartTemporaryDetach(): Unit = throw RuntimeException("Stub!")
+        override fun onStartTemporaryDetach() {
+        }
 
-        override fun onFinishTemporaryDetach(): Unit = throw RuntimeException("Stub!")
+        override fun onFinishTemporaryDetach() {
+        }
 
         override fun onActivityResult(
             requestCode: Int,
             resultCode: Int,
             data: Intent,
-        ): Unit = throw RuntimeException("Stub!")
+        ) {
+        }
 
-        override fun getHandler(originalHandler: Handler): Handler = throw RuntimeException("Stub!")
+        override fun getHandler(originalHandler: Handler): Handler = originalHandler
 
-        override fun findFocus(originalFocusedView: View): View = throw RuntimeException("Stub!")
+        override fun findFocus(originalFocusedView: View): View = originalFocusedView
 
         @SuppressWarnings("unused")
         override fun onCheckIsTextEditor(): Boolean = false
@@ -1171,16 +1364,17 @@ class KcefWebViewProvider(
     }
 
     class KcefScrollDelegate : ScrollDelegate {
-        override fun computeHorizontalScrollRange(): Int = throw RuntimeException("Stub!")
+        override fun computeHorizontalScrollRange(): Int = VIEWPORT_WIDTH
 
-        override fun computeHorizontalScrollOffset(): Int = throw RuntimeException("Stub!")
+        override fun computeHorizontalScrollOffset(): Int = 0
 
-        override fun computeVerticalScrollRange(): Int = throw RuntimeException("Stub!")
+        override fun computeVerticalScrollRange(): Int = VIEWPORT_HEIGHT
 
-        override fun computeVerticalScrollOffset(): Int = throw RuntimeException("Stub!")
+        override fun computeVerticalScrollOffset(): Int = 0
 
-        override fun computeVerticalScrollExtent(): Int = throw RuntimeException("Stub!")
+        override fun computeVerticalScrollExtent(): Int = VIEWPORT_HEIGHT
 
-        override fun computeScroll(): Unit = throw RuntimeException("Stub!")
+        override fun computeScroll() {
+        }
     }
 }

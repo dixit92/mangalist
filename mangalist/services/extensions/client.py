@@ -244,6 +244,20 @@ def _repository(d: Mapping[str, Any]) -> Repository:
                       _int("lastFetch"), d.get("error"))
 
 
+def format_webview_state(state: Optional[str]) -> str:
+    """Human-readable WebView status from the host's raw state (``ready``, ``not started``, ``starting``, ``off``,
+    ``failed: ...``) -> ``on (ready)``, ``on (not started)``, ``on (starting)``, ``off``, or ``failed: ...``."""
+    raw = (state or "").strip()
+    if not raw:
+        return ""
+    low = raw.lower()
+    if low == "off" or low.startswith("failed:"):
+        return raw
+    if low in ("ready", "not started", "starting"):
+        return f"on ({low})"
+    return raw
+
+
 class ExtensionHostClient:
     """The host's API. *session*: anything with ``request(method, url, data=, headers=, timeout=)`` returning an
     object with ``status_code``, ``content`` and ``headers`` (tests pass a fake; default ``requests.Session``)."""
@@ -304,6 +318,11 @@ class ExtensionHostClient:
 
     def health(self) -> Dict[str, Any]:
         return self._call("GET", "/health")
+
+    def webview_state(self) -> str:
+        """The host's live WebView state (``ready``, ``not started``, ``starting``, ``off``, ``failed: ...``)."""
+        got = self._call("GET", "/webview")
+        return str(got.get("state") or "") if isinstance(got, Mapping) else ""
 
     def instance(self) -> str:
         """The id of the host's database (``/compat/about``; '' from a host too old to say). Asked once per client."""
@@ -417,4 +436,5 @@ class ExtensionHostClient:
 
 __all__ = ["DEFAULT_URL", "Busy", "Chapter", "Extension", "ExtensionHostClient", "ExtensionHostError", "HostUnreachable",
            "Manga", "MangasPage", "NotFound", "Page", "RepoExtension", "RepoSource", "Repository", "Source", "SourceFailed",
-           "SourcePreference", "PREF_CHECKBOX", "PREF_EDITTEXT", "PREF_LIST", "PREF_MULTISELECT", "PREF_SWITCH"]
+           "SourcePreference", "PREF_CHECKBOX", "PREF_EDITTEXT", "PREF_LIST", "PREF_MULTISELECT", "PREF_SWITCH",
+           "format_webview_state"]

@@ -100,6 +100,9 @@ object WebViewSetup {
     /** Start CEF now (download Chromium if needed) instead of at the first WebView. */
     fun start() = CEFManager.init()
 
+    /** Dispose CEF cleanly if it was started (idempotent). */
+    fun shutdown() = CEFManager.shutdown()
+
     /** `off`, `not started`, `starting`, `ready`, or `failed: <why>`. */
     fun state(): String =
         when {

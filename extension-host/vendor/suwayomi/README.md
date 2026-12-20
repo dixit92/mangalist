@@ -28,15 +28,21 @@ Every file under this folder keeps its upstream license, including the changes l
 - `AndroidCompat/src/main/resources/font/` removed (~37 MB of Noto fonts; `android.graphics.Typeface` falls back to the
   JVM's fonts).
 - `AndroidCompat/.../webkit/{CefHelper,KcefHelper,KcefWebSettings,KcefWebViewProvider}.kt` and
-  `AndroidCompatInitializer`'s KCEF provider registration: removed in the first prototype, **restored unchanged**
-  2026-10-22 (lane H). The host registers its own factory after it (`host/.../WebViewSetup.kt`) only to start Chromium
-  at the first WebView instead of at boot; Suwayomi's ServerSetup cookie hand-over (`InitBrowserHandler`) is in the same
-  host file.
-- `server/util/CEFManager.kt` (2026-10-22, lane H): the CEF folders from the host's settings (`serverConfig.dataRoot` /
-  `cacheRoot` in `host/.../ServerConfig.kt`) instead of Suwayomi's `ApplicationDirs`; started once by `init()` (no live
-  `kcefEnabled` subscription; `started` tells whether it was asked for). The download, unpacking and start-up are
-  Suwayomi's. Its `BuildConfig.JCEF_VERSION` / `JCEF_JBR_RELEASE` come from `host/.../generated/BuildConfig.kt` (Suwayomi's
-  values: the `jcef` version in `gradle/libs.versions.toml`, `jbr-release-25.0.4b508.27`).
+  `AndroidCompatInitializer`'s KCEF provider registration: removed in the first prototype, restored 2026-10-22 (lane H),
+  and hardened 2026-12-19 (lane L3): implemented `KcefWebViewProvider.insertVisualStateCallback` (paint + fallback
+  completion), real `KcefViewDelegate` / `KcefScrollDelegate`, mixed-type JS bridge argument coercion and main-frame
+  filtering, navigation-only `shouldOverrideUrlLoading`, `blockNetworkImage` enforcement, null/exception-safe
+  `KcefHelper.evaluateJavaScript`, and `KcefWebSettings` `supportZoom` / fallback UA fixes. Also added minimal
+  `android/util/DisplayMetrics.java`, `android/content/res/Resources.java`, `CustomContext.getResources()` /
+  `getMainLooper()`, and `View` `dispatchTouchEvent` / `measure` / `layout` / `getResources()` compat implementations.
+  The host registers its own factory after it (`host/.../WebViewSetup.kt`) only to start Chromium at the first WebView
+  instead of at boot; Suwayomi's ServerSetup cookie hand-over (`InitBrowserHandler`) is in the same host file.
+- `server/util/CEFManager.kt` (2026-10-22, lane H; 2026-12-19, lane L3): the CEF folders from the host's settings
+  (`serverConfig.dataRoot` / `cacheRoot` in `host/.../ServerConfig.kt`) instead of Suwayomi's `ApplicationDirs`;
+  started once by `init()` (no live `kcefEnabled` subscription; `started` tells whether it was asked for); idempotent
+  `shutdown()` for clean Chromium disposal on host stop. The download, unpacking and start-up are Suwayomi's. Its
+  `BuildConfig.JCEF_VERSION` / `JCEF_JBR_RELEASE` come from `host/.../generated/BuildConfig.kt` (Suwayomi's values:
+  the `jcef` version in `gradle/libs.versions.toml`, `jbr-release-25.0.4b508.27`).
 - `server/util/Platform.kt` (2026-10-22, lane H): only the OS and the architecture (Suwayomi's JVM / OS details for its
   GraphQL "about" left out).
 - `network/interceptor/CloudflareInterceptor.kt`: unchanged (2026-10-21; it first was left out). Its FlareSolverr settings come from

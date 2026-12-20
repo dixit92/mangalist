@@ -303,7 +303,8 @@ class ExtensionsChapterClient:
         return {"version": version, "download_as_cbz": s.get("downloadAsCbz") is not False,
                 "downloads_path": _text(s.get("downloadsPath")), "auth_mode": "NONE",
                 "flaresolverr": s.get("flareSolverr") is True or s.get("flareSolverrEnabled") is True,
-                "flaresolverr_url": _text(s.get("flareSolverrUrl"))}
+                "flaresolverr_url": _text(s.get("flareSolverrUrl")),
+                "webview": _text(s.get("webView"))}
 
     def sources(self) -> List[SuwayomiSource]:
         """Every source of the installed extensions (the host has no local source; one with id 0 is left out anyway)."""
