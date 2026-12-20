@@ -5,6 +5,7 @@ import android.webkit.WebSettings
 class KcefWebSettings : WebSettings() {
     // Boolean settings
     private var navDumps = false
+    private var supportZoom = true
     private var mediaPlaybackRequiresUserGesture = true
     private var builtInZoomControls = false
     private var displayZoomControls = true
@@ -79,10 +80,10 @@ class KcefWebSettings : WebSettings() {
     override fun getNavDump(): Boolean = navDumps
 
     override fun setSupportZoom(p0: Boolean) {
-        mediaPlaybackRequiresUserGesture = p0
+        supportZoom = p0
     }
 
-    override fun supportZoom() = mediaPlaybackRequiresUserGesture
+    override fun supportZoom() = supportZoom
 
     override fun setMediaPlaybackRequiresUserGesture(p0: Boolean) {
         mediaPlaybackRequiresUserGesture = p0
@@ -424,6 +425,9 @@ class KcefWebSettings : WebSettings() {
     override fun getDisabledActionModeMenuItems() = disabledActionModeMenuItems
 
     companion object {
-        fun defaultUserAgent() = System.getProperty("http.agent")
+        private const val FALLBACK_USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+        fun defaultUserAgent(): String = System.getProperty("http.agent")?.takeIf { it.isNotBlank() } ?: FALLBACK_USER_AGENT
     }
 }

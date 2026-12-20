@@ -45,7 +45,7 @@ public class AbsoluteLayout extends ViewGroup {
 
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-        throw new RuntimeException("Stub!");
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec);
     }
 
     @Override
@@ -56,7 +56,6 @@ public class AbsoluteLayout extends ViewGroup {
     @Override
     protected void onLayout(boolean changed, int l, int t,
             int r, int b) {
-       throw new RuntimeException("Stub!");
     }
 
     @Override

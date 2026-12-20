@@ -2953,7 +2953,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
     }
 
     public boolean dispatchTouchEvent(MotionEvent event) {
-        throw new RuntimeException("Stub!");
+        return onTouchEvent(event);
     }
 
     boolean isAccessibilityFocusedViewOrHost() {
@@ -3180,7 +3180,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
     }
 
     public boolean onTouchEvent(MotionEvent event) {
-        throw new RuntimeException("Stub!");
+        return false;
     }
 
     public boolean isInScrollingContainer() {
@@ -3261,12 +3261,12 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
 
     @ViewDebug.ExportedProperty(category = "layout")
     public final int getWidth() {
-        throw new RuntimeException("Stub!");
+        return mRight - mLeft;
     }
 
     @ViewDebug.ExportedProperty(category = "layout")
     public final int getHeight() {
-        throw new RuntimeException("Stub!");
+        return mBottom - mTop;
     }
 
     public void getDrawingRect(Rect outRect) {
@@ -3274,19 +3274,19 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
     }
 
     public final int getMeasuredWidth() {
-        throw new RuntimeException("Stub!");
+        return mMeasuredWidth & MEASURED_SIZE_MASK;
     }
 
     public final int getMeasuredWidthAndState() {
-        throw new RuntimeException("Stub!");
+        return mMeasuredWidth;
     }
 
     public final int getMeasuredHeight() {
-        throw new RuntimeException("Stub!");
+        return mMeasuredHeight & MEASURED_SIZE_MASK;
     }
 
     public final int getMeasuredHeightAndState() {
-        throw new RuntimeException("Stub!");
+        return mMeasuredHeight;
     }
 
     public final int getMeasuredState() {
@@ -4331,18 +4331,27 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
 
     @SuppressWarnings({"unchecked"})
     public void layout(int l, int t, int r, int b) {
-        throw new RuntimeException("Stub!");
+        boolean changed = setFrame(l, t, r, b);
+        onLayout(changed, l, t, r, b);
     }
 
     protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
     }
 
     protected boolean setFrame(int left, int top, int right, int bottom) {
-        throw new RuntimeException("Stub!");
+        boolean changed = mLeft != left || mRight != right || mTop != top || mBottom != bottom;
+        mLeft = left;
+        mTop = top;
+        mRight = right;
+        mBottom = bottom;
+        return changed;
     }
 
     public final void setLeftTopRightBottom(int left, int top, int right, int bottom) {
-        throw new RuntimeException("Stub!");
+        mLeft = left;
+        mTop = top;
+        mRight = right;
+        mBottom = bottom;
     }
 
     @CallSuper
@@ -4350,7 +4359,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
     }
 
     public Resources getResources() {
-        throw new RuntimeException("Stub!");
+        return mContext != null ? mContext.getResources() : Resources.getSystem();
     }
 
     @Override
@@ -4793,15 +4802,19 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
     }
 
     public final void measure(int widthMeasureSpec, int heightMeasureSpec) {
-        throw new RuntimeException("Stub!");
+        onMeasure(widthMeasureSpec, heightMeasureSpec);
     }
 
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-        throw new RuntimeException("Stub!");
+        setMeasuredDimension(
+                widthMeasureSpec & MEASURED_SIZE_MASK,
+                heightMeasureSpec & MEASURED_SIZE_MASK
+        );
     }
 
     protected final void setMeasuredDimension(int measuredWidth, int measuredHeight) {
-        throw new RuntimeException("Stub!");
+        mMeasuredWidth = measuredWidth;
+        mMeasuredHeight = measuredHeight;
     }
 
     public static int combineMeasuredStates(int curState, int newState) {

@@ -191,6 +191,13 @@ fun main(args: Array<String>) {
     // an extension installed before the repository list (no repository recorded) updates from the first one
     val defaultRepo = options.repos.firstOrNull() ?: DEFAULT_REPO
     val server = ApiServer(options.bind, options.port, registry, repo, compat, defaultRepo, preferences, repos, downloader)
+    Runtime.getRuntime().addShutdownHook(
+        Thread({
+            runCatching { server.stop() }
+            runCatching { WebViewSetup.shutdown() }
+            runCatching { store.close() }
+        }, "host-shutdown"),
+    )
     server.start()
     logger.info { "Listening on http://${options.bind}:${server.port}" }
 }
