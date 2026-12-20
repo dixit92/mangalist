@@ -64,6 +64,14 @@ DETAILS_WIDTH = 380
 #: The Title column stretches into what the others leave, but never below this: the table scrolls sideways instead.
 TITLE_MIN_WIDTH = 180
 EMPTY_ICON_PX = 72
+SETUP_STEPS: Tuple[Tuple[str, str, str], ...] = (
+    ("roots", "1. Add library folder(s)", "Choose the folder(s) containing your series folders."),
+    ("scan", "2. Scan library", "Scan your folders first so series exist before syncing metadata."),
+    ("mangapixer", "3. Connect MangaPixer (optional)",
+     "Sync existing series matches and metadata from MangaPixer in Settings."),
+    ("downloads", "4. Connect qBittorrent / Extensions (optional)",
+     "Enable automated volume and chapter downloads in Settings."),
+)
 
 # The empty state's folder (Feather's "folder"), stroked in the accent (``%(ink)s``) on a soft accent circle - drawn in
 # code like the top bar's gear and re-drawn on a theme switch.
@@ -314,8 +322,37 @@ class ListTab(QWidget):
         col.addSpacing(6)
         col.addWidget(self.empty_progress, 0, Qt.AlignmentFlag.AlignHCenter)
         col.addWidget(self.btn_add_root, 0, Qt.AlignmentFlag.AlignHCenter)
+        col.addSpacing(14)
+        self.setup_checklist = self._build_setup_checklist()
+        col.addWidget(self.setup_checklist, 0, Qt.AlignmentFlag.AlignHCenter)
         col.addStretch(2)
         return page
+
+    def _build_setup_checklist(self) -> QWidget:
+        box = QWidget()
+        box.setObjectName("setupChecklist")
+        box.setMaximumWidth(460)
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(4)
+        heading = QLabel("Recommended setup order")
+        heading.setProperty("role", "name")
+        heading.setAlignment(Qt.AlignmentFlag.AlignLeft)
+        lay.addWidget(heading)
+        self.setup_step_labels: Dict[str, QLabel] = {}
+        for key, title, tip in SETUP_STEPS:
+            lbl = QLabel(f"○  {title}")
+            lbl.setProperty("role", "muted")
+            lbl.setToolTip(tip)
+            lbl.setWordWrap(True)
+            lay.addWidget(lbl)
+            self.setup_step_labels[key] = lbl
+        self.setup_hint = QLabel("Scan your library before connecting MangaPixer so MangaList can match your folders.")
+        self.setup_hint.setProperty("role", "muted")
+        self.setup_hint.setWordWrap(True)
+        lay.addSpacing(4)
+        lay.addWidget(self.setup_hint)
+        return box
 
     def _build_footer(self) -> QWidget:
         foot = QWidget()
@@ -334,8 +371,8 @@ class ListTab(QWidget):
         self.progress.setFixedWidth(160)
         self.progress.setVisible(False)
         self.sig_label = QLabel("")
-        self.sig_label.setToolTip("Content signatures (128 KiB read per archive) let MangaList recognise renamed or "
-                                  "moved series; signed in the background after a scan")
+        self.sig_label.setToolTip("Archive fingerprints (first 128 KiB per archive) let MangaList recognise renamed "
+                                  "or moved series automatically in the background.")
         self.sig_label.setVisible(False)
         row.addWidget(self.counts_label)
         row.addWidget(self.kinds_label)
@@ -413,6 +450,73 @@ class ListTab(QWidget):
         self.empty_progress.setVisible(busy)
         if busy:
             self.empty_progress.setRange(0, 0)
+        self._refresh_setup_from_window(busy=busy)
+
+    def set_setup_status(self, *, has_roots: bool = False, has_scanned: bool = False, scanning: bool = False,
+                         has_mangapixer: bool = False, has_downloads: bool = False) -> None:
+        """Update the guided setup checklist's live checkmarks and status text."""
+        done_map = {
+            "roots": bool(has_roots),
+            "scan": bool(has_scanned),
+            "mangapixer": bool(has_mangapixer),
+            "downloads": bool(has_downloads),
+        }
+        for key, title, _tip in SETUP_STEPS:
+            lbl = self.setup_step_labels[key]
+            done = done_map[key]
+            if done:
+                lbl.setText(f"✓  {title}")
+                lbl.setProperty("tone", "ok")
+                lbl.setProperty("role", "")
+            elif key == "scan" and scanning:
+                lbl.setText(f"…  {title} (scanning…)")
+                lbl.setProperty("tone", "")
+                lbl.setProperty("role", "name")
+            else:
+                lbl.setText(f"○  {title}")
+                lbl.setProperty("tone", "")
+                lbl.setProperty("role", "muted")
+            style = lbl.style()
+            if style is not None:
+                style.unpolish(lbl)
+                style.polish(lbl)
+
+    def _refresh_setup_from_window(self, *, busy: bool = False) -> None:
+        win = self.window()
+        if win is self or not hasattr(win, "_roots"):
+            return
+        try:
+            has_roots = bool(win._roots())
+        except Exception:  # noqa: BLE001
+            has_roots = False
+        model = getattr(win, "_model", None)
+        has_scanned = bool(getattr(win, "_last_scan", None) is not None
+                           or (model is not None and model.rowCount() > 0))
+        has_mangapixer = False
+        has_downloads = False
+        db = getattr(win, "_db", None)
+        if db is not None:
+            try:
+                from ..services.mangapixer import open_cache
+
+                conn = open_cache(db).connection()
+                has_mangapixer = bool(conn.base_url and conn.has_token)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                backend = getattr(win, "_volumes_backend", None)
+                if backend is not None and backend.load_settings().base_url:
+                    has_downloads = True
+            except Exception:  # noqa: BLE001
+                pass
+            if not has_downloads:
+                try:
+                    sources = db.get_setting("chapter_sources", None)
+                    has_downloads = bool(sources)
+                except Exception:  # noqa: BLE001
+                    pass
+        self.set_setup_status(has_roots=has_roots, has_scanned=has_scanned, scanning=busy,
+                              has_mangapixer=has_mangapixer, has_downloads=has_downloads)
 
     def details_visible(self) -> bool:
         """The owner's choice: the panel shown (it still waits for a library: :meth:`show_page`)."""

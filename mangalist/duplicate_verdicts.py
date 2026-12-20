@@ -427,7 +427,7 @@ def _preferred_groups_of(db, series_id: Optional[int]) -> List[str]:
         return []
 
 
-def _worded(db, it: Item, d: Decision) -> Verdict:
+def _worded(db, it: Item, d: Decision, *, held_numbers: Optional[Sequence[Decimal]] = None) -> Verdict:
     """The card's words and the preselected discards for a decision."""
     from .downloads.usual_group import preferred_rank
 
@@ -474,7 +474,7 @@ def _worded(db, it: Item, d: Decision) -> Verdict:
                 return Verdict(d.kind, f"Same pages: the whole chapter {n} is its parts "
                                        f"{', '.join(p.number for p in it.parts)} - keep one form ({said}).",
                                d.evidence, discard)
-        held = _held_numbers(db, it)
+        held = list(held_numbers) if held_numbers is not None else _held_numbers(db, it)
         form = held_form(held)
         if form.parts:
             discard, said = (it.whole.path,), "the whole chapter is marked Discard - the series holds its chapters in parts"
@@ -568,6 +568,425 @@ def restore(db, verdict: Verdict) -> bool:
     return bool(verdict.dismiss_key) and page_hashes.undismiss(db, verdict.dismiss_key)
 
 
-__all__ = ["NOT_CHECKED", "VERDICT_PARTS", "VERDICT_COPY", "VERDICT_WRONG", "VERDICT_DISTINCT", "VERDICT_UNDECIDED", "Decision",
-           "FileRef", "HashReport", "Item", "Judgement", "Verdict", "build_items", "decide", "dismiss", "hash_files",
-           "hash_job", "item_key", "judge", "restore", "split_shown"]
+# --- optional post-filing duplicate page check (Backlog row 16) --------------------------------------------------
+
+KEY_CHECK_AFTER_FILING = "duplicates.check_after_filing"
+
+
+def check_after_filing_enabled(db) -> bool:
+    """Whether the optional page-hash duplicate check runs right after filing a chapter arrival (default False)."""
+    getter = getattr(db, "get_setting", None)
+    if not callable(getter):
+        return False
+    value = getter(KEY_CHECK_AFTER_FILING, False)
+    return value if isinstance(value, bool) else False
+
+
+def set_check_after_filing(db, on: bool) -> None:
+    """Enable or disable the optional post-filing chapter page-hash duplicate check (no schema change)."""
+    db.set_setting(KEY_CHECK_AFTER_FILING, bool(on))
+
+
+@dataclass(frozen=True)
+class PostFilingFinding:
+    """One duplicate or overlap finding detected by :func:`check_filed_chapter`."""
+
+    kind: str                                   # VERDICT_COPY, VERDICT_PARTS, VERDICT_WRONG
+    relation: str                               # "same_chapter" | "whole_and_parts" | "adjacent_chapter"
+    filed_path: str
+    other_paths: Tuple[str, ...]
+    evidence: str
+    headline: str = ""
+    auto_deleted: Tuple[str, ...] = ()
+    skipped_reason: str = ""
+
+
+@dataclass
+class PostFilingReport:
+    """Result of :func:`check_filed_chapter`."""
+
+    filed_path: str
+    checked: bool = False                       # True when the filed archive was readable and compared
+    hashed: int = 0                             # archives newly hashed and cached in page_hashes
+    pillow: bool = True
+    findings: List[PostFilingFinding] = field(default_factory=list)
+    deleted: List[str] = field(default_factory=list)
+    skipped_reason: str = ""
+
+
+@dataclass(frozen=True)
+class _FolderArchive:
+    path: str
+    name: str
+    number: Decimal
+    group: Optional[str]
+
+
+def _scan_folder_chapters(folder: str, series_title: str) -> List[_FolderArchive]:
+    """Parse chapter archives currently on disk in *folder* (without needing a rescan first)."""
+    from .duplicates import _clean_group
+    from .parsing import Kind, ParseContext, parse_name, with_series_head
+    from .scanner import ARCHIVE_EXTS
+
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return []
+    archives = [n for n in names if os.path.splitext(n)[1].lower() in ARCHIVE_EXTS]
+    if not archives:
+        return []
+    ctx = with_series_head(ParseContext(series_title=series_title), archives)
+    out: List[_FolderArchive] = []
+    for name in archives:
+        parsed = parse_name(name, ctx)
+        if parsed.kind not in (Kind.CHAPTER, Kind.BOTH) or parsed.chapter is None or parsed.is_extra:
+            continue
+        start, end = parsed.chapter.start, parsed.chapter.end
+        if end is not None and end != start:
+            continue
+        out.append(_FolderArchive(
+            path=os.path.normpath(os.path.join(folder, name)),
+            name=name,
+            number=start,
+            group=_clean_group(parsed.group),
+        ))
+    return out
+
+
+def _duplicate_file_for(path: str, group: Optional[str]):
+    from .duplicates import _stat_plain_file, iso_from_ns
+    from .gui.shell import DuplicateFile
+
+    seen = _stat_plain_file(Path(path))
+    if seen is None:
+        return None
+    return DuplicateFile(path=str(seen[0]), size=seen[1], modified=iso_from_ns(seen[2]), group=group)
+
+
+def _auto_cleanup_same_chapter(db, series_id: Optional[int], series_dir: str, num_str: str,
+                               entries: Sequence[_FolderArchive],
+                               groups_by_number: Dict[Decimal, List[str]],
+                               number: Decimal) -> Tuple[Tuple[str, ...], str]:
+    """Auto-clean a same-number duplicate only when the series' duplicate mode is ``auto`` and
+    :func:`~mangalist.duplicates.auto_keep_winner` picks an unambiguous winner."""
+    from .duplicates import (
+        KIND_CHAPTER,
+        _effective_mode,
+        _effective_preferred,
+        auto_keep_winner,
+        discard_duplicates,
+        usual_group,
+    )
+    from .store.settings import DUPLICATE_MODE_AUTO
+
+    mode = _effective_mode(db, series_id)
+    if mode != DUPLICATE_MODE_AUTO:
+        return (), f"series duplicate mode is {mode}"
+    files = [df for e in entries if (df := _duplicate_file_for(e.path, e.group)) is not None]
+    if len(files) < 2:
+        return (), "fewer than two files on disk"
+    usual = usual_group(groups_by_number, number, [f.group for f in files])
+    group = DuplicateGroup(
+        series_id=series_id,
+        folder=os.path.normpath(series_dir),
+        title=os.path.basename(os.path.normpath(series_dir)) or series_dir,
+        kind=KIND_CHAPTER,
+        number=num_str,
+        files=tuple(files),
+        usual_group=usual,
+    )
+    preferred = _effective_preferred(db, series_id)
+    winner, reason = auto_keep_winner(group, preferred_groups=preferred)
+    if winner is None:
+        return (), reason
+    discards = tuple(f.path for f in group.files if f.path != winner.path)
+    if not discards:
+        return (), "no discard selection"
+    outcomes = discard_duplicates(db, [(group, discards)])
+    deleted = tuple(o.path for o in outcomes if o.deleted)
+    if not deleted:
+        refused = "; ".join(o.reason for o in outcomes if not o.deleted and o.reason)
+        return (), refused or "discard refused"
+    return deleted, ""
+
+
+def _auto_cleanup_overlap(db, series_id: Optional[int], series_dir: str, whole_entry: _FolderArchive,
+                          part_entries: Sequence[_FolderArchive], whole_ref: FileRef,
+                          part_refs: Sequence[FileRef], control_refs: Sequence[FileRef],
+                          decision: Decision, folder_numbers: Sequence[Decimal]) -> Tuple[str, Tuple[str, ...], str]:
+    """Compute the overlap verdict wording and, if safe under ``auto`` mode, discard the redundant form.
+    Returns ``(headline, auto_deleted, skipped_reason)``."""
+    from .downloads.usual_group import preferred_rank
+    from .duplicates import KIND_CHAPTER, _effective_mode, _effective_preferred, discard_duplicates
+    from .gui.shell import OVERLAP_REDUNDANT
+    from .store.settings import DUPLICATE_MODE_AUTO
+
+    files = [df for e in (whole_entry, *part_entries) if (df := _duplicate_file_for(e.path, e.group)) is not None]
+    if len(files) != 1 + len(part_entries):
+        return "", (), "files missing on disk"
+    group = DuplicateGroup(
+        series_id=series_id,
+        folder=os.path.normpath(series_dir),
+        title=os.path.basename(os.path.normpath(series_dir)) or series_dir,
+        kind=KIND_CHAPTER,
+        number=whole_ref.number,
+        files=tuple(files),
+        overlap=OVERLAP_REDUNDANT,
+    )
+    item = Item(item_key(group), group, whole_ref, tuple(part_refs), tuple(control_refs))
+    verdict = _worded(db, item, decision, held_numbers=folder_numbers)
+    if decision.kind == VERDICT_WRONG:
+        return verdict.headline, (), "wrong chapter verdict requires manual review"
+    if decision.kind not in (VERDICT_PARTS, VERDICT_COPY):
+        return verdict.headline, (), f"verdict is {decision.kind} (not safe for auto-delete)"
+    mode = _effective_mode(db, series_id)
+    if mode != DUPLICATE_MODE_AUTO:
+        return verdict.headline, (), f"series duplicate mode is {mode}"
+    dkey = page_hashes.dismissal_key(f.signature for f in (whole_ref, *part_refs))
+    if dkey is not None and dkey in page_hashes.dismissed_keys(db):
+        return verdict.headline, (), "overlap was dismissed"
+    # Never auto-delete a VERDICT_COPY between two different scanlation groups without a preferred group.
+    if decision.kind == VERDICT_COPY and decision.copy_of is not None:
+        part_match = next((e for e in part_entries if _canonical(e.number) == decision.copy_of), None)
+        if part_match is not None:
+            g_whole = (whole_entry.group or "").strip().casefold()
+            g_part = (part_match.group or "").strip().casefold()
+            if g_whole and g_part and g_whole != g_part:
+                preferred = _effective_preferred(db, series_id)
+                wr = preferred_rank(whole_entry.group, preferred) if preferred else None
+                pr = preferred_rank(part_match.group, preferred) if preferred else None
+                if wr == pr:
+                    return verdict.headline, (), "different scanlation groups with no preferred group"
+    if not verdict.discard or len(set(verdict.discard)) >= len(group.files):
+        return verdict.headline, (), "no safe discard selection"
+    outcomes = discard_duplicates(db, [(group, verdict.discard)])
+    deleted = tuple(o.path for o in outcomes if o.deleted)
+    if not deleted:
+        refused = "; ".join(o.reason for o in outcomes if not o.deleted and o.reason)
+        return verdict.headline, (), refused or "discard refused"
+    return verdict.headline, deleted, ""
+
+
+def check_filed_chapter(db, series_id: Optional[int], series_dir: str, filed_path: str, *,
+                        chapter_number: Optional[str] = None, force: bool = False,
+                        pillow: Optional[bool] = None) -> PostFilingReport:
+    """Optional post-filing page-hash duplicate check for a newly filed chapter archive.
+
+    Compares *filed_path* against neighboring/same-number/whole-and-parts candidate archives in the same folder,
+    reusing the ``page_hashes`` cache and :func:`decide`. Respects ``duplicates.check_after_filing`` (default False)
+    unless *force* is True. Never raises: missing Pillow, non-zip archives, or unreadable files are handled
+    gracefully so chapter filing is never broken.
+    """
+    from .downloads.chapters import to_decimal
+    from .duplicates import _says_extra, other_numbers
+    from .split_chapters import part_numbers
+
+    norm_filed = os.path.normpath(filed_path)
+    report = PostFilingReport(filed_path=norm_filed)
+    if not force and not check_after_filing_enabled(db):
+        report.skipped_reason = "setting disabled"
+        return report
+    has_pillow = page_hash.pillow_available() if pillow is None else bool(pillow)
+    report.pillow = has_pillow
+    if not has_pillow:
+        report.skipped_reason = "Pillow is not installed"
+        _log.debug("Post-filing duplicate check skipped for %s: Pillow is not installed", norm_filed)
+        return report
+    if not os.path.isfile(norm_filed) or not _readable_kind(norm_filed):
+        report.skipped_reason = "archive is not a readable zip"
+        _log.debug("Post-filing duplicate check skipped for %s: not a readable zip archive", norm_filed)
+        return report
+
+    folder = os.path.dirname(norm_filed)
+    series_title = os.path.basename(os.path.normpath(series_dir)) or os.path.basename(folder)
+    entries = _scan_folder_chapters(folder, series_title)
+    by_norm = {os.path.normcase(e.path): e for e in entries}
+    filed_entry = by_norm.get(os.path.normcase(norm_filed))
+    filed_num = to_decimal(chapter_number) if chapter_number is not None else None
+    if filed_num is None and filed_entry is not None:
+        filed_num = filed_entry.number
+    if filed_num is None:
+        report.skipped_reason = "chapter number unknown"
+        return report
+    if filed_entry is None:
+        filed_entry = _FolderArchive(path=norm_filed, name=os.path.basename(norm_filed), number=filed_num, group=None)
+        entries.append(filed_entry)
+
+    num_str = _canonical(filed_num)
+    whole_n = Decimal(int(filed_num))
+    filed_other_nums = other_numbers(filed_entry.name, filed_num, series_title)
+
+    by_number: Dict[Decimal, List[_FolderArchive]] = {}
+    groups_by_number: Dict[Decimal, List[str]] = {}
+    for e in entries:
+        by_number.setdefault(e.number, []).append(e)
+        if e.group:
+            groups_by_number.setdefault(e.number, []).append(e.group)
+
+    # 1) Same-number copies in this folder (matching other_numbers safety rule)
+    same_entries = [
+        e for e in by_number.get(filed_num, ())
+        if os.path.normcase(e.path) != os.path.normcase(norm_filed)
+        and other_numbers(e.name, filed_num, series_title) == filed_other_nums
+    ]
+
+    # 2) Whole-and-parts candidates around whole_n
+    whole_entry: Optional[_FolderArchive] = None
+    part_entries: List[_FolderArchive] = []
+    splits = part_numbers(by_number)
+    non_extra_parts = [
+        e for p in splits.get(int(whole_n), ())
+        for e in by_number.get(p, ())
+        if not _says_extra(e.name)
+    ]
+    whole_candidates = by_number.get(whole_n, ())
+    if len(whole_candidates) == 1 and non_extra_parts and not _says_extra(filed_entry.name):
+        if filed_num == whole_n or any(os.path.normcase(e.path) == os.path.normcase(norm_filed) for e in non_extra_parts):
+            whole_entry = whole_candidates[0]
+            part_entries = non_extra_parts
+
+    # 3) Neighboring / adjacent chapters (whole_n - 1, whole_n + 1) as controls and wrong-chapter checks
+    control_entries: List[_FolderArchive] = []
+    for m in (whole_n - 1, whole_n + 1):
+        cands = list(by_number.get(m, ()))
+        if not cands and m >= 0:
+            cands = [e for p in splits.get(int(m), ()) for e in by_number.get(p, ())]
+        for e in cands[:3]:
+            if os.path.normcase(e.path) != os.path.normcase(norm_filed):
+                control_entries.append(e)
+
+    # Sign and hash all relevant archives, reusing page_hashes cache
+    signer = _Signer(db)
+    signer.load_series(series_id)
+    refs_by_path: Dict[str, FileRef] = {}
+    all_entries = [filed_entry, *same_entries, *([whole_entry] if whole_entry else []), *part_entries, *control_entries]
+    for e in all_entries:
+        key = os.path.normcase(e.path)
+        if key not in refs_by_path:
+            ref = signer.ref(e.path, _canonical(e.number))
+            if ref is not None:
+                refs_by_path[key] = ref
+
+    filed_ref = refs_by_path.get(os.path.normcase(norm_filed))
+    if filed_ref is None or not filed_ref.signature:
+        report.skipped_reason = "filed archive could not be signed"
+        return report
+
+    all_sigs = {r.signature for r in refs_by_path.values() if r.signature}
+    cached = page_hashes.cached_pages(db, all_sigs)
+    to_hash: Dict[str, FileRef] = {}
+    for ref in refs_by_path.values():
+        if ref.signature and ref.signature not in cached and _readable_kind(ref.path):
+            to_hash.setdefault(ref.signature, ref)
+    if to_hash:
+        hr = hash_files(db, list(to_hash.values()))
+        report.hashed = hr.hashed
+        cached = page_hashes.cached_pages(db, all_sigs)
+
+    filed_pages = cached.get(filed_ref.signature)
+    if filed_pages is None or not filed_pages.ok:
+        report.skipped_reason = (filed_pages.reason if filed_pages is not None and filed_pages.reason
+                                 else "filed archive pages could not be decoded")
+        return report
+
+    report.checked = True
+    control_refs = [refs_by_path[os.path.normcase(e.path)] for e in control_entries
+                    if os.path.normcase(e.path) in refs_by_path]
+    controls = [(c.number, cached[c.signature]) for c in control_refs
+                if c.signature in cached and cached[c.signature].ok]
+
+    # Evaluate 1) same-number copies
+    for other in same_entries:
+        oref = refs_by_path.get(os.path.normcase(other.path))
+        if oref is None or oref.signature not in cached or not cached[oref.signature].ok:
+            continue
+        decision = decide(num_str, filed_pages, [(oref.number, cached[oref.signature])], controls)
+        if decision.kind in (VERDICT_COPY, VERDICT_PARTS):
+            auto_del, skip_why = _auto_cleanup_same_chapter(
+                db, series_id, series_dir, num_str, (filed_entry, other), groups_by_number, filed_num)
+            report.deleted.extend(auto_del)
+            headline = f"Duplicate chapter {num_str}: {os.path.basename(norm_filed)} matches {other.name}"
+            report.findings.append(PostFilingFinding(
+                kind=decision.kind,
+                relation="same_chapter",
+                filed_path=norm_filed,
+                other_paths=(other.path,),
+                evidence=decision.evidence,
+                headline=headline,
+                auto_deleted=auto_del,
+                skipped_reason=skip_why,
+            ))
+
+    # Evaluate 2) whole-and-parts overlap
+    if whole_entry is not None and part_entries:
+        wref = refs_by_path.get(os.path.normcase(whole_entry.path))
+        prefs = [refs_by_path.get(os.path.normcase(p.path)) for p in part_entries]
+        if (wref is not None and wref.signature in cached and cached[wref.signature].ok
+                and all(pr is not None and pr.signature in cached and cached[pr.signature].ok for pr in prefs)):
+            valid_prefs = [pr for pr in prefs if pr is not None]
+            decision = decide(wref.number, cached[wref.signature],
+                              [(pr.number, cached[pr.signature]) for pr in valid_prefs], controls)
+            if decision.kind in (VERDICT_COPY, VERDICT_PARTS, VERDICT_WRONG):
+                folder_numbers = [e.number for e in entries]
+                headline, auto_del, skip_why = _auto_cleanup_overlap(
+                    db, series_id, series_dir, whole_entry, part_entries, wref, valid_prefs, control_refs,
+                    decision, folder_numbers)
+                report.deleted.extend(auto_del)
+                others = tuple(e.path for e in (whole_entry, *part_entries)
+                               if os.path.normcase(e.path) != os.path.normcase(norm_filed))
+                report.findings.append(PostFilingFinding(
+                    kind=decision.kind,
+                    relation="whole_and_parts",
+                    filed_path=norm_filed,
+                    other_paths=others,
+                    evidence=decision.evidence,
+                    headline=headline,
+                    auto_deleted=auto_del,
+                    skipped_reason=skip_why,
+                ))
+
+    # Evaluate 3) adjacent chapter holding the same pages (wrong chapter), if not already flagged
+    if not any(f.kind == VERDICT_WRONG for f in report.findings):
+        hw = [h for h in filed_pages.hashes if h is not None]
+        if len(hw) >= MIN_PAGES:
+            best: Optional[Tuple[int, FileRef]] = None
+            for cref in control_refs:
+                cpages = cached.get(cref.signature) if cref.signature else None
+                if cpages is None or not cpages.ok:
+                    continue
+                hits = _hits(hw, [h for h in cpages.hashes if h is not None])
+                if best is None or hits > best[0]:
+                    best = (hits, cref)
+            if best is not None and best[0] >= WRONG_SHARE * len(hw):
+                hits, cref = best
+                evidence = f"{hits} of {len(hw)} pages of ch {num_str} are chapter {cref.number}'s pages"
+                headline = (f"Wrong chapter: {os.path.basename(norm_filed)} holds chapter {cref.number}'s pages")
+                report.findings.append(PostFilingFinding(
+                    kind=VERDICT_WRONG,
+                    relation="adjacent_chapter",
+                    filed_path=norm_filed,
+                    other_paths=(cref.path,),
+                    evidence=evidence,
+                    headline=headline,
+                    skipped_reason="wrong chapter verdict requires manual review",
+                ))
+
+    if report.findings:
+        parts_summary = []
+        for f in report.findings:
+            action = (f"auto-deleted {len(f.auto_deleted)} file(s)" if f.auto_deleted
+                      else f"left for review in Duplicates ({f.skipped_reason or 'manual review'})")
+            parts_summary.append(f"{f.kind} [{f.relation}]: {f.evidence} ({action})")
+        _log.warning("Post-filing duplicate check for %s: %s", os.path.basename(norm_filed),
+                     "; ".join(parts_summary))
+    else:
+        _log.debug("Post-filing duplicate check for %s: no duplicate content found (%d archive(s) hashed)",
+                   os.path.basename(norm_filed), report.hashed)
+    return report
+
+
+__all__ = ["KEY_CHECK_AFTER_FILING", "NOT_CHECKED", "VERDICT_PARTS", "VERDICT_COPY", "VERDICT_WRONG",
+           "VERDICT_DISTINCT", "VERDICT_UNDECIDED", "Decision", "FileRef", "HashReport", "Item", "Judgement",
+           "PostFilingFinding", "PostFilingReport", "Verdict", "build_items", "check_after_filing_enabled",
+           "check_filed_chapter", "decide", "dismiss", "hash_files", "hash_job", "item_key", "judge", "restore",
+           "set_check_after_filing", "split_shown"]

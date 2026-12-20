@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import log_config, paths, upgrades
+from ..duplicate_verdicts import check_after_filing_enabled, set_check_after_filing
 
 from ..downloads.options import (
     KEY_MU_AUTOSTART,
@@ -542,6 +543,20 @@ class AutomationPage(SectionPage):
         self.scan_note.setProperty("tone", "warn")
         self.scan_note.setVisible(False)
         self.body.addWidget(self.scan_note)
+        self.check_after_filing_check = checkbox(
+            "Check chapter pages for duplicates after filing",
+            check_after_filing_enabled(db),
+            tip="Compare newly filed chapter pages against neighboring archives in the series folder using perceptual "
+                "page hashes (uses the page-hash cache; off by default).",
+        )
+        self.check_after_filing_check.toggled.connect(self._check_after_filing_toggled)
+        self.body.addWidget(self.check_after_filing_check)
+        self.check_after_filing_hint = label(
+            "Compares newly filed chapter archives against neighboring chapters in the series folder to detect "
+            "duplicate pages early. Off by default.",
+            "muted", wrap=True,
+        )
+        self.body.addWidget(self.check_after_filing_hint)
         self.status_label = label("", wrap=True)
         self.status_label.setProperty("tone", "bad")
         self.body.addWidget(self.status_label)
@@ -788,9 +803,15 @@ class AutomationPage(SectionPage):
             except BackendError:
                 self.remove_check.setChecked(False)
         self.scan_note.setVisible(bool(self._cache is not None and scan_forbidden(self._cache)))
+        self.check_after_filing_check.setChecked(check_after_filing_enabled(self._db))
         self._refresh_replaced()
         self._show_default_mode()
         self._loading = False
+
+    def _check_after_filing_toggled(self, on: bool) -> None:
+        if self._loading:
+            return
+        set_check_after_filing(self._db, on)
 
     def on_show(self) -> None:
         self.refresh()

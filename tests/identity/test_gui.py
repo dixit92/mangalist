@@ -148,7 +148,9 @@ def test_signatures_run_in_a_background_thread_after_a_scan(qapp, db, library):
         worker.finished.connect(got.append)
         worker.run()
         win._on_scan_finished(got[0])
-        assert win._sig_thread is not None and win._sig_label.text().startswith("Signing archives")
+        assert win._sig_thread is not None and win._sig_label.text().startswith("Indexing archive fingerprints")
+        win._on_signature_progress(2, 5)
+        assert win._sig_label.text() == "Indexing archive fingerprints 2/5 (for move detection)"
         deadline = time.monotonic() + 20
         while win._sig_thread is not None and time.monotonic() < deadline:
             qapp.processEvents()

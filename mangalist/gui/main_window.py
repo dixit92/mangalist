@@ -18,6 +18,7 @@ from PySide6.QtGui import QAction, QCloseEvent, QGuiApplication, QKeySequence, Q
 from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
+    QPushButton,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -294,6 +295,11 @@ class MainWindow(_MainWindowScanMixin, _MainWindowMuMixin, _MainWindowMenusMixin
         lst.details_toggled.connect(self._on_details_toggled)
         lst.add_root_clicked.connect(lambda: self._on_choose_root())
         lst.rename_library_clicked.connect(self.rename_library)
+        self._btn_optimize = QPushButton("Optimize library…")
+        self._btn_optimize.setToolTip("Re-encode and optionally resize CBZ/ZIP archives to save space")
+        self._btn_optimize.clicked.connect(self.optimize_library)
+        if (fbar := lst.filter_bar.layout()) is not None:
+            fbar.insertWidget(fbar.indexOf(lst.btn_rename) + 1, self._btn_optimize, 0, Qt.AlignmentFlag.AlignTop)
         lst.bulk_auto_clicked.connect(self._on_bulk_auto)
         lst.bulk_move_clicked.connect(self._on_bulk_move)
         lst.bulk_rename_clicked.connect(self._on_bulk_rename)
@@ -987,6 +993,16 @@ class MainWindow(_MainWindowScanMixin, _MainWindowMuMixin, _MainWindowMenusMixin
             self._volumes.show_in_detail(row)
 
 
+
+    def optimize_library(self) -> None:
+        """Open the Optimize library dialog; rescan affected folders and retry MangaPixer scans on completion."""
+        from .optimize_dialog import OptimizeDialog
+
+        dlg = OptimizeDialog(self._db, self._roots(), self, current_root_id=self._library)
+        dlg.exec()
+        if dlg.affected_paths:
+            self._scan_paths(dlg.affected_paths)
+            self._retry_pending_scans()
 
     def _mu_worker_cls(self):
         return MuWorker

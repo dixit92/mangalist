@@ -618,6 +618,27 @@ def test_ask_mangapixer_to_rescan_is_a_stored_switch_and_warns_when_the_token_ca
     assert not page.scan_note.isHidden() and "cannot request library scans" in page.scan_note.text()
 
 
+def test_check_after_filing_checkbox_reads_and_saves_setting(qapp, db, cache):
+    from mangalist.duplicate_verdicts import (
+        KEY_CHECK_AFTER_FILING,
+        check_after_filing_enabled,
+        set_check_after_filing,
+    )
+
+    dlg, _ = make(qapp, db, cache)
+    page = dlg.pages[SECTION_AUTOMATION]
+    assert page.check_after_filing_check.isChecked() is False
+    assert check_after_filing_enabled(db) is False
+    page.check_after_filing_check.setChecked(True)
+    assert db.get_setting(KEY_CHECK_AFTER_FILING) is True
+    assert check_after_filing_enabled(db) is True
+    page.check_after_filing_check.setChecked(False)
+    assert db.get_setting(KEY_CHECK_AFTER_FILING) is False
+    set_check_after_filing(db, True)
+    page.refresh()
+    assert page.check_after_filing_check.isChecked() is True
+
+
 def test_no_secret_is_in_any_text_of_the_dialog(qapp, db, cache):
     connect_mangapixer(cache)
     backend = FakeBackend()

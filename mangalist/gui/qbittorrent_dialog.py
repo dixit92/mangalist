@@ -94,15 +94,17 @@ class QbittorrentPanel(QWidget):
         outer.addWidget(intro)
 
         form = QFormLayout()
+        self._form = form
         self.url_edit = QLineEdit()
         self.url_edit.setPlaceholderText("http://192.168.1.10:8080")
+        self.url_edit.textChanged.connect(self._update_tls_visibility)
         form.addRow("Web UI address:", self.url_edit)
         self.user_edit = QLineEdit()
         form.addRow("Username:", self.user_edit)
         self.password_edit = QLineEdit()
         self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
         form.addRow("Password:", self.password_edit)
-        self.tls_check = QCheckBox("Verify the TLS certificate (https addresses)")
+        self.tls_check = QCheckBox("Verify TLS certificate")
         form.addRow("", self.tls_check)
         self.save_path_edit = QLineEdit()
         self.save_path_edit.setPlaceholderText(DEFAULT_SAVE_PATH)
@@ -144,6 +146,15 @@ class QbittorrentPanel(QWidget):
         self.tls_check.setChecked(s.verify_tls)
         self.save_path_edit.setText(s.save_path or DEFAULT_SAVE_PATH)
         self.remove_check.setChecked(s.remove_completed)
+        self._update_tls_visibility()
+
+    def _update_tls_visibility(self) -> None:
+        """Show the TLS certificate checkbox only for https:// addresses."""
+        is_https = self.url_edit.text().strip().lower().startswith("https://")
+        if hasattr(self._form, "setRowVisible"):
+            self._form.setRowVisible(self.tls_check, is_https)
+        else:
+            self.tls_check.setVisible(is_https)
 
     def _typed(self) -> QbtSettings:
         """The settings as typed (raises ValueError for an unusable address or an empty save path)."""

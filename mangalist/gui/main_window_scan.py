@@ -758,12 +758,12 @@ class _MainWindowScanMixin:
         thread.finished.connect(self._on_signature_thread_finished)
         self._sig_thread = thread
         self._sig_worker = worker
-        self._sig_label.setText("Signing archives…")
+        self._sig_label.setText("Indexing archive fingerprints…")
         self._sig_label.setVisible(True)
         thread.start()
 
     def _on_signature_progress(self, done: int, total: int) -> None:
-        self._sig_label.setText(f"Signing archives {done}/{total}")
+        self._sig_label.setText(f"Indexing archive fingerprints {done}/{total} (for move detection)")
 
     def _on_signatures_finished(self, res) -> None:
         self._sig_label.setVisible(False)

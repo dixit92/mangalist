@@ -145,17 +145,21 @@ class MangaPixerPanel(QWidget):
         libs = QGroupBox("Libraries")
         lv = QVBoxLayout(libs)
         self.lib_table = QTableWidget(0, 5)
-        self.lib_table.setHorizontalHeaderLabels(["Library", "Kind", "Items", "Used", "Last sync"])
+        self.lib_table.setHorizontalHeaderLabels(["Library", "Type", "Items", "Synced", "Last sync"])
         resizable_columns(self.lib_table)
         self.lib_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         lv.addWidget(self.lib_table)
         outer.addWidget(libs)
 
-        maps = QGroupBox("Roots")
+        maps = QGroupBox("Library folder mappings")
         mv = QVBoxLayout(maps)
         self.map_table = QTableWidget(0, 5)
-        self.map_table.setHorizontalHeaderLabels(["Root", "MangaPixer library", "Inside (trail)", "Matched",
+        self.map_table.setHorizontalHeaderLabels(["Library folder", "MangaPixer library", "Subfolder", "Matched",
                                                   "Unmatched"])
+        if self.map_table.horizontalHeaderItem(2) is not None:
+            self.map_table.horizontalHeaderItem(2).setToolTip(
+                "Optional subfolder path inside the MangaPixer library where this folder's series live."
+            )
         resizable_columns(self.map_table)
         self.map_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.map_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
@@ -165,8 +169,11 @@ class MangaPixerPanel(QWidget):
         override = QHBoxLayout()
         self.lib_combo = QComboBox()
         self.prefix_edit = QLineEdit()
-        self.prefix_edit.setPlaceholderText("folder inside the library, e.g. Shonen (optional)")
-        self.any_kind_check = QCheckBox("Use although its kind is skipped")
+        self.prefix_edit.setPlaceholderText("subfolder inside the library, e.g. Shonen (optional)")
+        self.any_kind_check = QCheckBox("Include even if library type is skipped")
+        self.any_kind_check.setToolTip(
+            "Sync and map this MangaPixer library even though its type (such as comic or novel) is skipped by default."
+        )
         self.btn_apply_map = QPushButton("Apply")
         self.btn_apply_map.clicked.connect(self.apply_override)
         override.addWidget(QLabel("Override:"))
@@ -317,9 +324,13 @@ class MangaPixerPanel(QWidget):
                 last += f" - {state.last_error}"
             name = lib.display_name + ("" if lib.present else " (gone from MangaPixer - re-map)")
             cells = [name, lib.kind or "-", str(self._cache.item_count(lib.id)),
-                     "yes" if lib.id in to_sync else "no (kind)", last]
+                     "Yes" if lib.id in to_sync else "Skipped (type)", last]
             for col, text in enumerate(cells):
-                self.lib_table.setItem(row, col, cell(text))
+                item = cell(text)
+                if col == 3 and lib.id not in to_sync:
+                    item.setToolTip("This library type is skipped by default; select a library folder below to "
+                                    "include it manually.")
+                self.lib_table.setItem(row, col, item)
         self.lib_table.resizeColumnsToContents()
 
         self.lib_combo.clear()
@@ -327,7 +338,7 @@ class MangaPixerPanel(QWidget):
         self.lib_combo.addItem("Do not use MangaPixer", NONE)
         for lib in libs:
             if lib.present:
-                self.lib_combo.addItem(f"{lib.display_name} ({lib.kind or 'no kind'})", lib.id)
+                self.lib_combo.addItem(f"{lib.display_name} ({lib.kind or 'unspecified'})", lib.id)
 
         names = {lib.id: lib.display_name for lib in libs}
         roots = self._cache.store.list_roots()
@@ -373,7 +384,7 @@ class MangaPixerPanel(QWidget):
     def apply_override(self) -> bool:
         root_id = self._selected_root()
         if root_id is None:
-            self.status_label.setText("Select a root first.")
+            self.status_label.setText("Select a library folder first.")
             return False
         choice = self.lib_combo.currentData()
         if choice == AUTO:
