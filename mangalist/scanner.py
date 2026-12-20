@@ -209,14 +209,6 @@ def _annotate_folder(hits: Sequence[FileHit], context) -> None:
         annotate_file(hit, ctx)
 
 
-def _count_subfolders(folder: Path, _ex: _Excl = _NO_EXCL) -> int:
-    try:
-        with os.scandir(folder) as it:
-            return sum(1 for e in it if e.is_dir() and not _ex.hides(e.name, True))
-    except OSError:
-        return 0
-
-
 def _has_direct_archives(folder: Path, _ex: _Excl = _NO_EXCL) -> bool:
     """Return True if folder contains archive files directly (not in subdirs)."""
     try:

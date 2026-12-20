@@ -224,6 +224,7 @@ class _ToGetDelegate(TwoLineDelegate):
 
 
 _FIND_STARTING = object()   # the find call between start_call and its return (see _start_find)
+_SCOPES_STARTING = object()  # the scope-read call between start_call and its return (see _start_scopes_read)
 
 
 class DownloadTab(QWidget):
@@ -239,7 +240,8 @@ class DownloadTab(QWidget):
                  replaced=None, confirm_delete: Optional[ConfirmDeleteFn] = None,
                  confirm_send_all: Optional[Callable[[str, str], bool]] = None,
                  confirm_skip_all: Optional[Callable[[str, str], bool]] = None,
-                 filter_delay_ms: Optional[int] = None):
+                 filter_delay_ms: Optional[int] = None,
+                 async_scopes: Optional[bool] = None):
         super().__init__(parent)
         self.setObjectName("downloadTab")
         self._backend = backend
@@ -252,6 +254,9 @@ class DownloadTab(QWidget):
         self._library: Optional[int] = None         # the library picked in the top bar (root id); None = all
         self._library_name = ""                     # its name ("All libraries" / '' with one library)
         self._scopes: Dict[int, object] = {}        # series id -> SeriesScope (library, mode in force) of the findings
+        self._async_scopes = (refresh_ms > 0) if async_scopes is None else bool(async_scopes)
+        self._scopes_call = None                    # off-UI-thread finding_scopes read in flight
+        self._scopes_seq = 0                        # monotonic generation so superseded scope reads are dropped
         self._complete: Dict[int, bool] = {}        # series id -> MangaPixer calls it complete (asked of the host once)
         self._find_call = None                      # the find pass running for this tab (Find now / a bulk find)
         self._replaced = replaced if replaced is not None else replaced_service(backend)
@@ -755,9 +760,6 @@ class DownloadTab(QWidget):
             out.append(row)
         return out
 
-    def _add_found_rows(self, found: Dict[int, list]) -> None:
-        self.tree.addTopLevelItems(self._build_found_rows(found, self.found_names()))
-
     def _select_found_row(self) -> None:
         """Keep the series the Found view shows selected in the list (none: every series)."""
         sid = self.found.series_filter()
@@ -1169,7 +1171,8 @@ class DownloadTab(QWidget):
         return out
 
     def _read_scopes(self) -> bool:
-        """Read the findings' series' libraries and modes (one quick read); True when they changed."""
+        """Read the findings' series' libraries and modes synchronously (used when ``async_scopes`` is off, e.g.
+        synchronous test fakes); True when they changed."""
         read = getattr(self._backend, "finding_scopes", None)
         if not callable(read) or not self._findings:
             changed, self._scopes = bool(self._scopes), {}
@@ -1182,6 +1185,60 @@ class DownloadTab(QWidget):
         changed = scopes != self._scopes
         self._scopes = scopes
         return changed
+
+    def _abandon_scopes_call(self) -> None:
+        call = self._scopes_call
+        if call is not None and call is not _SCOPES_STARTING:
+            call.abandon()
+            if call in self._calls:
+                self._calls.remove(call)
+        self._scopes_call = None
+
+    def _start_scopes_read(self) -> bool:
+        """Read ``finding_scopes`` off the UI thread so SQLite contention never stalls Qt. Returns True only when the
+        scopes were cleared synchronously (no findings / backend has no ``finding_scopes``); otherwise the result is
+        applied via :meth:`_apply_scopes` when the worker finishes."""
+        read = getattr(self._backend, "finding_scopes", None)
+        self._scopes_seq += 1
+        seq = self._scopes_seq
+        self._abandon_scopes_call()
+        if not callable(read) or not self._findings:
+            changed, self._scopes = bool(self._scopes), {}
+            return changed
+        ids = sorted({f.series_id for f in self._findings})
+        made: list = []
+
+        def on_done(scopes) -> None:
+            self._apply_scopes(seq, dict(scopes))
+
+        def on_error(message: str) -> None:
+            if seq == self._scopes_seq and not self._stopped:
+                _log.warning("Found: reading the findings' libraries failed: %s", message)
+
+        def on_finished() -> None:
+            call = made[0] if made else None
+            if call in self._calls:
+                self._calls.remove(call)
+            if self._scopes_call is call or self._scopes_call is _SCOPES_STARTING:
+                self._scopes_call = None
+
+        self._scopes_call = _SCOPES_STARTING
+        call = start_call(lambda: dict(read(ids)), on_done, on_error, on_finished)
+        made.append(call)
+        if self._scopes_call is _SCOPES_STARTING:
+            self._scopes_call = call
+            self._calls.append(call)
+        return False
+
+    def _apply_scopes(self, seq: int, scopes: Dict[int, object]) -> None:
+        if self._stopped or seq != self._scopes_seq:
+            return
+        if scopes == self._scopes:
+            return
+        self._scopes = scopes
+        self._push_found()
+        self._rebuild()
+        self.count_changed.emit(self.badge_count())
 
     def _complete_series(self, series_ids) -> set:
         """Which of *series_ids* MangaPixer calls complete (HaveItAll) - the host knows (the List's knowledge); asked
@@ -1212,6 +1269,12 @@ class DownloadTab(QWidget):
     def _refresh_scopes(self) -> None:
         """A mode changed somewhere: which series are Off (and their libraries) are read again."""
         if not self._automation or self._stopped:
+            return
+        if self._async_scopes:
+            if self._start_scopes_read():
+                self._push_found()
+                self._rebuild()
+                self.count_changed.emit(self.badge_count())
             return
         if self._read_scopes():
             self._push_found()
@@ -1747,7 +1810,7 @@ class DownloadTab(QWidget):
         new = findings != self._findings
         self._findings, self._last_run = findings, last_run
         names = self.found_names() if new else self._found_names     # (names of the series not in To get: a read)
-        scoped = self._read_scopes()                    # their libraries and modes (Off) - one quick read
+        scoped = self._start_scopes_read() if self._async_scopes else self._read_scopes()
         changed = new or scoped or names != self._found_names
         self._found_names = names
         self._push_found()                              # unchanged: the view changes nothing
@@ -2065,6 +2128,7 @@ class DownloadTab(QWidget):
         self._ext_check_call = None
         self._ext_update_call = None
         self._replaced_call = None
+        self._scopes_call = None
         self.releases.stop()
         self.chapters.stop()
         self.found.stop()
