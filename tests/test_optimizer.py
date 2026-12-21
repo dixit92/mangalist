@@ -6,7 +6,9 @@ Synthetic images, titles, and paths only.
 from __future__ import annotations
 
 import io
+import os
 import random
+import stat
 import sys
 import threading
 import zipfile
@@ -553,3 +555,71 @@ def test_parallel_scan_and_parallel_page_encoding_preserve_order(tmp_path: Path)
         assert zf.read("ComicInfo.xml") == comic_info
         pages = page_entries(zf)
         assert [p.filename for p in pages] == [f"{i:03d}.webp" for i in range(1, 13)]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file permission bits are not applicable on Windows")
+def test_optimize_archive_preserves_file_permissions(tmp_path: Path):
+    archive = _make_archive(
+        tmp_path / "Perms.cbz",
+        {"001.png": _image_bytes(_noisy_image(250, 350, seed=99), "PNG")},
+    )
+    os.chmod(archive, 0o664)
+    assert stat.S_IMODE(archive.stat().st_mode) == 0o664
+
+    res = optimize_archive(archive, OptimizeOptions(image_format=OUTPUT_IMAGE_WEBP, quality=80))
+    assert res.status == STATUS_OPTIMIZED
+    assert stat.S_IMODE(archive.stat().st_mode) == 0o664
+
+
+def test_skip_small_lossy_pages_preserves_in_bounds_jpg_and_converts_lossless_or_tall(tmp_path: Path):
+    png_bytes = _image_bytes(_noisy_image(400, 600, seed=111), "PNG")
+    small_jpg_bytes = _image_bytes(_noisy_image(400, 600, seed=112), "JPEG", quality=85)
+    tall_jpg_bytes = _image_bytes(_noisy_image(1200, 2600, seed=113), "JPEG", quality=85)
+
+    # 1. With skip_small_lossy_pages=True (default):
+    #    - 001.png (lossless) -> converted to 001.webp
+    #    - 002.jpg (lossy, <= 3 MB, 600px <= 2400px) -> preserved verbatim as 002.jpg
+    #    - 003.jpg (lossy, <= 3 MB, 2600px > 2400px) -> resized & converted to 003.webp
+    arch1 = _make_archive(
+        tmp_path / "MixedSkip.cbz",
+        {"001.png": png_bytes, "002.jpg": small_jpg_bytes, "003.jpg": tall_jpg_bytes},
+    )
+    res1 = optimize_archive(
+        arch1,
+        OptimizeOptions(
+            avg_mb_threshold=3.0,
+            skip_small_lossy_pages=True,
+            image_format=OUTPUT_IMAGE_WEBP,
+            quality=80,
+            resize_mode=RESIZE_TARGET_HEIGHT,
+            target_height=2400,
+        ),
+    )
+    assert res1.status == STATUS_OPTIMIZED
+    with zipfile.ZipFile(arch1, "r") as zf:
+        names = [p.filename for p in page_entries(zf)]
+        assert names == ["001.webp", "002.jpg", "003.webp"]
+        assert zf.read("002.jpg") == small_jpg_bytes
+        with zf.open("003.webp") as fh, Image.open(fh) as im3:
+            assert im3.height == 2400
+
+    # 2. With skip_small_lossy_pages=False: all 3 pages are converted to WebP
+    arch2 = _make_archive(
+        tmp_path / "MixedAll.cbz",
+        {"001.png": png_bytes, "002.jpg": small_jpg_bytes, "003.jpg": tall_jpg_bytes},
+    )
+    res2 = optimize_archive(
+        arch2,
+        OptimizeOptions(
+            avg_mb_threshold=3.0,
+            skip_small_lossy_pages=False,
+            image_format=OUTPUT_IMAGE_WEBP,
+            quality=80,
+            resize_mode=RESIZE_TARGET_HEIGHT,
+            target_height=2400,
+        ),
+    )
+    assert res2.status == STATUS_OPTIMIZED
+    with zipfile.ZipFile(arch2, "r") as zf:
+        names = [p.filename for p in page_entries(zf)]
+        assert names == ["001.webp", "002.webp", "003.webp"]

@@ -61,6 +61,10 @@ def test_dialog_controls_and_extension_note(qapp, tmp_path: Path):
         assert opts.avg_mb_threshold == 3.0
         assert opts.include_lossless is True
         assert opts.candidate_filter == FILTER_SIZE
+        assert opts.skip_small_lossy_pages is True
+        dlg.skip_small_lossy_check.setChecked(False)
+        assert dlg.current_options().skip_small_lossy_pages is False
+        dlg.skip_small_lossy_check.setChecked(True)
         assert opts.image_format == OUTPUT_IMAGE_WEBP
         assert opts.quality == 82
         assert opts.resize_mode == RESIZE_NONE
