@@ -7,6 +7,7 @@ no-Qt / no-Pillow environments (matching :mod:`mangalist.page_hash`).
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import io
 import logging
 import os
@@ -32,6 +33,10 @@ SKIPPED_ARCHIVE_EXTS = frozenset({".cbr", ".cb7", ".rar", ".7z"})
 
 LOSSLESS_EXTS = frozenset({".png", ".bmp", ".tif", ".tiff"})
 LOSSLESS_FORMATS = frozenset({"PNG", "BMP", "TIFF"})
+ANIMATABLE_EXTS = frozenset({".gif", ".webp", ".png", ".apng"})
+
+DEFAULT_SCAN_WORKERS = 4
+DEFAULT_OPTIMIZE_WORKERS = min(6, max(2, os.cpu_count() or 2))
 
 OUTPUT_ARCHIVE_SAME = "same"
 OUTPUT_ARCHIVE_CBZ = "cbz"
@@ -406,11 +411,13 @@ def _discover_archives(targets: Sequence[Path]) -> Tuple[List[Path], List[Skippe
 
 def inspect_archive(path: Path, options: OptimizeOptions, *,
                     db: Any = None,
+                    root_id: Optional[int] = None,
                     stop_event: Optional[threading.Event] = None) -> Tuple[Optional[CandidateRecord], Optional[SkippedArchive]]:
-    """Inspect a single ``.cbz``/``.zip`` archive without decoding full pixel data.
+    """Inspect a single ``.cbz``/``.zip`` archive, using a central-directory fast path whenever possible.
 
+    Only opens image entries when needed (dimension filters or potentially-animated/lossless verification).
     Returns ``(candidate, None)`` when it qualifies, ``(None, None)`` when it is valid but does not qualify,
-    or ``(None, skipped)`` when it is unreadable or empty.
+    or ``(None, skipped)`` when it is unreadable, empty, or majority-animated.
     """
     Image, _ImageOps = _require_pillow()
     path = Path(path)
@@ -423,53 +430,128 @@ def inspect_archive(path: Path, options: OptimizeOptions, *,
     except OSError as exc:
         return None, SkippedArchive(path, f"Cannot read file: {exc}")
 
+    cfilter = options.candidate_filter
+    need_dim = options.resize_mode in TARGET_DIM_RESIZE_MODES and cfilter != FILTER_SIZE
+
     try:
         with zipfile.ZipFile(path, "r") as zf:
             entries = page_entries(zf)
             if not entries:
                 return None, SkippedArchive(path, "Archive contains no image pages")
             page_count = len(entries)
+            avg_mb = (current_size / float(page_count)) / float(_MIB)
+            size_match = options.avg_mb_threshold > 0 and avg_mb >= options.avg_mb_threshold
+
+            entry_exts = [posixpath.splitext(info.filename)[1].lower() for info in entries]
+            ext_lossless_count = sum(1 for e in entry_exts if e in LOSSLESS_EXTS)
+            ext_lossless_match = options.include_lossless and ext_lossless_count > 0
+
+            # Fast path: skip archives that cannot qualify without opening a single page inside the ZIP.
+            if not need_dim and not size_match and not ext_lossless_match:
+                return None, None
+            if cfilter == FILTER_SIZE_AND_DIM and not size_match and not ext_lossless_match:
+                return None, None
+
             lossless_count = 0
             animated_count = 0
             max_height = 0
             max_width = 0
             max_longest = 0
-            for info in entries:
-                if _is_cancelled(stop_event):
-                    return None, None
-                entry_ext = posixpath.splitext(info.filename)[1].lower()
-                is_lossless = entry_ext in LOSSLESS_EXTS
-                is_animated = False
-                try:
-                    with zf.open(info, "r") as fh:
-                        with Image.open(fh) as img:
-                            is_animated = _is_animated_image(img)
-                            if not is_animated:
-                                fmt = (img.format or "").upper()
-                                if fmt in LOSSLESS_FORMATS:
-                                    is_lossless = True
-                                w, h = int(img.width), int(img.height)
-                                if not is_long_strip(w, h) and h > max_height:
-                                    max_height = h
-                                if w > max_width:
-                                    max_width = w
-                                longest = max(w, h)
-                                if longest > max_longest:
-                                    max_longest = longest
-                except Exception:  # noqa: BLE001 - fall back to extension check for lossless
-                    pass
-                if is_animated:
-                    animated_count += 1
-                elif is_lossless:
-                    lossless_count += 1
+
+            if not need_dim:
+                # Only open entries that could possibly be animated (GIF/WebP/PNG/APNG).
+                # Non-animatable entries (JPEG/BMP/TIFF) never need to be opened here.
+                non_animated_known = sum(1 for e in entry_exts if e not in ANIMATABLE_EXTS)
+                non_png_lossless = sum(1 for e in entry_exts if e in LOSSLESS_EXTS and e != ".png")
+                png_entries = [info for info, e in zip(entries, entry_exts) if e == ".png"]
+                other_anim_entries = [info for info, e in zip(entries, entry_exts) if e in ANIMATABLE_EXTS and e != ".png"]
+
+                lossless_count = non_png_lossless
+                # If non-animatable pages are already >= half and we don't need to distinguish APNG from static PNG,
+                # skip opening any images at all!
+                need_png_check = bool(png_entries) and (
+                    options.include_lossless or non_animated_known * 2 < page_count
+                )
+                if need_png_check:
+                    for info in png_entries:
+                        if _is_cancelled(stop_event):
+                            return None, None
+                        is_anim = False
+                        try:
+                            with zf.open(info, "r") as fh, Image.open(fh) as img:
+                                is_anim = _is_animated_image(img)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        if is_anim:
+                            animated_count += 1
+                            if animated_count * 2 > page_count:
+                                return None, SkippedArchive(
+                                    path, f"Majority animated pages ({animated_count}/{page_count}); skipped"
+                                )
+                        else:
+                            non_animated_known += 1
+                            lossless_count += 1
+                else:
+                    lossless_count += len(png_entries)
+
+                if non_animated_known * 2 < page_count:
+                    for info in other_anim_entries:
+                        if _is_cancelled(stop_event):
+                            return None, None
+                        is_anim = False
+                        try:
+                            with zf.open(info, "r") as fh, Image.open(fh) as img:
+                                is_anim = _is_animated_image(img)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        if is_anim:
+                            animated_count += 1
+                            if animated_count * 2 > page_count:
+                                return None, SkippedArchive(
+                                    path, f"Majority animated pages ({animated_count}/{page_count}); skipped"
+                                )
+                        else:
+                            non_animated_known += 1
+                            if non_animated_known * 2 >= page_count:
+                                break
+            else:
+                for info, entry_ext in zip(entries, entry_exts):
+                    if _is_cancelled(stop_event):
+                        return None, None
+                    is_lossless = entry_ext in LOSSLESS_EXTS
+                    is_animated = False
+                    try:
+                        with zf.open(info, "r") as fh:
+                            with Image.open(fh) as img:
+                                is_animated = entry_ext in ANIMATABLE_EXTS and _is_animated_image(img)
+                                if not is_animated:
+                                    fmt = (img.format or "").upper()
+                                    if fmt in LOSSLESS_FORMATS:
+                                        is_lossless = True
+                                    w, h = int(img.width), int(img.height)
+                                    if not is_long_strip(w, h) and h > max_height:
+                                        max_height = h
+                                    if w > max_width:
+                                        max_width = w
+                                    longest = max(w, h)
+                                    if longest > max_longest:
+                                        max_longest = longest
+                    except Exception:  # noqa: BLE001 - fall back to extension check for lossless
+                        pass
+                    if is_animated:
+                        animated_count += 1
+                        if animated_count * 2 > page_count:
+                            return None, SkippedArchive(
+                                path, f"Majority animated pages ({animated_count}/{page_count}); skipped"
+                            )
+                    elif is_lossless:
+                        lossless_count += 1
     except (zipfile.BadZipFile, zipfile.LargeZipFile, OSError, EOFError, RuntimeError) as exc:
         return None, SkippedArchive(path, f"Unreadable zip archive ({type(exc).__name__})")
 
     if animated_count * 2 > page_count:
         return None, SkippedArchive(path, f"Majority animated pages ({animated_count}/{page_count}); skipped")
 
-    avg_mb = (current_size / float(page_count)) / float(_MIB)
-    size_match = options.avg_mb_threshold > 0 and avg_mb >= options.avg_mb_threshold
     lossless_match = options.include_lossless and lossless_count > 0
 
     dim_label = ""
@@ -483,7 +565,6 @@ def inspect_archive(path: Path, options: OptimizeOptions, *,
         dim_label, measured_dim, dim_limit = "Max longest side", max_longest, options.target_height
     dim_match = dim_limit > 0 and measured_dim > dim_limit
 
-    cfilter = options.candidate_filter
     include_size_reason = size_match and (
         cfilter in (FILTER_SIZE, FILTER_SIZE_OR_DIM)
         or (cfilter == FILTER_SIZE_AND_DIM and dim_match)
@@ -504,6 +585,7 @@ def inspect_archive(path: Path, options: OptimizeOptions, *,
     if not reasons:
         return None, None
 
+    resolved_root_id = root_id if root_id is not None else _root_id_for_path(db, path)
     return CandidateRecord(
         path=path,
         page_count=page_count,
@@ -512,7 +594,7 @@ def inspect_archive(path: Path, options: OptimizeOptions, *,
         lossless_count=lossless_count,
         max_page_height=max_height,
         reasons=tuple(reasons),
-        root_id=_root_id_for_path(db, path),
+        root_id=resolved_root_id,
         max_page_width=max_width,
         max_longest_side=max_longest,
         animated_count=animated_count,
@@ -522,7 +604,8 @@ def inspect_archive(path: Path, options: OptimizeOptions, *,
 def scan_candidates(targets: Sequence[Path | str], options: Optional[OptimizeOptions] = None, *,
                     db: Any = None,
                     stop_event: Optional[threading.Event] = None,
-                    on_progress: Optional[ProgressFn] = None) -> ScanResult:
+                    on_progress: Optional[ProgressFn] = None,
+                    max_workers: Optional[int] = None) -> ScanResult:
     """Dry-run scan *targets* (library roots or arbitrary external folders) for optimization candidates."""
     opts = options or OptimizeOptions()
     _require_pillow()
@@ -535,20 +618,65 @@ def scan_candidates(targets: Sequence[Path | str], options: Optional[OptimizeOpt
         cancelled=False,
     )
     total = len(supported)
-    for idx, archive_path in enumerate(supported):
-        if _is_cancelled(stop_event):
-            result.cancelled = True
-            break
+    if total == 0:
         if on_progress is not None:
-            on_progress(idx, total, archive_path.name)
-        cand, skip = inspect_archive(archive_path, opts, db=db, stop_event=stop_event)
-        if _is_cancelled(stop_event):
-            result.cancelled = True
-            break
-        if cand is not None:
-            result.candidates.append(cand)
-        elif skip is not None:
-            result.skipped.append(skip)
+            on_progress(0, 0, "Scan complete")
+        return result
+
+    if _is_cancelled(stop_event):
+        result.cancelled = True
+        return result
+
+    workers = DEFAULT_SCAN_WORKERS if max_workers is None else max(1, int(max_workers))
+    # Resolve root_ids on the calling thread so worker threads never touch db concurrently.
+    root_ids = [_root_id_for_path(db, p) for p in supported]
+
+    if workers == 1 or total == 1:
+        for idx, (archive_path, rid) in enumerate(zip(supported, root_ids)):
+            if _is_cancelled(stop_event):
+                result.cancelled = True
+                break
+            if on_progress is not None:
+                on_progress(idx, total, archive_path.name)
+            cand, skip = inspect_archive(archive_path, opts, root_id=rid, stop_event=stop_event)
+            if _is_cancelled(stop_event):
+                result.cancelled = True
+                break
+            if cand is not None:
+                result.candidates.append(cand)
+            elif skip is not None:
+                result.skipped.append(skip)
+    else:
+        ordered_results: List[Optional[Tuple[Optional[CandidateRecord], Optional[SkippedArchive]]]] = [None] * total
+        completed_count = 0
+        with ThreadPoolExecutor(max_workers=min(workers, total)) as pool:
+            futures = {
+                pool.submit(inspect_archive, archive_path, opts, root_id=rid, stop_event=stop_event): (idx, archive_path)
+                for idx, (archive_path, rid) in enumerate(zip(supported, root_ids))
+            }
+            for fut in as_completed(futures):
+                idx, archive_path = futures[fut]
+                completed_count += 1
+                if on_progress is not None:
+                    on_progress(completed_count, total, archive_path.name)
+                if _is_cancelled(stop_event):
+                    result.cancelled = True
+                    continue
+                try:
+                    ordered_results[idx] = fut.result()
+                except Exception as exc:  # noqa: BLE001
+                    ordered_results[idx] = (None, SkippedArchive(archive_path, f"Inspect failed: {exc}"))
+        for item in ordered_results:
+            if item is None:
+                continue
+            cand, skip = item
+            if cand is not None:
+                result.candidates.append(cand)
+            elif skip is not None:
+                result.skipped.append(skip)
+
+    if _is_cancelled(stop_event):
+        result.cancelled = True
     if on_progress is not None and not result.cancelled:
         on_progress(total, total, "Scan complete")
     return result
@@ -712,7 +840,8 @@ def request_mangapixer_scan_for_roots(db: Any, root_ids: Iterable[int]) -> str:
 
 def optimize_archive(source_path: Path | str, options: Optional[OptimizeOptions] = None, *,
                      db: Any = None,
-                     stop_event: Optional[threading.Event] = None) -> ArchiveResult:
+                     stop_event: Optional[threading.Event] = None,
+                     max_workers: Optional[int] = None) -> ArchiveResult:
     """Optimize one ``.cbz``/``.zip`` archive atomically with verification and keep-only-if-smaller guard."""
     opts = options or OptimizeOptions()
     _require_pillow()
@@ -732,6 +861,7 @@ def optimize_archive(source_path: Path | str, options: Optional[OptimizeOptions]
         return ArchiveResult(src, dst, STATUS_FAILED, original_size, original_size,
                              reason=f"Destination already exists: {dst.name}")
 
+    workers = DEFAULT_OPTIMIZE_WORKERS if max_workers is None else max(1, int(max_workers))
     tmp_path: Optional[Path] = None
     try:
         with zipfile.ZipFile(src, "r") as zin:
@@ -742,28 +872,40 @@ def optimize_archive(source_path: Path | str, options: Optional[OptimizeOptions]
                                      reason="Archive contains no image pages")
             expected_pages = len(image_infos)
             Image, _ImageOps = _require_pillow()
+            anim_candidates = [
+                info for info in image_infos
+                if posixpath.splitext(info.filename)[1].lower() in ANIMATABLE_EXTS
+            ]
+            non_animated = expected_pages - len(anim_candidates)
             animated_count = 0
-            for info in image_infos:
-                if _is_cancelled(stop_event):
-                    return ArchiveResult(src, src, STATUS_CANCELLED, original_size, original_size,
-                                         page_count=expected_pages, reason="Cancelled")
-                try:
-                    with zin.open(info, "r") as fh, Image.open(fh) as img:
-                        if _is_animated_image(img):
-                            animated_count += 1
-                except Exception:  # noqa: BLE001
-                    pass
-            if animated_count * 2 > expected_pages:
-                return ArchiveResult(
-                    source_path=src,
-                    output_path=src,
-                    status=STATUS_SKIPPED,
-                    original_size=original_size,
-                    new_size=original_size,
-                    page_count=expected_pages,
-                    reason=f"Majority animated pages ({animated_count}/{expected_pages}); skipped",
-                    root_id=_root_id_for_path(db, src),
-                )
+            if non_animated * 2 < expected_pages:
+                for info in anim_candidates:
+                    if _is_cancelled(stop_event):
+                        return ArchiveResult(src, src, STATUS_CANCELLED, original_size, original_size,
+                                             page_count=expected_pages, reason="Cancelled")
+                    is_anim = False
+                    try:
+                        with zin.open(info, "r") as fh, Image.open(fh) as img:
+                            is_anim = _is_animated_image(img)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if is_anim:
+                        animated_count += 1
+                        if animated_count * 2 > expected_pages:
+                            return ArchiveResult(
+                                source_path=src,
+                                output_path=src,
+                                status=STATUS_SKIPPED,
+                                original_size=original_size,
+                                new_size=original_size,
+                                page_count=expected_pages,
+                                reason=f"Majority animated pages ({animated_count}/{expected_pages}); skipped",
+                                root_id=_root_id_for_path(db, src),
+                            )
+                    else:
+                        non_animated += 1
+                        if non_animated * 2 >= expected_pages:
+                            break
 
             image_names = {info.filename for info in image_infos}
             non_image_count = sum(1 for info in all_infos if not info.is_dir() and info.filename not in image_names)
@@ -776,23 +918,52 @@ def optimize_archive(source_path: Path | str, options: Optional[OptimizeOptions]
             os.close(fd)
             tmp_path = Path(tmp_name)
 
+            file_infos = [info for info in all_infos if not info.is_dir()]
             used_names: Set[str] = set()
+            batch_size = max(1, workers * 2)
+
             with zipfile.ZipFile(tmp_path, "w") as zout:
-                for info in all_infos:
-                    if _is_cancelled(stop_event):
-                        return ArchiveResult(src, src, STATUS_CANCELLED, original_size, original_size,
-                                             page_count=expected_pages, reason="Cancelled")
-                    if info.is_dir():
-                        continue
-                    raw = zin.read(info)
-                    if info.filename in image_names:
-                        encoded_bytes, new_name = _reencode_page(raw, info.filename, opts)
-                        final_name = _unique_entry_name(new_name, used_names)
-                        # WebP/JPEG are already compressed; ZIP_STORED avoids wasted CPU and keeps CBZ fast.
-                        zout.writestr(final_name, encoded_bytes, compress_type=zipfile.ZIP_STORED)
-                    else:
-                        final_name = _unique_entry_name(info.filename, used_names)
-                        zout.writestr(final_name, raw, compress_type=zipfile.ZIP_DEFLATED)
+                if workers == 1 or expected_pages <= 1:
+                    for info in file_infos:
+                        if _is_cancelled(stop_event):
+                            return ArchiveResult(src, src, STATUS_CANCELLED, original_size, original_size,
+                                                 page_count=expected_pages, reason="Cancelled")
+                        raw = zin.read(info)
+                        if info.filename in image_names:
+                            encoded_bytes, new_name = _reencode_page(raw, info.filename, opts)
+                            final_name = _unique_entry_name(new_name, used_names)
+                            # WebP/JPEG are already compressed; ZIP_STORED avoids wasted CPU and keeps CBZ fast.
+                            zout.writestr(final_name, encoded_bytes, compress_type=zipfile.ZIP_STORED)
+                        else:
+                            final_name = _unique_entry_name(info.filename, used_names)
+                            zout.writestr(final_name, raw, compress_type=zipfile.ZIP_DEFLATED)
+                else:
+                    # Process in bounded batches so RAM stays low while Pillow's C encoders run in parallel.
+                    with ThreadPoolExecutor(max_workers=min(workers, expected_pages)) as pool:
+                        for start in range(0, len(file_infos), batch_size):
+                            if _is_cancelled(stop_event):
+                                return ArchiveResult(src, src, STATUS_CANCELLED, original_size, original_size,
+                                                     page_count=expected_pages, reason="Cancelled")
+                            batch = file_infos[start : start + batch_size]
+                            tasks: List[Tuple[bool, str, Any]] = []
+                            for info in batch:
+                                raw = zin.read(info)
+                                if info.filename in image_names:
+                                    fut = pool.submit(_reencode_page, raw, info.filename, opts)
+                                    tasks.append((True, info.filename, fut))
+                                else:
+                                    tasks.append((False, info.filename, raw))
+                            for is_img, orig_name, payload in tasks:
+                                if _is_cancelled(stop_event):
+                                    return ArchiveResult(src, src, STATUS_CANCELLED, original_size, original_size,
+                                                         page_count=expected_pages, reason="Cancelled")
+                                if is_img:
+                                    encoded_bytes, new_name = payload.result()
+                                    final_name = _unique_entry_name(new_name, used_names)
+                                    zout.writestr(final_name, encoded_bytes, compress_type=zipfile.ZIP_STORED)
+                                else:
+                                    final_name = _unique_entry_name(orig_name, used_names)
+                                    zout.writestr(final_name, payload, compress_type=zipfile.ZIP_DEFLATED)
 
         if _is_cancelled(stop_event):
             return ArchiveResult(src, src, STATUS_CANCELLED, original_size, original_size,
@@ -856,7 +1027,8 @@ def optimize_archives(paths: Sequence[Path | str], options: Optional[OptimizeOpt
                       db: Any = None,
                       stop_event: Optional[threading.Event] = None,
                       on_progress: Optional[ProgressFn] = None,
-                      trigger_mangapixer: bool = True) -> OptimizeSummary:
+                      trigger_mangapixer: bool = True,
+                      max_workers: Optional[int] = None) -> OptimizeSummary:
     """Optimize a batch of archives, collecting affected roots/folders and optionally requesting MangaPixer scans."""
     opts = options or OptimizeOptions()
     _require_pillow()
@@ -871,7 +1043,7 @@ def optimize_archives(paths: Sequence[Path | str], options: Optional[OptimizeOpt
         p = Path(raw_path)
         if on_progress is not None:
             on_progress(idx, total, p.name)
-        res = optimize_archive(p, opts, db=db, stop_event=stop_event)
+        res = optimize_archive(p, opts, db=db, stop_event=stop_event, max_workers=max_workers)
         if res.status == STATUS_CANCELLED:
             summary.cancelled = True
             break
@@ -895,8 +1067,11 @@ def optimize_archives(paths: Sequence[Path | str], options: Optional[OptimizeOpt
 
 
 __all__ = [
+    "ANIMATABLE_EXTS",
     "DEFAULT_AVG_MB_THRESHOLD",
+    "DEFAULT_OPTIMIZE_WORKERS",
     "DEFAULT_QUALITY",
+    "DEFAULT_SCAN_WORKERS",
     "FILTER_DIM",
     "FILTER_SIZE",
     "FILTER_SIZE_AND_DIM",

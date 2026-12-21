@@ -206,5 +206,60 @@ def test_main_window_has_optimize_launcher(qapp, tmp_path: Path, monkeypatch):
         assert hasattr(win, "_btn_optimize")
         assert win._btn_optimize.text() == "Optimize library…"
         assert callable(win.optimize_library)
+        win.optimize_library()
+        dlg = win._optimize_dialog
+        assert dlg is not None
+        assert not dlg.isModal()
+        dlg.hide()
+        dlg.notification_ready.emit("Optimized 2 · saved 10.0 MB")
+        assert "Optimized 2" in win._list.status_label.text()
+        assert win._btn_optimize.text() == "Optimize library (done)"
     finally:
         win.close()
+
+
+def test_table_columns_sort_numerically_by_current_size_and_pages(qapp, tmp_path: Path):
+    db = Store(tmp_path / "ml.sqlite")
+    ext_dir = tmp_path / "sort_test"
+    ext_dir.mkdir()
+
+    def _make_sized_png_cbz(name: str, w: int, h: int, n_pages: int, seed: int) -> Path:
+        rng = random.Random(seed)
+        p = ext_dir / name
+        with zipfile.ZipFile(p, "w", compression=zipfile.ZIP_STORED) as zf:
+            for idx in range(1, n_pages + 1):
+                raw = bytes(rng.getrandbits(8) for _ in range(w * h * 3))
+                buf = io.BytesIO()
+                Image.frombytes("RGB", (w, h), raw).save(buf, format="PNG")
+                zf.writestr(f"{idx:03d}.png", buf.getvalue())
+        return p
+
+    # Sizes chosen so lexicographic sort ("9.x KB" > "4x.x KB" > "1xx.x KB") differs from numeric sort!
+    small = _make_sized_png_cbz("01_small.cbz", 55, 55, 1, seed=1)       # ~9 KB, 1 page
+    medium = _make_sized_png_cbz("02_medium.cbz", 120, 120, 2, seed=2)   # ~86 KB, 2 pages
+    large = _make_sized_png_cbz("03_large.cbz", 200, 200, 3, seed=3)     # ~360 KB, 3 pages
+    assert small.stat().st_size < medium.stat().st_size < large.stat().st_size
+
+    dlg = OptimizeDialog(db, [], choose_folder=lambda _p, _s: str(ext_dir))
+    try:
+        dlg.btn_choose_folder.click()
+        dlg.btn_scan.click()
+        wait_until(qapp, lambda: dlg.last_scan is not None and dlg._worker is None)
+        assert dlg.table.rowCount() == 3
+
+        # Sort by Current size (column 2) descending -> largest first
+        dlg.table.sortItems(2, Qt.SortOrder.DescendingOrder)
+        order_desc = [dlg.table.item(r, 0).text() for r in range(3)]
+        assert order_desc == ["03_large.cbz", "02_medium.cbz", "01_small.cbz"]
+
+        # Sort by Current size (column 2) ascending -> smallest first
+        dlg.table.sortItems(2, Qt.SortOrder.AscendingOrder)
+        order_asc = [dlg.table.item(r, 0).text() for r in range(3)]
+        assert order_asc == ["01_small.cbz", "02_medium.cbz", "03_large.cbz"]
+
+        # Sort by Pages (column 1) descending -> 3, 2, 1
+        dlg.table.sortItems(1, Qt.SortOrder.DescendingOrder)
+        pages_desc = [dlg.table.item(r, 1).text() for r in range(3)]
+        assert pages_desc == ["3", "2", "1"]
+    finally:
+        dlg.close()

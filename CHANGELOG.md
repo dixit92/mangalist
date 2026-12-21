@@ -7,6 +7,16 @@ push the tag. CI refuses a tag without its section here and uses the section as 
 
 ## [Unreleased]
 
+## [2026.12.7] - 2026-12-21
+
+The seventy-seventh MangaList release (testing build): Optimize Library performance and UX — central-directory fast-path scanning, parallel scan & page encoding, sortable candidate columns, and modeless background execution.
+
+- **Optimize Library: fast-path scanning, parallelism, sortable columns, and background mode.**
+  - Added a ZIP central-directory fast path to `inspect_archive()` so non-qualifying archives are skipped with zero image opens when filtering by average MB/page (or `Size AND dim`), and restricted the animated-page majority check to animatable extensions (`.gif`/`.webp`/`.png`/`.apng`) with early short-circuiting.
+  - Added `ThreadPoolExecutor` parallelism to both candidate scanning (default 4 workers, deterministic ordering) and per-page image re-encoding/resizing inside `optimize_archive()` (bounded batches, up to 6 workers) while keeping disk writes sequential per archive.
+  - Made all columns in the Optimize Library candidates table sortable with proper numeric sorting for **Pages**, **Current size** (bytes), **Avg MB/page**, and **Lossless**.
+  - Made `OptimizeDialog` modeless with a **Run in background** button (closing while busy hides to background instead of cancelling), live progress in the List tab status bar, a clickable **Optimize library (running)… / (done)** button, and automatic targeted MangaList & MangaPixer rescans on completion.
+
 ## [2026.12.6] - 2026-12-20
 
 The seventy-sixth MangaList release (testing build): Optimize Library refinements — exclude majority-animated archives, filterable size/dimension criteria, and webcomic-safe resize modes.
