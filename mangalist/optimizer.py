@@ -106,6 +106,7 @@ class OptimizeOptions:
     avg_mb_threshold: float = DEFAULT_AVG_MB_THRESHOLD
     include_lossless: bool = True
     candidate_filter: str = FILTER_SIZE
+    skip_small_lossy_pages: bool = True
     image_format: str = OUTPUT_IMAGE_WEBP
     quality: int = DEFAULT_QUALITY
     resize_mode: str = RESIZE_NONE
@@ -691,12 +692,19 @@ def scan_candidates(targets: Sequence[Path | str], options: Optional[OptimizeOpt
 def _reencode_page(raw_bytes: bytes, entry_name: str, options: OptimizeOptions) -> Tuple[bytes, str]:
     """Re-encode (and optionally downscale) one image page.
 
-    Animated images are returned verbatim with their original filename.
+    Animated images are returned verbatim with their original filename. When
+    ``options.skip_small_lossy_pages`` is True, already-lossy pages that fit
+    within the target resize bounds and are at or below ``options.avg_mb_threshold``
+    are also returned verbatim to avoid unnecessary generation loss.
     """
     Image, ImageOps = _require_pillow()
+    entry_ext = posixpath.splitext(entry_name)[1].lower()
     with Image.open(io.BytesIO(raw_bytes)) as img:
         if _is_animated_image(img):
             return raw_bytes, entry_name
+
+        fmt = (img.format or "").upper()
+        is_lossless = fmt in LOSSLESS_FORMATS or entry_ext in LOSSLESS_EXTS
 
         try:
             img = ImageOps.exif_transpose(img)
@@ -704,7 +712,14 @@ def _reencode_page(raw_bytes: bytes, entry_name: str, options: OptimizeOptions) 
             pass
 
         new_w, new_h = compute_target_size(img.width, img.height, options)
-        if (new_w, new_h) != (img.width, img.height):
+        needs_resize = (new_w, new_h) != (img.width, img.height)
+
+        if options.skip_small_lossy_pages and not is_lossless and not needs_resize:
+            page_mb = len(raw_bytes) / float(_MIB)
+            if options.avg_mb_threshold > 0 and page_mb <= options.avg_mb_threshold:
+                return raw_bytes, entry_name
+
+        if needs_resize:
             img = img.resize((new_w, new_h), _lanczos_filter(Image))
 
         out = io.BytesIO()

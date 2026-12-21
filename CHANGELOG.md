@@ -9,9 +9,10 @@ push the tag. CI refuses a tag without its section here and uses the section as 
 
 ## [2026.12.8] - 2026-12-21
 
-The seventy-eighth MangaList release (testing build): preserve original archive file permissions during Optimize Library replacement.
+The seventy-eighth MangaList release (testing build): preserve original archive file permissions during Optimize Library replacement and optionally skip already-small, in-bounds lossy pages in mixed archives.
 
 - **Optimize Library: preserve file permissions on atomic replace.** `optimize_archive()` now copies the original archive's POSIX permission mode bits (`stat.S_IMODE`) onto the temporary output file before `os.replace()` instead of leaving `tempfile.mkstemp()`'s `0600` mode, fixing SMB / group read access on NAS shares.
+- **Optimize Library: skip already-small, in-bounds lossy pages.** Added a **Skip lossy pages already within size & target bounds** option (`skip_small_lossy_pages`, on by default) so mixed archives containing a few lossless pages only convert the lossless, oversized, or over-dimension pages while copying small in-bounds JPEG/WebP pages verbatim (uncheck to re-encode every non-animated page).
 
 ## [2026.12.7] - 2026-12-21
 

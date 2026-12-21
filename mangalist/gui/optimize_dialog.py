@@ -273,6 +273,14 @@ class OptimizeDialog(QDialog):
         self.include_lossless_check.setChecked(True)
         left_form.addRow("", self.include_lossless_check)
 
+        self.skip_small_lossy_check = QCheckBox("Skip lossy pages already within size & target bounds")
+        self.skip_small_lossy_check.setChecked(True)
+        self.skip_small_lossy_check.setToolTip(
+            "Keep existing lossy pages (JPEG/WebP) untouched when their size is at or below the Avg size/image "
+            "threshold and they do not need resizing. Uncheck to re-encode every non-animated page."
+        )
+        left_form.addRow("", self.skip_small_lossy_check)
+
         fmt_row = QHBoxLayout()
         self.image_format_combo = QComboBox()
         self.image_format_combo.addItem("WebP (recommended)", OUTPUT_IMAGE_WEBP)
@@ -533,6 +541,7 @@ class OptimizeDialog(QDialog):
             avg_mb_threshold=float(self.threshold_spin.value()),
             include_lossless=bool(self.include_lossless_check.isChecked()),
             candidate_filter=candidate_filter,
+            skip_small_lossy_pages=bool(self.skip_small_lossy_check.isChecked()),
             image_format=str(self.image_format_combo.currentData()),
             quality=int(self.quality_spin.value()),
             resize_mode=resize_mode,
@@ -637,6 +646,7 @@ class OptimizeDialog(QDialog):
             self.threshold_spin,
             self.filter_combo,
             self.include_lossless_check,
+            self.skip_small_lossy_check,
             self.image_format_combo,
             self.quality_spin,
             self.resize_mode_combo,
