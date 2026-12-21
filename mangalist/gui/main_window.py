@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from PySide6.QtCore import QByteArray, QModelIndex, QPoint, Qt, QThread, QTimer
 from PySide6.QtGui import QAction, QCloseEvent, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QApplication,
     QMainWindow,
     QMenu,
     QPushButton,
@@ -163,6 +164,7 @@ class MainWindow(_MainWindowScanMixin, _MainWindowMuMixin, _MainWindowMenusMixin
         self._volumes = None
         self._volumes_backend = self._make_volumes_backend()
         self._download_tab = None
+        self._optimize_dialog = None
         self._auto_modes = None                     # automatic downloads: the per-series modes (auto_modes.py)
         self._duplicates_view = None
         self._dupe_file_groups: Optional[int] = None
@@ -995,14 +997,48 @@ class MainWindow(_MainWindowScanMixin, _MainWindowMuMixin, _MainWindowMenusMixin
 
 
     def optimize_library(self) -> None:
-        """Open the Optimize library dialog; rescan affected folders and retry MangaPixer scans on completion."""
+        """Open (or raise) the modeless Optimize library dialog so scans/optimizations can run in the background."""
         from .optimize_dialog import OptimizeDialog
 
-        dlg = OptimizeDialog(self._db, self._roots(), self, current_root_id=self._library)
-        dlg.exec()
-        if dlg.affected_paths:
-            self._scan_paths(dlg.affected_paths)
+        dlg = self._optimize_dialog
+        if dlg is None:
+            dlg = OptimizeDialog(
+                self._db,
+                self._roots(),
+                self,
+                current_root_id=self._library,
+                allow_background_on_close=True,
+            )
+            dlg.optimization_completed.connect(self._on_optimize_completed)
+            dlg.activity_changed.connect(self._on_optimize_activity)
+            dlg.notification_ready.connect(self._on_optimize_notification)
+            self._optimize_dialog = dlg
+        if not dlg.is_busy():
+            self._btn_optimize.setText("Optimize library…")
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _on_optimize_completed(self, affected_paths: list, _affected_root_ids: list) -> None:
+        if affected_paths:
+            self._scan_paths(affected_paths)
             self._retry_pending_scans()
+
+    def _on_optimize_activity(self, running: bool, text: str) -> None:
+        if running:
+            self._btn_optimize.setText("Optimize library (running)…")
+            if text:
+                self._list.status_label.setText(f"Optimize library: {text}")
+        else:
+            self._btn_optimize.setText("Optimize library…")
+
+    def _on_optimize_notification(self, summary: str) -> None:
+        if summary:
+            self._list.status_label.setText(f"Optimize library: {summary}")
+        dlg = self._optimize_dialog
+        if dlg is not None and not dlg.isVisible():
+            self._btn_optimize.setText("Optimize library (done)")
+            QApplication.alert(self)
 
     def _mu_worker_cls(self):
         return MuWorker
@@ -1038,6 +1074,8 @@ class MainWindow(_MainWindowScanMixin, _MainWindowMuMixin, _MainWindowMenusMixin
         self._fix_mu_calls.clear()
         if self._renamer_window is not None:
             self._renamer_window.close()
+        if self._optimize_dialog is not None:
+            self._optimize_dialog.shutdown()
         self._derived_timer.stop()
         self._stop_states()
         self._stop_scan()

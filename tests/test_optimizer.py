@@ -500,3 +500,56 @@ def test_external_folder_outside_roots_and_page_hashes_invalidation_inside_root(
     assert "old-sig-abc" not in page_hashes.cached_pages(db, ["old-sig-abc"])
     arch = db.archive_at(root.id, "Synthetic Series/Synthetic Series v01.cbz")
     assert arch is not None and arch.signature is None
+
+
+# ---------------------------------------------------------------------------
+# Fast-path central-directory scan & parallel encoding
+# ---------------------------------------------------------------------------
+
+
+def test_fast_path_skips_non_qualifying_jpg_without_opening_images(tmp_path: Path, monkeypatch):
+    # Small JPEG archive below 3.0 MB/page threshold -> central directory alone must reject it with 0 Image.open calls
+    _make_archive(
+        tmp_path / "SmallJpg.cbz",
+        {
+            "001.jpg": _image_bytes(Image.new("RGB", (300, 400), (100, 120, 140)), "JPEG", quality=80),
+            "002.jpg": _image_bytes(Image.new("RGB", (300, 400), (120, 100, 140)), "JPEG", quality=80),
+        },
+    )
+
+    def _forbid_open(*_args, **_kwargs):
+        raise AssertionError("Image.open should not be called for non-qualifying JPEG archives in FILTER_SIZE mode")
+
+    monkeypatch.setattr(Image, "open", _forbid_open)
+    scan = scan_candidates(
+        [tmp_path],
+        OptimizeOptions(avg_mb_threshold=3.0, include_lossless=True, candidate_filter=FILTER_SIZE),
+        max_workers=2,
+    )
+    assert scan.candidates == []
+    assert scan.skipped == []
+
+
+def test_parallel_scan_and_parallel_page_encoding_preserve_order(tmp_path: Path):
+    comic_info = b"<ComicInfo><Title>Parallel Test</Title></ComicInfo>"
+    entries = {"ComicInfo.xml": comic_info}
+    for i in range(1, 13):
+        entries[f"{i:03d}.png"] = _image_bytes(_noisy_image(200, 300, seed=100 + i), "PNG")
+
+    a1 = _make_archive(tmp_path / "A_Vol01.cbz", entries)
+    a2 = _make_archive(tmp_path / "B_Vol02.cbz", {"001.png": entries["001.png"]})
+
+    scan = scan_candidates([tmp_path], OptimizeOptions(include_lossless=True), max_workers=4)
+    assert [c.path for c in scan.candidates] == [a1, a2]
+
+    res = optimize_archive(
+        a1,
+        OptimizeOptions(image_format=OUTPUT_IMAGE_WEBP, quality=80),
+        max_workers=4,
+    )
+    assert res.status == STATUS_OPTIMIZED
+    assert res.page_count == 12
+    with zipfile.ZipFile(a1, "r") as zf:
+        assert zf.read("ComicInfo.xml") == comic_info
+        pages = page_entries(zf)
+        assert [p.filename for p in pages] == [f"{i:03d}.webp" for i in range(1, 13)]

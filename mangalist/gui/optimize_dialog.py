@@ -73,6 +73,24 @@ _HEIGHT_CUSTOM = -1
 
 COLUMNS = ("Archive", "Pages", "Current size", "Avg MB/page", "Lossless", "Reason")
 
+_SORT_KEY_ROLE = int(Qt.ItemDataRole.UserRole) + 1
+
+
+class _SortableItem(QTableWidgetItem):
+    """Table item that sorts numerically when a numeric sort key is attached."""
+
+    def __init__(self, text: str, sort_key: Optional[float | int] = None):
+        super().__init__(text)
+        if sort_key is not None:
+            self.setData(_SORT_KEY_ROLE, sort_key)
+
+    def __lt__(self, other: QTableWidgetItem) -> bool:
+        a = self.data(_SORT_KEY_ROLE)
+        b = other.data(_SORT_KEY_ROLE)
+        if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+            return a < b
+        return self.text().casefold() < other.text().casefold()
+
 
 # ---------------------------------------------------------------------------
 # Background workers
@@ -152,6 +170,8 @@ class OptimizeDialog(QDialog):
     """Two-step CBZ/ZIP library optimizer dialog: Scan for candidates -> Optimize selected."""
 
     optimization_completed = Signal(list, list)  # (affected_paths: List[Path], affected_root_ids: List[int])
+    activity_changed = Signal(bool, str)  # (is_running, status_text)
+    notification_ready = Signal(str)  # concise completion summary
 
     def __init__(
         self,
@@ -161,6 +181,7 @@ class OptimizeDialog(QDialog):
         *,
         current_root_id: Optional[int] = None,
         choose_folder: Optional[ChooseFolderFn] = None,
+        allow_background_on_close: bool = False,
     ):
         super().__init__(parent)
         self.setWindowTitle("Optimize library")
@@ -168,6 +189,7 @@ class OptimizeDialog(QDialog):
         self._db = db
         self._roots = list(roots)
         self._choose_folder = choose_folder or _default_choose_folder
+        self._allow_background_on_close = bool(allow_background_on_close)
         self._candidates: List[CandidateRecord] = []
         self._last_scan: Optional[ScanResult] = None
         self._last_summary: Optional[OptimizeSummary] = None
@@ -362,6 +384,8 @@ class OptimizeDialog(QDialog):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
+        self.table.setSortingEnabled(True)
+        self.table.horizontalHeader().setSortIndicatorShown(True)
         self.table.itemChanged.connect(self._on_table_item_changed)
         resizable_columns(self.table, {0: 300, 1: 60, 2: 95, 3: 95, 4: 70})
         lay.addWidget(self.table, 1)
@@ -385,10 +409,14 @@ class OptimizeDialog(QDialog):
         self.btn_cancel_op = QPushButton("Cancel")
         self.btn_cancel_op.setVisible(False)
         self.btn_cancel_op.clicked.connect(self._on_cancel_operation)
+        self.btn_background = QPushButton("Run in background")
+        self.btn_background.setVisible(False)
+        self.btn_background.clicked.connect(self.hide)
         self.btn_close = QPushButton("Close")
         self.btn_close.clicked.connect(self.close)
         btn_row.addWidget(self.btn_optimize)
         btn_row.addWidget(self.btn_cancel_op)
+        btn_row.addWidget(self.btn_background)
         btn_row.addStretch(1)
         btn_row.addWidget(self.btn_close)
         lay.addLayout(btn_row)
@@ -528,6 +556,8 @@ class OptimizeDialog(QDialog):
 
     def _populate_table(self, result: ScanResult, base_dirs: Sequence[Path]) -> None:
         self._candidates = list(result.candidates)
+        was_sorting = self.table.isSortingEnabled()
+        self.table.setSortingEnabled(False)
         self.table.blockSignals(True)
         self.table.setRowCount(0)
         for cand in self._candidates:
@@ -535,30 +565,31 @@ class OptimizeDialog(QDialog):
             self.table.insertRow(row)
 
             display_name = self._display_path(cand.path, base_dirs)
-            it_path = QTableWidgetItem(display_name)
+            it_path = _SortableItem(display_name)
             it_path.setFlags(it_path.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             it_path.setCheckState(Qt.CheckState.Checked)
             it_path.setData(Qt.ItemDataRole.UserRole, str(cand.path))
             it_path.setToolTip(str(cand.path))
 
-            it_pages = QTableWidgetItem(str(cand.page_count))
+            it_pages = _SortableItem(str(cand.page_count), cand.page_count)
             it_pages.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
-            it_size = QTableWidgetItem(format_bytes(cand.current_size))
+            it_size = _SortableItem(format_bytes(cand.current_size), cand.current_size)
             it_size.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
-            it_avg = QTableWidgetItem(f"{cand.avg_mb_per_page:.2f} MB")
+            it_avg = _SortableItem(f"{cand.avg_mb_per_page:.2f} MB", cand.avg_mb_per_page)
             it_avg.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
-            it_lossless = QTableWidgetItem(str(cand.lossless_count))
+            it_lossless = _SortableItem(str(cand.lossless_count), cand.lossless_count)
             it_lossless.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
-            it_reason = QTableWidgetItem(cand.reason)
+            it_reason = _SortableItem(cand.reason)
             it_reason.setToolTip(cand.reason)
 
             for col, item in enumerate((it_path, it_pages, it_size, it_avg, it_lossless, it_reason)):
                 self.table.setItem(row, col, item)
         self.table.blockSignals(False)
+        self.table.setSortingEnabled(was_sorting)
 
         total_bytes = sum(c.current_size for c in self._candidates)
         parts = [f"{len(self._candidates)} candidate(s) ({format_bytes(total_bytes)})"]
@@ -625,10 +656,14 @@ class OptimizeDialog(QDialog):
             self._update_resize_controls()
         self.btn_cancel_op.setVisible(busy)
         self.btn_cancel_op.setEnabled(busy)
+        self.btn_background.setVisible(busy and self._allow_background_on_close)
         self.progress_bar.setVisible(busy)
         if busy:
             self.progress_bar.setRange(0, 0)
             self.status_label.setText(label)
+            self.activity_changed.emit(True, label)
+        else:
+            self.activity_changed.emit(False, self.status_label.text())
         self._update_action_buttons()
 
     def _update_action_buttons(self) -> None:
@@ -687,21 +722,25 @@ class OptimizeDialog(QDialog):
         if total > 0:
             self.progress_bar.setRange(0, total)
             self.progress_bar.setValue(min(done, total))
-            self.status_label.setText(f"{done}/{total}: {label}")
+            text = f"{done}/{total}: {label}"
         else:
             self.progress_bar.setRange(0, 0)
-            self.status_label.setText(label)
+            text = label
+        self.status_label.setText(text)
+        self.activity_changed.emit(True, text)
 
     def _on_scan_completed(self, result: ScanResult, targets: Sequence[Path]) -> None:
         self._last_scan = result
         self._populate_table(result, targets)
         if result.cancelled:
-            self.status_label.setText(f"Scan cancelled ({len(result.candidates)} candidate(s) found so far).")
+            msg = f"Scan cancelled ({len(result.candidates)} candidate(s) found so far)."
         elif not result.candidates:
             skip_note = f" ({len(result.skipped)} skipped)" if result.skipped else ""
-            self.status_label.setText(f"No archives matched the optimization criteria{skip_note}.")
+            msg = f"No archives matched the optimization criteria{skip_note}."
         else:
-            self.status_label.setText(f"Found {len(result.candidates)} candidate(s) ready to optimize.")
+            msg = f"Found {len(result.candidates)} candidate(s) ready to optimize."
+        self.status_label.setText(msg)
+        self.notification_ready.emit(msg)
 
     def _on_optimize_completed(self, summary: OptimizeSummary) -> None:
         self._last_summary = summary
@@ -743,6 +782,7 @@ class OptimizeDialog(QDialog):
             self._affected_paths.extend(summary.affected_paths)
             self._affected_root_ids.update(summary.affected_root_ids)
             self.optimization_completed.emit(list(summary.affected_paths), sorted(summary.affected_root_ids))
+        self.notification_ready.emit(text)
 
     def _on_worker_failed(self, message: str) -> None:
         self.status_label.setText(f"Error: {message}")
@@ -769,7 +809,22 @@ class OptimizeDialog(QDialog):
     def last_summary(self) -> Optional[OptimizeSummary]:
         return self._last_summary
 
+    def is_busy(self) -> bool:
+        return self._worker is not None and self._worker.isRunning()
+
+    def shutdown(self) -> None:
+        """Stop any running background worker and close the dialog cleanly (called on app exit)."""
+        self._allow_background_on_close = False
+        self._stop_event.set()
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.wait(5000)
+        self.close()
+
     def closeEvent(self, event) -> None:
+        if self._allow_background_on_close and self.is_busy():
+            event.ignore()
+            self.hide()
+            return
         self._stop_event.set()
         if self._worker is not None and self._worker.isRunning():
             self._worker.wait(5000)
