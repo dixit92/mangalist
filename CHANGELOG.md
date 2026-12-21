@@ -7,6 +7,12 @@ push the tag. CI refuses a tag without its section here and uses the section as 
 
 ## [Unreleased]
 
+## [2026.12.8] - 2026-12-21
+
+The seventy-eighth MangaList release (testing build): preserve original archive file permissions during Optimize Library replacement.
+
+- **Optimize Library: preserve file permissions on atomic replace.** `optimize_archive()` now copies the original archive's POSIX permission mode bits (`stat.S_IMODE`) onto the temporary output file before `os.replace()` instead of leaving `tempfile.mkstemp()`'s `0600` mode, fixing SMB / group read access on NAS shares.
+
 ## [2026.12.7] - 2026-12-21
 
 The seventy-seventh MangaList release (testing build): Optimize Library performance and UX — central-directory fast-path scanning, parallel scan & page encoding, sortable candidate columns, and modeless background execution.
