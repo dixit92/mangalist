@@ -6,7 +6,9 @@ Synthetic images, titles, and paths only.
 from __future__ import annotations
 
 import io
+import os
 import random
+import stat
 import sys
 import threading
 import zipfile
@@ -553,3 +555,17 @@ def test_parallel_scan_and_parallel_page_encoding_preserve_order(tmp_path: Path)
         assert zf.read("ComicInfo.xml") == comic_info
         pages = page_entries(zf)
         assert [p.filename for p in pages] == [f"{i:03d}.webp" for i in range(1, 13)]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file permission bits are not applicable on Windows")
+def test_optimize_archive_preserves_file_permissions(tmp_path: Path):
+    archive = _make_archive(
+        tmp_path / "Perms.cbz",
+        {"001.png": _image_bytes(_noisy_image(250, 350, seed=99), "PNG")},
+    )
+    os.chmod(archive, 0o664)
+    assert stat.S_IMODE(archive.stat().st_mode) == 0o664
+
+    res = optimize_archive(archive, OptimizeOptions(image_format=OUTPUT_IMAGE_WEBP, quality=80))
+    assert res.status == STATUS_OPTIMIZED
+    assert stat.S_IMODE(archive.stat().st_mode) == 0o664

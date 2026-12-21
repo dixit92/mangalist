@@ -12,6 +12,7 @@ import io
 import logging
 import os
 import posixpath
+import stat
 import tempfile
 import threading
 import zipfile
@@ -851,7 +852,9 @@ def optimize_archive(source_path: Path | str, options: Optional[OptimizeOptions]
         return ArchiveResult(src, src, STATUS_SKIPPED, 0, 0,
                              reason=f"Unsupported archive format ({ext or 'none'})")
     try:
-        original_size = int(src.stat().st_size)
+        src_stat = src.stat()
+        original_size = int(src_stat.st_size)
+        src_mode = stat.S_IMODE(src_stat.st_mode)
     except OSError as exc:
         return ArchiveResult(src, src, STATUS_FAILED, 0, 0, reason=f"Cannot read source file: {exc}")
 
@@ -983,6 +986,13 @@ def optimize_archive(source_path: Path | str, options: Optional[OptimizeOptions]
                 reason=f"Optimized file was not smaller ({format_bytes(new_size)} >= {format_bytes(original_size)})",
                 root_id=_root_id_for_path(db, src),
             )
+
+        # tempfile.mkstemp() always creates files as 0600, which breaks SMB/group access on NAS shares.
+        # Preserve the original archive's permission bits before atomically replacing it.
+        try:
+            os.chmod(tmp_path, src_mode)
+        except OSError as exc:
+            _log.warning("Could not preserve permissions (%o) on %s: %s", src_mode, dst, exc)
 
         os.replace(tmp_path, dst)
         tmp_path = None  # moved into place; do not unlink in finally
