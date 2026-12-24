@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -98,6 +99,41 @@ def utcnow() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
+def _path_on_fuse(path: Path) -> bool:
+    """Return True only on Linux when *path* resides on a FUSE mount (e.g. Unraid's ``fuse.shfs``).
+
+    On FUSE mounts, SQLite WAL's shared-memory (``-shm``) locks do not coordinate reliably across processes
+    when one process keeps an idle connection open permanently. Non-Linux platforms and native Linux
+    filesystems (ext4, xfs, btrfs, tmpfs) always return False.
+    """
+    if sys.platform != "linux":
+        return False
+    try:
+        target = str(Path(path).resolve())
+    except OSError:
+        target = str(path)
+    best_len = -1
+    best_fstype = ""
+    try:
+        with open("/proc/mounts", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                mountpoint = parts[1].replace("\\040", " ")
+                fstype = parts[2]
+                if mountpoint == "/":
+                    matched = target.startswith("/")
+                else:
+                    matched = target == mountpoint or target.startswith(mountpoint + "/")
+                if matched and len(mountpoint) > best_len:
+                    best_len = len(mountpoint)
+                    best_fstype = fstype
+    except OSError:
+        return False
+    return best_fstype == "fuse" or best_fstype.startswith("fuse.")
+
+
 class StoreBase:
     """One SQLite file. Every call opens its own short connection (safe from worker threads) - except on the UI thread
     of a window that keeps one (:attr:`keep_ui_connection`, UI performance stage 2): there a connection is opened once
@@ -113,16 +149,30 @@ class StoreBase:
         self._ui_con: Optional[sqlite3.Connection] = None
         self._ui_file: Optional[tuple] = None       # (device, inode) of the file it was opened on
         self._ui_depth = 0
+        self._ui_reset_needed = False
+        self._on_fuse: Optional[bool] = None
 
     # --- connections -------------------------------------------------------------------------------
 
+    def _is_on_fuse(self) -> bool:
+        if self._on_fuse is None:
+            self._on_fuse = _path_on_fuse(self.path.parent)
+        return self._on_fuse
+
     def _raw_connect(self) -> sqlite3.Connection:
         con = sqlite3.connect(self.path, timeout=BUSY_TIMEOUT_MS / 1000)
-        con.row_factory = sqlite3.Row
-        con.execute("PRAGMA foreign_keys=ON")
-        con.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
-        con.execute("PRAGMA synchronous=NORMAL")  # WAL: durable at checkpoints, never corrupt
-        return con
+        try:
+            con.row_factory = sqlite3.Row
+            con.execute("PRAGMA foreign_keys=ON")
+            con.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+            con.execute("PRAGMA synchronous=NORMAL")  # WAL: durable at checkpoints, never corrupt
+            return con
+        except BaseException:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+            raise
 
     def ensure_initialized(self) -> None:
         """Create / upgrade the schema and run the one-time imports, once per process. Other threads
@@ -185,8 +235,12 @@ class StoreBase:
 
     def _reused_connection(self) -> Optional[sqlite3.Connection]:
         """The UI thread's kept connection (opened again when the file was replaced or a transaction was left open),
-        or None where none is kept: another thread, a nested call, or not asked for."""
+        or None where none is kept: another thread, a nested call, a Linux FUSE mount, or not asked for."""
         if not self.keep_ui_connection or self._ui_depth or threading.current_thread() is not threading.main_thread():
+            return None
+        if self._is_on_fuse():
+            if self._ui_con is not None:
+                self.release_ui_connection()
             return None
         try:
             st = os.stat(self.path)
@@ -194,12 +248,16 @@ class StoreBase:
         except OSError:
             file_id = None
         con = self._ui_con
-        if con is not None and (file_id is None or file_id != self._ui_file or con.in_transaction):
+        if con is not None and (
+            self._ui_reset_needed or file_id is None or file_id != self._ui_file or con.in_transaction
+        ):
             self.release_ui_connection()
+            self._ui_reset_needed = False
             con = None
         if con is None and file_id is not None:
             con = self._ui_con = self._raw_connect()
             self._ui_file = file_id
+            self._ui_reset_needed = False
         return con
 
     def release_ui_connection(self) -> None:
@@ -219,21 +277,38 @@ class StoreBase:
         kept = None if durable else self._reused_connection()
         if kept is not None:
             self._ui_depth += 1
+            drop_kept = False
             try:
                 yield kept
                 kept.commit()
+            except sqlite3.OperationalError:
+                drop_kept = True
+                try:
+                    kept.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
             except BaseException:
                 kept.rollback()
                 raise
             finally:
                 self._ui_depth -= 1
+                if drop_kept:
+                    self.release_ui_connection()
             return
         con = self._raw_connect()
-        if durable:
-            con.execute("PRAGMA synchronous=FULL")
         try:
+            if durable:
+                con.execute("PRAGMA synchronous=FULL")
             yield con
             con.commit()
+        except sqlite3.OperationalError:
+            self._ui_reset_needed = True
+            try:
+                con.rollback()
+            except sqlite3.Error:
+                pass
+            raise
         except BaseException:
             con.rollback()
             raise
