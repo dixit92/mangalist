@@ -7,6 +7,13 @@ push the tag. CI refuses a tag without its section here and uses the section as 
 
 ## [Unreleased]
 
+## [2026.12.9] - 2026-12-24
+
+The seventy-ninth MangaList release (testing build): SQLite WAL/FUSE connection safety and `OperationalError` recovery, plus `CloudflareInterceptor` pass-through for JSON API `403` responses.
+
+- **SQLite connection recovery and Linux FUSE safety.** `StoreBase` (`mangalist/store/db.py`) now closes connections if any startup `PRAGMA` fails, drops the kept UI connection on `sqlite3.OperationalError`, and resets it when a worker thread encounters `OperationalError` so a stale process-global WAL state cannot wedge background polling. On Linux FUSE mounts only (e.g. Unraid `fuse.shfs`, detected via `/proc/mounts`; Windows, macOS, and native Linux filesystems are unchanged), persistent idle `keep_ui_connection` is disabled so headless runs never unlink `-wal`/`-shm` out from under an idle GUI connection.
+- **Extension host: pass JSON API `403` errors through `CloudflareInterceptor`.** `CloudflareInterceptor.isCloudflareChallenge()` now leaves `application/json` (and `+json`) `403`/`503` responses without a `cf-mitigated: challenge` header untouched instead of sending them to FlareSolverr and throwing `CloudflareBypassException`, letting extensions see upstream API errors directly.
+
 ## [2026.12.8] - 2026-12-21
 
 The seventy-eighth MangaList release (testing build): preserve original archive file permissions during Optimize Library replacement and optionally skip already-small, in-bounds lossy pages in mixed archives.
