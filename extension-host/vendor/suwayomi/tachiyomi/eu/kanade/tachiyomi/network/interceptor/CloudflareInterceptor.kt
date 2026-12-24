@@ -46,8 +46,10 @@ class CloudflareInterceptor(
 
         val originalResponse = chain.proceed(originalRequest)
 
-        // Check if Cloudflare anti-bot is on
-        if (!(originalResponse.code in ERROR_CODES && originalResponse.header("Server") in SERVER_CHECK)) {
+        // Check if Cloudflare anti-bot is on.
+        // Skip JSON API error responses (e.g. 403 {"code":"missing_token"}) unless Cloudflare explicitly
+        // sets cf-mitigated: challenge; otherwise FlareSolverr fails to detect a challenge and hides the API error.
+        if (!isCloudflareChallenge(originalResponse)) {
             return originalResponse
         }
 
@@ -199,6 +201,20 @@ class CloudflareInterceptor(
         private val SERVER_CHECK = arrayOf("cloudflare-nginx", "cloudflare")
         val COOKIE_NAMES = listOf("cf_clearance")
         private val CHROME_IMAGE_TEMPLATE_REGEX = Regex("""<title>(.*?) \(\d+×\d+\)</title>""")
+
+        internal fun isCloudflareChallenge(response: Response): Boolean {
+            if (response.code !in ERROR_CODES || response.header("Server") !in SERVER_CHECK) {
+                return false
+            }
+            if (response.header("cf-mitigated")?.equals("challenge", ignoreCase = true) == true) {
+                return true
+            }
+            val contentType = response.header("Content-Type")?.lowercase()?.substringBefore(';')?.trim().orEmpty()
+            if (contentType == "application/json" || contentType.endsWith("+json")) {
+                return false
+            }
+            return true
+        }
     }
 }
 
