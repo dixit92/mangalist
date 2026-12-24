@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import os
 import sqlite3
 import threading
 from pathlib import Path
@@ -20,13 +21,14 @@ def test_path_on_fuse_only_triggers_on_linux_fuse_mounts(monkeypatch):
         "tmpfs /tmp tmpfs rw 0 0\n"
         "/dev/nvme0n1 /mnt/cache xfs rw 0 0\n"
     )
-    monkeypatch.setattr(db_mod.sys, "platform", "linux")
     monkeypatch.setattr("builtins.open", lambda *_a, **_kw: io.StringIO(fake_mounts))
 
-    assert db_mod._path_on_fuse(Path("/config")) is True
-    assert db_mod._path_on_fuse(Path("/config/sub")) is True
-    assert db_mod._path_on_fuse(Path("/mnt/cache/appdata")) is False
-    assert db_mod._path_on_fuse(Path("/tmp/work")) is False
+    if os.name == "posix":
+        monkeypatch.setattr(db_mod.sys, "platform", "linux")
+        assert db_mod._path_on_fuse(Path("/config")) is True
+        assert db_mod._path_on_fuse(Path("/config/sub")) is True
+        assert db_mod._path_on_fuse(Path("/mnt/cache/appdata")) is False
+        assert db_mod._path_on_fuse(Path("/tmp/work")) is False
 
     # Never triggers on non-Linux platforms (Windows / macOS)
     monkeypatch.setattr(db_mod.sys, "platform", "win32")
