@@ -7,6 +7,13 @@ push the tag. CI refuses a tag without its section here and uses the section as 
 
 ## [Unreleased]
 
+## [2026.12.10] - 2026-12-29
+
+The eightieth MangaList release (testing build): Optimize Library history tracking (skip already optimized archives) and configurable minimum lossless page size floor.
+
+- **Optimize Library: skip already optimized archives.** Recorded each processed archive's `(size, mtime_ns)` in `meta` (`optimizer.history`, no schema change) on `optimized` and `kept_original` outcomes, and added a **Skip already optimized archives** checkbox (`skip_already_optimized`, on by default) in `OptimizeDialog`. Unchanged archives are skipped via `stat()` without opening the ZIP (with the skipped count shown in the scan summary), while replaced or modified files are automatically re-evaluated.
+- **Optimize Library: configurable lossless page size floor.** Added a **Min lossless page** setting (`lossless_min_mb`, default `0.20 MB`, `0` disables the floor) so tiny lossless pages below the floor are skipped both during candidate scanning (even when **Always include lossless** is checked) and during re-encoding.
+
 ## [2026.12.9] - 2026-12-24
 
 The seventy-ninth MangaList release (testing build): SQLite WAL/FUSE connection safety and `OperationalError` recovery, plus `CloudflareInterceptor` pass-through for JSON API `403` responses.

@@ -241,10 +241,10 @@ def test_filename_collision_deduplication_keeps_exact_page_count(tmp_path: Path)
 
 
 def test_scan_candidates_filters_size_and_or_dimension_and_skips_webstrips_and_cbr(tmp_path: Path):
-    # 1. Small lossless PNG archive
+    # 1. Lossless PNG archive (> 0.2 MB page so it passes the default 0.2 MB lossless floor)
     png_cbz = _make_archive(
         tmp_path / "Lossless.cbz",
-        {"001.png": _image_bytes(_noisy_image(200, 300, seed=20), "PNG")},
+        {"001.png": _image_bytes(_noisy_image(300, 400, seed=20), "PNG")},
     )
     # 2. Tall normal-aspect JPEG archive (1600x2600 -> height 2600 > 2400 preset, small MB/page < 3 MB)
     tall_jpg = _make_archive(
@@ -541,12 +541,12 @@ def test_parallel_scan_and_parallel_page_encoding_preserve_order(tmp_path: Path)
     a1 = _make_archive(tmp_path / "A_Vol01.cbz", entries)
     a2 = _make_archive(tmp_path / "B_Vol02.cbz", {"001.png": entries["001.png"]})
 
-    scan = scan_candidates([tmp_path], OptimizeOptions(include_lossless=True), max_workers=4)
+    scan = scan_candidates([tmp_path], OptimizeOptions(include_lossless=True, lossless_min_mb=0.0), max_workers=4)
     assert [c.path for c in scan.candidates] == [a1, a2]
 
     res = optimize_archive(
         a1,
-        OptimizeOptions(image_format=OUTPUT_IMAGE_WEBP, quality=80),
+        OptimizeOptions(image_format=OUTPUT_IMAGE_WEBP, quality=80, lossless_min_mb=0.0),
         max_workers=4,
     )
     assert res.status == STATUS_OPTIMIZED
@@ -623,3 +623,76 @@ def test_skip_small_lossy_pages_preserves_in_bounds_jpg_and_converts_lossless_or
     with zipfile.ZipFile(arch2, "r") as zf:
         names = [p.filename for p in page_entries(zf)]
         assert names == ["001.webp", "002.webp", "003.webp"]
+
+
+def test_lossless_min_mb_floor_skips_tiny_lossless_in_scan_and_optimize(tmp_path: Path):
+    # Tiny PNG (~15 KB < 0.2 MB default floor) and large PNG (~360 KB >= 0.2 MB)
+    tiny_png = _image_bytes(_noisy_image(70, 70, seed=120), "PNG")
+    large_png = _image_bytes(_noisy_image(300, 400, seed=121), "PNG")
+    assert len(tiny_png) < int(0.2 * 1024 * 1024)
+    assert len(large_png) >= int(0.2 * 1024 * 1024)
+
+    tiny_only = _make_archive(tmp_path / "TinyOnly.cbz", {"001.png": tiny_png})
+    mixed = _make_archive(tmp_path / "MixedFloor.cbz", {"001.png": tiny_png, "002.png": large_png})
+
+    # Default floor (0.2 MB): TinyOnly is excluded; MixedFloor qualifies with lossless_count=1
+    scan_default = scan_candidates([tmp_path], OptimizeOptions(include_lossless=True))
+    assert [c.path for c in scan_default.candidates] == [mixed]
+    assert scan_default.candidates[0].lossless_count == 1
+
+    # Floor disabled (0.0 MB): both qualify
+    scan_no_floor = scan_candidates([tmp_path], OptimizeOptions(include_lossless=True, lossless_min_mb=0.0))
+    assert {c.path for c in scan_no_floor.candidates} == {tiny_only, mixed}
+
+    # Optimizing MixedFloor with default 0.2 MB floor converts 002.png -> 002.webp and preserves 001.png verbatim
+    res = optimize_archive(mixed, OptimizeOptions(image_format=OUTPUT_IMAGE_WEBP, quality=80, lossless_min_mb=0.2))
+    assert res.status == STATUS_OPTIMIZED
+    with zipfile.ZipFile(mixed, "r") as zf:
+        assert [p.filename for p in page_entries(zf)] == ["001.png", "002.webp"]
+        assert zf.read("001.png") == tiny_png
+
+
+def test_skip_already_optimized_uses_history_without_opening_zip_and_invalidates_on_change(tmp_path: Path, monkeypatch):
+    db = Store(tmp_path / "hist.sqlite")
+    # Archive that stays kept_original (quality 95 on tiny JPEG) AND an archive that gets optimized
+    tiny_jpg = _image_bytes(_noisy_image(200, 300, seed=130), "JPEG", quality=20)
+    kept_arch = _make_archive(tmp_path / "Kept.cbz", {"001.jpg": tiny_jpg})
+    opt_arch = _make_archive(tmp_path / "Opt.cbz", {"001.png": _image_bytes(_noisy_image(300, 400, seed=131), "PNG")})
+
+    r1 = optimize_archive(kept_arch, OptimizeOptions(image_format=OUTPUT_IMAGE_JPEG, quality=95, skip_small_lossy_pages=False), db=db)
+    assert r1.status == STATUS_KEPT_ORIGINAL
+    r2 = optimize_archive(opt_arch, OptimizeOptions(image_format=OUTPUT_IMAGE_WEBP, quality=80), db=db)
+    assert r2.status == STATUS_OPTIMIZED
+
+    # With skip_already_optimized=True, scan_candidates must skip both via stat() without opening any ZIP!
+    def _forbid_zip(*_args, **_kwargs):
+        raise AssertionError("ZipFile should not be opened for already-optimized archives")
+
+    monkeypatch.setattr(optimizer.zipfile, "ZipFile", _forbid_zip)
+    scan_skip = scan_candidates(
+        [tmp_path],
+        OptimizeOptions(avg_mb_threshold=0.001, include_lossless=True, skip_already_optimized=True),
+        db=db,
+    )
+    assert scan_skip.candidates == []
+    assert scan_skip.already_optimized_count == 2
+    monkeypatch.undo()
+
+    # With skip_already_optimized=False, both are scanned again
+    scan_force = scan_candidates(
+        [tmp_path],
+        OptimizeOptions(avg_mb_threshold=0.001, include_lossless=True, skip_already_optimized=False),
+        db=db,
+    )
+    assert {c.path for c in scan_force.candidates} == {kept_arch, opt_arch}
+    assert scan_force.already_optimized_count == 0
+
+    # Replacing opt_arch on disk (changing size/mtime) makes it eligible again even with skip_already_optimized=True
+    _make_archive(opt_arch, {"001.png": _image_bytes(_noisy_image(320, 420, seed=132), "PNG")})
+    scan_after_mod = scan_candidates(
+        [tmp_path],
+        OptimizeOptions(avg_mb_threshold=0.001, include_lossless=True, skip_already_optimized=True),
+        db=db,
+    )
+    assert [c.path for c in scan_after_mod.candidates] == [opt_arch]
+    assert scan_after_mod.already_optimized_count == 1

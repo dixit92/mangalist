@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
 from .. import optimizer
 from ..optimizer import (
     DEFAULT_AVG_MB_THRESHOLD,
+    DEFAULT_LOSSLESS_MIN_MB,
     DEFAULT_QUALITY,
     FILTER_DIM,
     FILTER_SIZE,
@@ -273,6 +274,18 @@ class OptimizeDialog(QDialog):
         self.include_lossless_check.setChecked(True)
         left_form.addRow("", self.include_lossless_check)
 
+        self.lossless_min_spin = QDoubleSpinBox()
+        self.lossless_min_spin.setRange(0.0, 10.0)
+        self.lossless_min_spin.setSingleStep(0.05)
+        self.lossless_min_spin.setDecimals(2)
+        self.lossless_min_spin.setValue(DEFAULT_LOSSLESS_MIN_MB)
+        self.lossless_min_spin.setSuffix(" MB")
+        self.lossless_min_spin.setSpecialValueText("0 MB (no floor)")
+        self.lossless_min_spin.setToolTip(
+            "Skip lossless pages smaller than this size when scanning and optimizing (0 disables the floor)"
+        )
+        left_form.addRow("Min lossless page:", self.lossless_min_spin)
+
         self.skip_small_lossy_check = QCheckBox("Skip lossy pages already within size & target bounds")
         self.skip_small_lossy_check.setChecked(True)
         self.skip_small_lossy_check.setToolTip(
@@ -280,6 +293,14 @@ class OptimizeDialog(QDialog):
             "threshold and they do not need resizing. Uncheck to re-encode every non-animated page."
         )
         left_form.addRow("", self.skip_small_lossy_check)
+
+        self.skip_already_optimized_check = QCheckBox("Skip already optimized archives")
+        self.skip_already_optimized_check.setChecked(True)
+        self.skip_already_optimized_check.setToolTip(
+            "Skip archives whose size and timestamp match a previous optimization run without opening the ZIP. "
+            "Uncheck to re-scan everything."
+        )
+        left_form.addRow("", self.skip_already_optimized_check)
 
         fmt_row = QHBoxLayout()
         self.image_format_combo = QComboBox()
@@ -540,8 +561,10 @@ class OptimizeDialog(QDialog):
         return OptimizeOptions(
             avg_mb_threshold=float(self.threshold_spin.value()),
             include_lossless=bool(self.include_lossless_check.isChecked()),
+            lossless_min_mb=float(self.lossless_min_spin.value()),
             candidate_filter=candidate_filter,
             skip_small_lossy_pages=bool(self.skip_small_lossy_check.isChecked()),
+            skip_already_optimized=bool(self.skip_already_optimized_check.isChecked()),
             image_format=str(self.image_format_combo.currentData()),
             quality=int(self.quality_spin.value()),
             resize_mode=resize_mode,
@@ -602,6 +625,8 @@ class OptimizeDialog(QDialog):
 
         total_bytes = sum(c.current_size for c in self._candidates)
         parts = [f"{len(self._candidates)} candidate(s) ({format_bytes(total_bytes)})"]
+        if result.already_optimized_count:
+            parts.append(f"{result.already_optimized_count} already optimized")
         if result.skipped:
             parts.append(f"{len(result.skipped)} skipped")
         if result.cancelled:
@@ -646,7 +671,9 @@ class OptimizeDialog(QDialog):
             self.threshold_spin,
             self.filter_combo,
             self.include_lossless_check,
+            self.lossless_min_spin,
             self.skip_small_lossy_check,
+            self.skip_already_optimized_check,
             self.image_format_combo,
             self.quality_spin,
             self.resize_mode_combo,
@@ -745,8 +772,13 @@ class OptimizeDialog(QDialog):
         if result.cancelled:
             msg = f"Scan cancelled ({len(result.candidates)} candidate(s) found so far)."
         elif not result.candidates:
-            skip_note = f" ({len(result.skipped)} skipped)" if result.skipped else ""
-            msg = f"No archives matched the optimization criteria{skip_note}."
+            notes = []
+            if result.already_optimized_count:
+                notes.append(f"{result.already_optimized_count} already optimized")
+            if result.skipped:
+                notes.append(f"{len(result.skipped)} skipped")
+            note_text = f" ({', '.join(notes)})" if notes else ""
+            msg = f"No archives matched the optimization criteria{note_text}."
         else:
             msg = f"Found {len(result.candidates)} candidate(s) ready to optimize."
         self.status_label.setText(msg)
