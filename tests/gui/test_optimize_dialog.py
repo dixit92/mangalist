@@ -60,8 +60,16 @@ def test_dialog_controls_and_extension_note(qapp, tmp_path: Path):
         opts = dlg.current_options()
         assert opts.avg_mb_threshold == 3.0
         assert opts.include_lossless is True
+        assert opts.lossless_min_mb == pytest.approx(0.2)
         assert opts.candidate_filter == FILTER_SIZE
         assert opts.skip_small_lossy_pages is True
+        assert opts.skip_already_optimized is True
+        dlg.lossless_min_spin.setValue(0.5)
+        assert dlg.current_options().lossless_min_mb == pytest.approx(0.5)
+        dlg.lossless_min_spin.setValue(0.2)
+        dlg.skip_already_optimized_check.setChecked(False)
+        assert dlg.current_options().skip_already_optimized is False
+        dlg.skip_already_optimized_check.setChecked(True)
         dlg.skip_small_lossy_check.setChecked(False)
         assert dlg.current_options().skip_small_lossy_pages is False
         dlg.skip_small_lossy_check.setChecked(True)
@@ -246,6 +254,7 @@ def test_table_columns_sort_numerically_by_current_size_and_pages(qapp, tmp_path
 
     dlg = OptimizeDialog(db, [], choose_folder=lambda _p, _s: str(ext_dir))
     try:
+        dlg.lossless_min_spin.setValue(0.0)
         dlg.btn_choose_folder.click()
         dlg.btn_scan.click()
         wait_until(qapp, lambda: dlg.last_scan is not None and dlg._worker is None)

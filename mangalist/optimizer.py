@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import io
+import json
 import logging
 import os
 import posixpath
@@ -18,7 +19,7 @@ import threading
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from .page_hash import IMAGE as IMAGE_RE
 from .page_hash import page_entries
@@ -75,9 +76,12 @@ WIDTH_PRESETS: Tuple[int, ...] = (800, 1200, 1600, 2400)
 PERCENT_PRESETS: Tuple[int, ...] = (50, 75, 85)
 
 DEFAULT_AVG_MB_THRESHOLD = 3.0
+DEFAULT_LOSSLESS_MIN_MB = 0.2
 DEFAULT_QUALITY = 82
 MIN_QUALITY = 50
 MAX_QUALITY = 95
+
+OPTIMIZER_HISTORY_META = "optimizer.history"
 
 STATUS_OPTIMIZED = "optimized"
 STATUS_KEPT_ORIGINAL = "kept_original"
@@ -105,8 +109,10 @@ class OptimizeOptions:
 
     avg_mb_threshold: float = DEFAULT_AVG_MB_THRESHOLD
     include_lossless: bool = True
+    lossless_min_mb: float = DEFAULT_LOSSLESS_MIN_MB
     candidate_filter: str = FILTER_SIZE
     skip_small_lossy_pages: bool = True
+    skip_already_optimized: bool = True
     image_format: str = OUTPUT_IMAGE_WEBP
     quality: int = DEFAULT_QUALITY
     resize_mode: str = RESIZE_NONE
@@ -156,6 +162,8 @@ class OptimizeOptions:
         object.__setattr__(self, "target_height", int(self.target_height))
 
         object.__setattr__(self, "avg_mb_threshold", float(self.avg_mb_threshold))
+        lossless_floor = max(0.0, float(self.lossless_min_mb))
+        object.__setattr__(self, "lossless_min_mb", lossless_floor)
 
 
 @dataclass(frozen=True)
@@ -194,6 +202,7 @@ class ScanResult:
     candidates: List[CandidateRecord] = field(default_factory=list)
     skipped: List[SkippedArchive] = field(default_factory=list)
     total_archives_seen: int = 0
+    already_optimized_count: int = 0
     cancelled: bool = False
 
 
@@ -376,6 +385,66 @@ def _root_id_for_path(db: Any, path: Path) -> Optional[int]:
     return int(loc[0]) if loc is not None else None
 
 
+def _history_key(path: Path) -> str:
+    return os.path.normcase(os.path.normpath(str(path)))
+
+
+def load_optimization_history(db: Any) -> Dict[str, Tuple[int, int]]:
+    """Load ``normalized_path -> (size, mtime_ns)`` from ``meta[optimizer.history]``."""
+    if db is None:
+        return {}
+    get_meta = getattr(db, "get_meta", None)
+    if not callable(get_meta):
+        return {}
+    try:
+        raw = get_meta(OPTIMIZER_HISTORY_META)
+        if not raw:
+            return {}
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return {}
+        out: Dict[str, Tuple[int, int]] = {}
+        for k, v in data.items():
+            if isinstance(k, str) and isinstance(v, (list, tuple)) and len(v) == 2:
+                out[k] = (int(v[0]), int(v[1]))
+        return out
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def record_optimized_archive(db: Any, output_path: Path, *, previous_path: Optional[Path] = None) -> None:
+    """Record *output_path*'s ``(size, mtime_ns)`` in ``meta[optimizer.history]`` so future scans can skip it."""
+    if db is None:
+        return
+    set_meta = getattr(db, "set_meta", None)
+    if not callable(set_meta):
+        return
+    try:
+        st = Path(output_path).stat()
+        history = load_optimization_history(db)
+        if previous_path is not None:
+            history.pop(_history_key(Path(previous_path)), None)
+        history[_history_key(Path(output_path))] = (int(st.st_size), int(st.st_mtime_ns))
+        payload = {k: [v[0], v[1]] for k, v in history.items()}
+        set_meta(OPTIMIZER_HISTORY_META, json.dumps(payload, separators=(",", ":")))
+    except Exception:  # noqa: BLE001 - never fail an already-completed optimization
+        _log.warning("Failed to record optimization history for %s", output_path, exc_info=True)
+
+
+def is_already_optimized(path: Path, history: Dict[str, Tuple[int, int]]) -> bool:
+    """Return True when *path* matches its recorded ``(size, mtime_ns)`` in *history*."""
+    if not history:
+        return False
+    rec = history.get(_history_key(Path(path)))
+    if rec is None:
+        return False
+    try:
+        st = Path(path).stat()
+    except OSError:
+        return False
+    return int(st.st_size) == rec[0] and int(st.st_mtime_ns) == rec[1]
+
+
 # ---------------------------------------------------------------------------
 # Discovery & dry-run candidate scanning
 # ---------------------------------------------------------------------------
@@ -445,7 +514,11 @@ def inspect_archive(path: Path, options: OptimizeOptions, *,
             size_match = options.avg_mb_threshold > 0 and avg_mb >= options.avg_mb_threshold
 
             entry_exts = [posixpath.splitext(info.filename)[1].lower() for info in entries]
-            ext_lossless_count = sum(1 for e in entry_exts if e in LOSSLESS_EXTS)
+            lossless_min_bytes = int(round(options.lossless_min_mb * _MIB))
+            ext_lossless_count = sum(
+                1 for info, e in zip(entries, entry_exts)
+                if e in LOSSLESS_EXTS and info.file_size >= lossless_min_bytes
+            )
             ext_lossless_match = options.include_lossless and ext_lossless_count > 0
 
             # Fast path: skip archives that cannot qualify without opening a single page inside the ZIP.
@@ -464,7 +537,10 @@ def inspect_archive(path: Path, options: OptimizeOptions, *,
                 # Only open entries that could possibly be animated (GIF/WebP/PNG/APNG).
                 # Non-animatable entries (JPEG/BMP/TIFF) never need to be opened here.
                 non_animated_known = sum(1 for e in entry_exts if e not in ANIMATABLE_EXTS)
-                non_png_lossless = sum(1 for e in entry_exts if e in LOSSLESS_EXTS and e != ".png")
+                non_png_lossless = sum(
+                    1 for info, e in zip(entries, entry_exts)
+                    if e in LOSSLESS_EXTS and e != ".png" and info.file_size >= lossless_min_bytes
+                )
                 png_entries = [info for info, e in zip(entries, entry_exts) if e == ".png"]
                 other_anim_entries = [info for info, e in zip(entries, entry_exts) if e in ANIMATABLE_EXTS and e != ".png"]
 
@@ -492,9 +568,10 @@ def inspect_archive(path: Path, options: OptimizeOptions, *,
                                 )
                         else:
                             non_animated_known += 1
-                            lossless_count += 1
+                            if info.file_size >= lossless_min_bytes:
+                                lossless_count += 1
                 else:
-                    lossless_count += len(png_entries)
+                    lossless_count += sum(1 for info in png_entries if info.file_size >= lossless_min_bytes)
 
                 if non_animated_known * 2 < page_count:
                     for info in other_anim_entries:
@@ -546,7 +623,7 @@ def inspect_archive(path: Path, options: OptimizeOptions, *,
                             return None, SkippedArchive(
                                 path, f"Majority animated pages ({animated_count}/{page_count}); skipped"
                             )
-                    elif is_lossless:
+                    elif is_lossless and info.file_size >= lossless_min_bytes:
                         lossless_count += 1
     except (zipfile.BadZipFile, zipfile.LargeZipFile, OSError, EOFError, RuntimeError) as exc:
         return None, SkippedArchive(path, f"Unreadable zip archive ({type(exc).__name__})")
@@ -617,8 +694,19 @@ def scan_candidates(targets: Sequence[Path | str], options: Optional[OptimizeOpt
         candidates=[],
         skipped=list(skipped),
         total_archives_seen=len(supported) + len(skipped),
+        already_optimized_count=0,
         cancelled=False,
     )
+    if opts.skip_already_optimized and db is not None and supported:
+        history = load_optimization_history(db)
+        if history:
+            remaining: List[Path] = []
+            for p in supported:
+                if is_already_optimized(p, history):
+                    result.already_optimized_count += 1
+                else:
+                    remaining.append(p)
+            supported = remaining
     total = len(supported)
     if total == 0:
         if on_progress is not None:
@@ -713,6 +801,10 @@ def _reencode_page(raw_bytes: bytes, entry_name: str, options: OptimizeOptions) 
 
         new_w, new_h = compute_target_size(img.width, img.height, options)
         needs_resize = (new_w, new_h) != (img.width, img.height)
+
+        if is_lossless and not needs_resize and options.lossless_min_mb > 0:
+            if len(raw_bytes) < int(round(options.lossless_min_mb * _MIB)):
+                return raw_bytes, entry_name
 
         if options.skip_small_lossy_pages and not is_lossless and not needs_resize:
             page_mb = len(raw_bytes) / float(_MIB)
@@ -991,6 +1083,7 @@ def optimize_archive(source_path: Path | str, options: Optional[OptimizeOptions]
         new_size = int(tmp_path.stat().st_size)
 
         if new_size >= original_size and not (ext_changed and opts.force_extension_change):
+            record_optimized_archive(db, src)
             return ArchiveResult(
                 source_path=src,
                 output_path=src,
@@ -1018,6 +1111,7 @@ def optimize_archive(source_path: Path | str, options: Optional[OptimizeOptions]
                 _log.warning("Could not remove old archive %s after writing %s: %s", src, dst, exc)
 
         root_id, series_id, invalidated = invalidate_page_hashes(db, src)
+        record_optimized_archive(db, dst, previous_path=src if ext_changed else None)
         return ArchiveResult(
             source_path=src,
             output_path=dst,
@@ -1094,9 +1188,11 @@ def optimize_archives(paths: Sequence[Path | str], options: Optional[OptimizeOpt
 __all__ = [
     "ANIMATABLE_EXTS",
     "DEFAULT_AVG_MB_THRESHOLD",
+    "DEFAULT_LOSSLESS_MIN_MB",
     "DEFAULT_OPTIMIZE_WORKERS",
     "DEFAULT_QUALITY",
     "DEFAULT_SCAN_WORKERS",
+    "OPTIMIZER_HISTORY_META",
     "FILTER_DIM",
     "FILTER_SIZE",
     "FILTER_SIZE_AND_DIM",
@@ -1139,9 +1235,12 @@ __all__ = [
     "format_bytes",
     "inspect_archive",
     "invalidate_page_hashes",
+    "is_already_optimized",
     "is_long_strip",
+    "load_optimization_history",
     "optimize_archive",
     "optimize_archives",
+    "record_optimized_archive",
     "request_mangapixer_scan_for_roots",
     "resolve_output_path",
     "scan_candidates",
