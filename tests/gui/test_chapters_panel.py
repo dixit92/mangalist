@@ -20,7 +20,7 @@ from mangalist.gui import chapters_panel as cp  # noqa: E402
 from mangalist.gui.chapters_panel import ChaptersPanel  # noqa: E402
 from mangalist.gui.shell import SECTION_SOURCES  # noqa: E402
 
-from ..downloads.suwayomi_fakes import MANGA, MANGADEX, WEEB  # noqa: E402
+from ..downloads.suwayomi_fakes import MANGA, MANGADEX, WEEB, chapter  # noqa: E402
 from .chapter_fakes import FOLDER, WEEB_MANGA, FakeChapterBackend, chapter_record, lookup_for  # noqa: E402
 from .conftest import qapp, wait_until  # noqa: E402,F401
 
@@ -481,3 +481,26 @@ def test_preferred_groups_dialog_and_panel_apply(qapp, tmp_path):
     assert backend.groups_set[-1] == (4, "Beta Group")
     # Ch 42 has both Alpha Scans and Beta Group -> Beta Group is now chosen
     assert [c.id for c in panel.picks()] == [41, 142, 43]
+
+
+def test_check_for_new_chapters_shows_older_extras_when_nothing_is_newer(qapp):
+    panel, backend, _ = make(qapp)
+    match = chm.MangaMatch(MANGADEX, MANGA, chm.HOW_MANGADEX)
+    extra_row = chm.ChapterRow(
+        "35.5", (chapter(355, "35.5", "Alpha Scans"),), chapter(355, "35.5", "Alpha Scans"),
+        None, True, None, "",
+    )
+    lookup = chm.ChapterLookup(
+        series_id=4, missing=(), match=match, manga_title=MANGA.title, manga_url=MANGA.url,
+        source_name=MANGADEX.display_name, rows=[extra_row],
+        group=chm.GroupChoice("Alpha Scans", "default"), groups={},
+        placement=Placement(FOLDER, None, ""), newer=True, newer_than="41",
+    )
+    panel._series_id, panel._title, panel._newer = 4, "Example Webcomic", True
+    panel.show_lookup(lookup)
+    assert panel.stack.currentIndex() == cp.PAGE_CHAPTERS
+    assert "Nothing newer (after ch 41)" in panel.subtitle_label.text()
+    assert "1 older extra available" in panel.subtitle_label.text()
+    rows = table(panel)
+    assert len(rows) == 1 and rows[0][1] == "35.5" and rows[0][0] is False
+

@@ -37,14 +37,19 @@ fixes" - research lane D found that both times the rule fetched it, ``N.1`` was 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from decimal import Decimal
 import os
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from ..split_chapters import MAX_NUMBER, part_numbers, splits_of
 
 #: How many of the series' newest chapters decide its form, and how far back a late part is looked for.
 RECENT = 5
+
+#: How recently (days) a retroactive ``.5``-``.9`` volume extra must have been uploaded to be treated as new
+#: automatically (prevents flooding old backlogs from years ago while catching newly released volume bonuses).
+RETRO_EXTRA_DAYS = 30
 
 
 def _plain(number: Decimal) -> str:
@@ -217,6 +222,93 @@ def _first_part_is_the_whole(number: Decimal, held: Set[Decimal]) -> bool:
     so ``N.1`` is never a late part (owner, 2026-10-24: "Rule fixes" - both times the rule fetched it, ``N.1`` was the
     group's own re-post of ``N``, a byte-identical copy)."""
     return _tenth(number) == 1 and Decimal(int(number)) in held
+
+
+def is_retro_extra_number(number: Decimal, among: Iterable[Decimal]) -> bool:
+    """Whether *number* is a ``.5``-``.9`` extra (not a split part: no ``N.4`` present in *among*)."""
+    t = _tenth(number)
+    if t is None or t < 5:
+        return False
+    return not is_part(number, among)
+
+
+def _upload_epoch_seconds(raw: Any) -> Optional[float]:
+    """Parse Suwayomi / extension-host ``upload_date`` (epoch ms or s) to UTC epoch seconds, or None."""
+    if raw is None or raw == "":
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if val <= 0:
+        return None
+    # Extension host & Suwayomi store upload_date in epoch milliseconds (~1.7e12); handle seconds defensively.
+    return val / 1000.0 if val > 1e11 else val
+
+
+def retroactive_extras(
+    chapters: Sequence[Any],
+    held: Iterable[Decimal],
+    newest: Optional[Decimal],
+    *,
+    max_age_days: int = RETRO_EXTRA_DAYS,
+    now: Optional[datetime] = None,
+) -> Dict[Decimal, str]:
+    """Recently uploaded ``.5``-``.9`` volume extras numbered within the series' loose-chapter range
+    (``min(held) <= number < newest``) that the series does not hold yet.
+
+    Chapters below ``min(held)`` are left alone because in mixed series they live inside held compiled volume files.
+    Split parts (where ``N.4`` exists) are excluded. Only extras with a recent ``upload_date`` (within *max_age_days*)
+    are returned so old backlogs from years ago do not flood ``chapter-check``.
+    """
+    from ..parsing import to_decimal
+
+    held_set = {n for n in held if n is not None}
+    if not held_set or newest is None or max_age_days <= 0:
+        return {}
+    lo = min(held_set)
+    listed_nums: Set[Decimal] = set()
+    latest_upload: Dict[Decimal, float] = {}
+    for ch in chapters:
+        num = to_decimal(getattr(ch, "number", None))
+        if num is None or num <= 0:
+            continue
+        listed_nums.add(num)
+        ts = _upload_epoch_seconds(getattr(ch, "upload_date", ""))
+        if ts is not None and ts > latest_upload.get(num, 0.0):
+            latest_upload[num] = ts
+
+    among = listed_nums | held_set
+    now_dt = now if now is not None else datetime.now(timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+    now_ts = now_dt.timestamp()
+    max_age_s = float(max_age_days) * 86400.0
+
+    out: Dict[Decimal, str] = {}
+    for num in sorted(listed_nums):
+        if num in held_set or num < lo or num >= newest:
+            continue
+        if not is_retro_extra_number(num, among):
+            continue
+        ts = latest_upload.get(num)
+        if ts is None:
+            continue
+        age_s = now_ts - ts
+        # Allow up to 48 h of forward clock/timezone skew from source timestamps.
+        if -172800.0 <= age_s <= max_age_s:
+            uploaded = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
+            out[num] = f"retroactive extra (uploaded {uploaded})"
+    return out
+
+
+def is_retro_extra(number: Decimal, held: Iterable[Decimal]) -> bool:
+    """Whether *number* is an unheld ``.5``-``.9`` extra in the series' loose-chapter range (keeps a waiting
+    newer-chapter finding for a retroactive extra alive in :func:`~.chapter_check.still_new` until sent or filed)."""
+    held_set = {n for n in held if n is not None}
+    if not held_set or number in held_set or is_whole(number):
+        return False
+    return number >= min(held_set) and is_retro_extra_number(number, held_set)
 
 
 def select_all_numbers(numbers: Iterable[Decimal], preferred: Iterable[Decimal] = ()) -> Set[Decimal]:

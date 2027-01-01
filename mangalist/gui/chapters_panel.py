@@ -542,7 +542,7 @@ class ChaptersPanel(QWidget):
         if lookup.candidates:                               # MangaDex has none of them: the owner's other sources
             self._show_candidates(lookup, missing, keep_match=True)
             return
-        if lookup.newer and not lookup.missing:             # Check for new chapters: nothing after the newest held
+        if lookup.newer and not lookup.missing and not lookup.rows:  # nothing newer and no older extras to backfill
             source = lookup.source_name or match.source.display_name
             after = f" than ch {lookup.newer_than}" if lookup.newer_than else ""
             note = f" ({'; '.join(lookup.notes)})" if lookup.notes else ""
@@ -626,6 +626,10 @@ class ChaptersPanel(QWidget):
             return f"Missing {html.escape('ch ' + numbers_text(missing))}"
         after = self.lookup.newer_than if self.lookup is not None else None
         tail = f" (after ch {html.escape(after)})" if after else ""
+        if not missing:
+            n_extras = sum(1 for r in (self.lookup.rows if self.lookup is not None else ()) if r.extra)
+            if n_extras:
+                return f"Nothing newer{tail} &middot; {n_extras} older extra{'s' if n_extras != 1 else ''} available"
         return f"New on the source: {html.escape('ch ' + numbers_text(missing))}{tail}"
 
     def _update_subtitle(self) -> None:

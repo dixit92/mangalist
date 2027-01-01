@@ -7,6 +7,13 @@ push the tag. CI refuses a tag without its section here and uses the section as 
 
 ## [Unreleased]
 
+## [2027.1.0] - 2027-01-01
+
+The eighty-first MangaList release (testing build): retroactive `.5`–`.9` volume-extra detection in scheduled `chapter-check` and manual backfill in **Check for new chapters…**.
+
+- **Scheduled `chapter-check`: detect recent retroactive `.5`–`.9` volume extras.** `newer_lookup()` (`mangalist/downloads/chapters.py`) now detects unheld `.5`–`.9` volume extras inside a series' loose-chapter range (`min(held) <= ch < newest_held`) when uploaded within the last 30 days (`RETRO_EXTRA_DAYS`), tagging them as `retroactive extra (uploaded YYYY-MM-DD)` and routing them through the existing **Auto** / **Notify** flow. Extras below `min(held)` (inside compiled volumes), split parts where `N.4` exists, and older backlogs (> 30 days or without an upload date) are skipped automatically. `still_new()` keeps waiting **Found** entries for retroactive extras alive until held or in-hand.
+- **Manual Check for new chapters: offer older unheld extras for backfill.** Manual **Check for new chapters…** passes `with_older_extras=True` so older unheld `.5`–`.9` extras in the loose-chapter range appear as unticked optional `extra` rows, and `ChaptersPanel` opens the chapter table even when no newer whole chapters exist if older extras are available.
+
 ## [2026.12.10] - 2026-12-29
 
 The eightieth MangaList release (testing build): Optimize Library history tracking (skip already optimized archives) and configurable minimum lossless page size floor.
