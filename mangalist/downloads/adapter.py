@@ -713,7 +713,7 @@ class Backend(ExtensionsBackendMixin, FailuresBackendMixin):
             if newer:
                 built = newer_lookup(client, self.db, series_id=series_id, match=found.match,
                                      held=self._held_groups(series_id), stored_group=stored.get("group"),
-                                     in_hand=in_hand)
+                                     in_hand=in_hand, with_older_extras=True)
                 # what the owner's check found, at INFO (owner, 2026-10-18: only the sends were in the log)
                 _log.info("Check for new chapters: series %s: %s", series_id, newer_text(built))
             else:

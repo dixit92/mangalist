@@ -251,7 +251,7 @@ def still_new(db, series_id: int, fills: Sequence[str]) -> Optional[Tuple[str, .
     download. None when it cannot be told (the series is gone, its newest chapter is unknown) - the finding is then
     left as it is."""
     from ..store.downloads import DownloadLedger
-    from .chapter_forms import is_late_part
+    from .chapter_forms import is_late_part, is_retro_extra
     from .chapters import held_chapter_groups, newest_held_chapter
     from .contracts import TOOL_SUWAYOMI
 
@@ -272,7 +272,7 @@ def still_new(db, series_id: int, fills: Sequence[str]) -> Optional[Tuple[str, .
         k = _key(v)
         if k is None or k in in_hand or k in held:
             continue
-        if newest is None or k > newest or is_late_part(k, held):      # a late part (38.1 after 38.2) stays new
+        if newest is None or k > newest or is_late_part(k, held) or is_retro_extra(k, held):
             out.append(v)
     return tuple(out)
 

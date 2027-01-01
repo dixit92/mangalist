@@ -471,7 +471,8 @@ def extra_numbers(chapters: Iterable[SuwayomiChapter], missing: Sequence[str],
 
 def chapter_rows(chapters: Sequence[SuwayomiChapter], missing: Sequence[str], group: Optional[str],
                  in_hand: Optional[Mapping[str, DownloadRecord]] = None,
-                 extras: Sequence[Decimal] = (), held: Optional[Iterable[Decimal]] = None) -> List[ChapterRow]:
+                 extras: Sequence[Decimal] = (), held: Optional[Iterable[Decimal]] = None,
+                 extra_notes: Optional[Mapping[Decimal, str]] = None) -> List[ChapterRow]:
     """One row per missing chapter number and per *extra* (:func:`extra_numbers`), ascending (see the module
     docstring). *held*: the chapter numbers the series holds - with them, one form per chapter
     (:func:`.chapter_forms.choose`; owner, 2026-10-18): a chapter the source lists whole and in parts is taken in the
@@ -481,7 +482,7 @@ def chapter_rows(chapters: Sequence[SuwayomiChapter], missing: Sequence[str], gr
 
     per = _per_group(chapters)
     missing_numbers = {d for d in (to_decimal(n) for n in missing) if d is not None}
-    notes: Dict[Decimal, str] = {}
+    notes: Dict[Decimal, str] = dict(extra_notes) if extra_notes else {}
     others: Dict[Decimal, str] = {}
     chosen = set(missing_numbers)
     if held is not None:
@@ -489,7 +490,8 @@ def chapter_rows(chapters: Sequence[SuwayomiChapter], missing: Sequence[str], gr
         choice = choose(per, held_numbers, missing_numbers)
         chosen = set(choice.take)
         others = {n: why for n, why in choice.others.items() if n in missing_numbers}
-        notes = dict(choice.notes)
+        for n, why in choice.notes.items():
+            notes.setdefault(n, why)
         for n, why in late_parts(per, held_numbers, max(held_numbers, default=None)).items():
             if n in chosen and n in missing_numbers:
                 notes.setdefault(n, why)
@@ -755,7 +757,8 @@ def build_lookup(client: ChapterClient, *, series_id: int, missing: Sequence[str
                  held: Mapping[Decimal, Sequence[str]], stored_group: Optional[str],
                  in_hand: Optional[Mapping[str, DownloadRecord]] = None,
                  fetched: Optional[MangaChapters] = None, with_extras: bool = True,
-                 queue: Optional[Sequence[QueuedChapter]] = None) -> ChapterLookup:
+                 queue: Optional[Sequence[QueuedChapter]] = None,
+                 extra_notes: Optional[Mapping[Decimal, str]] = None) -> ChapterLookup:
     """The chapters of a confirmed *match* against the series' *missing* chapters (*fetched*: the source's list when
     the caller has it already; *with_extras*: also offer the side chapters around them, e.g. 71.5; *queue*: Suwayomi's
     download queue when the caller read it already - the scheduled chapter check reads it once per run)."""
@@ -765,7 +768,7 @@ def build_lookup(client: ChapterClient, *, series_id: int, missing: Sequence[str
     counts = group_counts(fetched.chapters, numbers)
     choice = default_group(counts, held, numbers, stored_group)
     extras = extra_numbers(fetched.chapters, missing, held) if with_extras else ()
-    rows = chapter_rows(fetched.chapters, missing, choice.group, in_hand, extras, held=held)
+    rows = chapter_rows(fetched.chapters, missing, choice.group, in_hand, extras, held=held, extra_notes=extra_notes)
     queued: Tuple[str, ...] = ()
     try:
         ids = {c.id: c for c in fetched.chapters}
@@ -789,20 +792,25 @@ def build_lookup(client: ChapterClient, *, series_id: int, missing: Sequence[str
 def newer_lookup(client: ChapterClient, db, *, series_id: int, match: MangaMatch,
                  held: Mapping[Decimal, Sequence[str]], stored_group: Optional[str],
                  in_hand: Optional[Mapping[str, DownloadRecord]] = None,
-                 queue: Optional[Sequence[QueuedChapter]] = None) -> ChapterLookup:
+                 queue: Optional[Sequence[QueuedChapter]] = None,
+                 with_older_extras: bool = False) -> ChapterLookup:
     """"Check for new chapters" (owner, 2026-10-11) for a confirmed *match*: the source's chapters fetched now, and the
     ones numbered after the newest chapter held (:func:`newest_held_chapter`, :func:`newer_numbers`) as the lookup's
-    *missing* - with the series' group by the usual default rule, extras never (every number after the newest held is
-    new, a part ``N.2`` after a held ``N.1`` too: MAL-Sync parity, owner 2026-10-18). When the newest held chapter
-    cannot be told, nothing is listed and the note says why. The manual check (the chapters panel) and the scheduled
-    chapter check (:mod:`mangalist.downloads.chapter_check`) both use it.
+    *missing* - with the series' group by the usual default rule. Every number after the newest held is new (a part
+    ``N.2`` after a held ``N.1`` too: MAL-Sync parity, owner 2026-10-18). When the newest held chapter cannot be told,
+    nothing is listed and the note says why. The manual check (the chapters panel) and the scheduled chapter check
+    (:mod:`mangalist.downloads.chapter_check`) both use it.
 
     One form per chapter (:mod:`.chapter_forms`; owner, 2026-10-18, "Check: one form per chapter"): a chapter the source
     lists whole and in parts is taken in the form the series holds (the whole as a stand-in when the source's parts do
     not start at ``.1``); the other form is a row that says why it is not taken, and not in *missing*. A **late part**
-    (``38.1`` listed after ``38.2`` was filed) is new too, although it is numbered below the newest held chapter."""
+    (``38.1`` listed after ``38.2`` was filed) and a **retroactive extra** (``.5``-``.9`` volume extra uploaded within
+    :data:`~.chapter_forms.RETRO_EXTRA_DAYS` inside the loose-chapter range) are new too, although they are numbered
+    below the newest held chapter. When *with_older_extras* is true (manual check), older unheld extras in the
+    loose-chapter range are also listed as unticked ``extra`` rows for manual backfill."""
     fetched = client.chapters(match.manga.id)
     notes: List[str] = []
+    retro: Dict[Decimal, str] = {}
     try:
         newest, why = newest_held_chapter(db, series_id)
     except LookupError:
@@ -811,14 +819,19 @@ def newer_lookup(client: ChapterClient, db, *, series_id: int, match: MangaMatch
         missing: Tuple[str, ...] = ()
         notes.append(why)
     else:
-        from .chapter_forms import late_parts
+        from .chapter_forms import late_parts, retroactive_extras
 
         spelled = {to_decimal(c.number): c.number for c in fetched.chapters if to_decimal(c.number) is not None}
         late = late_parts(spelled, held, newest)
-        found = list(newer_numbers(fetched.chapters, newest)) + [spelled[n] for n in late]
+        retro = retroactive_extras(fetched.chapters, held, newest)
+        found = (list(newer_numbers(fetched.chapters, newest))
+                 + [spelled[n] for n in late]
+                 + [spelled[n] for n in retro if n in spelled])
         missing = tuple(sorted(dict.fromkeys(found), key=lambda n: to_decimal(n) or Decimal(0)))
     built = build_lookup(client, series_id=series_id, missing=missing, match=match, held=held,
-                         stored_group=stored_group, in_hand=in_hand, fetched=fetched, with_extras=False, queue=queue)
+                         stored_group=stored_group, in_hand=in_hand, fetched=fetched,
+                         with_extras=bool(with_older_extras and not notes), queue=queue,
+                         extra_notes=retro or None)
     other_form = {to_decimal(r.number) for r in built.rows if r.extra}
     built.missing = tuple(n for n in missing if to_decimal(n) not in other_form)
     built.notes = notes
